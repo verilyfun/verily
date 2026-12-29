@@ -75,17 +75,15 @@ The spec itself warns about **watermark transfer**, where a real watermark is co
 - **Cameras**: Leica (SL3-S, M11-P), Sony (PXW-Z300 camcorder signs video; Camera Verify), Canon, Fujifilm and Panasonic are C2PA-capable. Nikon is suspended.
 - **Apple**: not C2PA. Secondary sources describe "Apple Reference Image" (iPhone 18 Pro, iOS 27, Sept 2026): stills only, Apple's own signatures, verification via Apple, and a developer API. Treat as unconfirmed until Apple's docs are read.
 
-**SDKs usable from Flutter:**
+**SDKs Verily could use:**
 
-| SDK                            | What                                                                                                                               | License                 | Notes                                                                                                                              |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `c2pa-rs`                      | Reference Rust implementation; reads, writes, validates; JPEG/PNG/HEIC/WebP, MP4/MOV (fragmented MP4 file-based), WAV/MP3/M4A/FLAC | MIT / Apache-2.0        | Still 0.x with a breaking "release train" about every two months. A natural fit for a Rust server worker or `flutter_rust_bridge`. |
-| `c2pa-android`                 | AAR wrapping c2pa-rs C FFI; Keystore/StrongBox signer (ES256), callback/remote signers                                             | MIT / Apache-2.0        | Young (v1.0.0, few stars).                                                                                                         |
-| `c2pa-swift` (was c2pa-ios)    | Swift bindings; Secure Enclave signing on iOS 16+                                                                                  | Check repo              | Example app uses test keys.                                                                                                        |
-| `c2pa_flutter` (pub.dev)       | FFI to c2pa-rs 0.75; Keystore/Keychain signing; images only                                                                        | MIT                     | Unverified uploader. Do not depend on it in production.                                                                            |
-| `c2pa_view` / `c2pa` (pub.dev) | Viewer via flutter_rust_bridge / pure-Dart reader                                                                                  | —                       | Reading only.                                                                                                                      |
-| Truepic Lens                   | Commercial controlled-capture SDK (iOS/Android): device checks, on-device C2PA, Truepic CA + TSA                                   | Paid, no public pricing | The "buy" option.                                                                                                                  |
-| ProofMode (Guardian Project)   | Sidecar proof bundle: hashes, PGP signatures, sensor metadata; C2PA via SimpleC2PA                                                 | App is GPL-3.0          | Copyleft. Use it as reference design, not as code to embed.                                                                        |
+| SDK                          | What                                                                                                                               | License                 | Notes                                                                                                                     |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `c2pa-rs`                    | Reference Rust implementation; reads, writes, validates; JPEG/PNG/HEIC/WebP, MP4/MOV (fragmented MP4 file-based), WAV/MP3/M4A/FLAC | MIT / Apache-2.0        | Still 0.x with a breaking "release train" about every two months. A natural fit, because the server and the app are Rust. |
+| `c2pa-android`               | AAR wrapping c2pa-rs C FFI; Keystore/StrongBox signer (ES256), callback/remote signers                                             | MIT / Apache-2.0        | Young (v1.0.0, few stars).                                                                                                |
+| `c2pa-swift` (was c2pa-ios)  | Swift bindings; Secure Enclave signing on iOS 16+                                                                                  | Check repo              | Example app uses test keys.                                                                                               |
+| Truepic Lens                 | Commercial controlled-capture SDK (iOS/Android): device checks, on-device C2PA, Truepic CA + TSA                                   | Paid, no public pricing | The "buy" option.                                                                                                         |
+| ProofMode (Guardian Project) | Sidecar proof bundle: hashes, PGP signatures, sensor metadata; C2PA via SimpleC2PA                                                 | App is GPL-3.0          | Copyleft. Use it as reference design, not as code to embed.                                                               |
 
 ## 3. Device-bound proof of capture
 
@@ -108,7 +106,7 @@ Server checks:
    - `osPatchLevel` is within policy, for example 12 months.
    - Key purpose is SIGN and the algorithm is EC P-256.
 
-Google recommends its Kotlin verifier (`github.com/android/keyattestation`, Apache-2.0), which handles revocation and edge cases. The server is Dart, so either port the checks and reuse that library's test vectors, or run the Kotlin verifier as a small JVM sidecar. Writing a fresh ASN.1 parser without those vectors is the risky path.
+Google recommends its Kotlin verifier (`github.com/android/keyattestation`, Apache-2.0), which handles revocation and edge cases. Verily ports those checks to Rust and runs them against that library's test vectors. Writing a fresh ASN.1 parser without the vectors would be the risky path.
 
 Known bypasses (Guardsquare, Jan 2026):
 
@@ -293,13 +291,13 @@ Implementation home: a **Rust provenance worker**, not Python.
 
 ### Phase 1: prove the key, the device, and the moment (about 2–3 engineer-weeks)
 
-| Work                                                                                                                                                                                           | Libraries                                                                 | Effort   |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------- |
-| Server `beginCapture` challenge issued **before** recording; `T0`/`T1` window                                                                                                                  | Serverpod                                                                 | 2 days   |
-| Per-attempt StrongBox/TEE key with `setAttestationChallenge`; send the chain; Dart verifier (roots JSON, status list, extension parse, policy) with test vectors from `android/keyattestation` | Kotlin platform channel; Dart `pointycastle` + ASN.1, or a Kotlin sidecar | 6–8 days |
-| Tighten Play Integrity: strong label for high-value rewards; `appAccessRiskVerdict`, `recentDeviceActivity`, cert digest                                                                       | Existing verifier                                                         | 1–2 days |
-| Randomized live prompt + council check for it                                                                                                                                                  | Existing council                                                          | 3–4 days |
-| Perceptual fingerprint registry for duplicate and replay detection (PDQ on sampled keyframes)                                                                                                  | Rust PDQ crate via worker or `dart:ffi`                                   | 3–5 days |
+| Work                                                                                                                                                                                           | Libraries                                        | Effort   |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | -------- |
+| Server `beginCapture` challenge issued **before** recording; `T0`/`T1` window                                                                                                                  | LeptosKit                                        | 2 days   |
+| Per-attempt StrongBox/TEE key with `setAttestationChallenge`; send the chain; Rust verifier (roots JSON, status list, extension parse, policy) with test vectors from `android/keyattestation` | `verily_attest` (Kotlin) and a Rust X.509 parser | 6–8 days |
+| Tighten Play Integrity: strong label for high-value rewards; `appAccessRiskVerdict`, `recentDeviceActivity`, cert digest                                                                       | Existing verifier                                | 1–2 days |
+| Randomized live prompt + council check for it                                                                                                                                                  | Existing council                                 | 3–4 days |
+| Perceptual fingerprint registry for duplicate and replay detection (PDQ on sampled keyframes)                                                                                                  | Rust PDQ crate in a worker                       | 3–5 days |
 
 Outcome: the server can state "a hardware key on a locked, genuine device running our app, created after our nonce, signed this exact recording, the scene responded to an unpredictable prompt, and we have not seen this media before." That closes the stated attestation gap and the gallery-upload gap.
 
@@ -313,12 +311,12 @@ The randomized live prompt (beyond today's spoken word) and the PDQ registry are
 
 ### Phase 2: iOS parity and durable provenance (about 4–6 weeks)
 
-| Work                                                                                                                  | Libraries                                              | Effort                                     |
-| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------ |
-| iOS App Attest (attest once per install; assertion over manifest digest per capture), DeviceCheck bits, fraud receipt | DeviceCheck, Swift platform channel; Rust CBOR + X.509 | 1–1.5 weeks                                |
-| Rust provenance worker: Video Seal / TrustMark / AudioSeal embed + detect; handle registry; intake replay detection   | `tch` or `ort`, `trustmark` crate                      | 2–3 weeks (includes a 3-day runtime spike) |
-| C2PA manifests on published renditions, KMS-signed, soft-binding + custom verification assertion                      | `c2pa-rs`                                              | 1 week                                     |
-| Hash-chained fragmented MP4 + IMU trace capture; run IMU/flow correlation in **shadow mode** to measure false rejects | CameraX/Camera2, `sensors_plus`, OpenCV flow in worker | 1–2 weeks                                  |
+| Work                                                                                                                  | Libraries                                                         | Effort                                     |
+| --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------ |
+| iOS App Attest (attest once per install; assertion over manifest digest per capture), DeviceCheck bits, fraud receipt | `verily_attest` (Swift), DeviceCheck; Rust CBOR + X.509           | 1–1.5 weeks                                |
+| Rust provenance worker: Video Seal / TrustMark / AudioSeal embed + detect; handle registry; intake replay detection   | `tch` or `ort`, `trustmark` crate                                 | 2–3 weeks (includes a 3-day runtime spike) |
+| C2PA manifests on published renditions, KMS-signed, soft-binding + custom verification assertion                      | `c2pa-rs`                                                         | 1 week                                     |
+| Hash-chained fragmented MP4 + IMU trace capture; run IMU/flow correlation in **shadow mode** to measure false rejects | `verily_capture` (CameraX, motion sensors), OpenCV flow in worker | 1–2 weeks                                  |
 
 **Status (23 October 2026).** The iOS implementation of the first row is built; [Apple App Attest](verification.md#apple-app-attest) describes it. Physical-device and Apple-credential validation remain outstanding.
 
@@ -329,7 +327,7 @@ The randomized live prompt (beyond today's spoken word) and the PDQ registry are
 
 ### Phase 3: standards-grade capture credentials (quarter-scale, higher uncertainty)
 
-- On-device C2PA signing at capture, following the Pixel blueprint. Verily runs a small CA that issues short-lived certificates only to keys whose attestation verifies, then signs `c2pa.hash.bmff.v3` manifests with Merkle chunks. This uses `c2pa-rs` via `flutter_rust_bridge` or `c2pa-android`/`c2pa-swift`. Then pursue C2PA Conformance (AL2 on Android) so any C2PA verifier recognizes Verily captures. Estimate 6–10 weeks plus program lead time.
+- On-device C2PA signing at capture, following the Pixel blueprint. Verily runs a small CA that issues short-lived certificates only to keys whose attestation verifies, then signs `c2pa.hash.bmff.v3` manifests with Merkle chunks. This uses `c2pa-rs` in the app or `c2pa-android`/`c2pa-swift` in the native plugin. Then pursue C2PA Conformance (AL2 on Android) so any C2PA verifier recognizes Verily captures. Estimate 6–10 weeks plus program lead time.
 - Live signed checkpoints streamed during recording. The C2PA 2.3 live/segment signing is a reference.
 - Optional ingestion path: accept media carrying native AL2 credentials (Pixel photos now, Pixel video since mid-2026).
 - Evaluate Apple's reported Reference Image API, which covers stills only.
@@ -369,7 +367,6 @@ The randomized live prompt (beyond today's spoken word) and the PDQ registry are
 - C2PA conformance: https://opensource.contentauthenticity.org/docs/conformance/ ; https://www.trustoverip.org/blog/2025/05/20/egwg-2025-05-15-the-c2pa-conformance-program-scott-perry/
 - c2pa-rs and formats: https://github.com/contentauth/c2pa-rs ; https://github.com/contentauth/c2pa-rs/blob/main/docs/supported-formats.md
 - c2pa-android / c2pa-swift: https://github.com/contentauth/c2pa-android ; https://opensource.contentauthenticity.org/docs/c2pa-swift/ ; https://opensource.contentauthenticity.org/docs/c2pa-android-example/
-- Flutter packages: https://pub.dev/packages/c2pa_flutter ; https://pub.dev/packages/c2pa_view
 - Samsung S25 credentials: https://www.androidauthority.com/galaxy-s25-content-credentials-3523256 ; https://www.phonearena.com/news/ai-edited-photos-about-to-expose-themselves-as-samsung-expands-this-galaxy-s25-feature-to-millions-older-phones_id173556
 - Nikon revocation: https://petapixel.com/2025/09/22/nikon-cant-fully-solve-the-z6-iiis-c2pa-problems-alone/ ; https://c2paviewer.com/articles/nikon-cameras-c2pa
 - Adoption 2026: https://softwareseni.com/c2pa-adoption-in-2026-hardware-platforms-and-verification-reality

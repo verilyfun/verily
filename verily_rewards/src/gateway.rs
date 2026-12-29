@@ -6,6 +6,7 @@
 //! Neither gateway reports a payout released because a signer was present.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use solana_kit_client::Client;
@@ -14,7 +15,9 @@ use solana_kit_core::Address;
 use solana_kit_core::Hash;
 use solana_kit_native::{HttpConfig, NativeHttp};
 
-use crate::chain::{self, ChainFailure, RecentBlockhash};
+use crate::chain::{
+	self, ChainFailure, EarlierRelease, RecentBlockhash, ReleaseTrace, SignedRelease, Submission,
+};
 use crate::decide::ExpectedEscrow;
 
 /// One account body returned by a gateway.
@@ -90,7 +93,7 @@ impl Gateway {
 			Self::Solana(gateway) => {
 				chain::fetch_escrow_snapshot(&gateway.client, escrow, vault).await
 			}
-			Self::Planted(planted) => planted.escrow_snapshot(&escrow, &vault),
+			Self::Planted(planted) => planted.escrow_snapshot(&escrow, &vault).await,
 		}
 	}
 
@@ -183,16 +186,17 @@ impl SolanaGateway {
 		chain::fetch_account(&self.client, AccountInfo(*address, config)).await
 	}
 
-	/// Signs, submits, and confirms a `ReleasePayout` transaction on Solana.
-	pub async fn submit_release(
+	/// Signs a `ReleasePayout` transaction. Its trace has to be stored before
+	/// [`Self::submit_release`] sends it.
+	pub async fn sign_release(
 		&self,
 		escrow: Address,
 		vault: Address,
 		recipient_wallet: Address,
 		payout_index: u16,
 		signers: &crate::custody::PayoutSigners,
-	) -> crate::decide::ReleaseOutcome {
-		chain::submit_and_confirm_release(
+	) -> Result<SignedRelease, crate::decide::ReleaseOutcome> {
+		chain::sign_release(
 			&self.client,
 			self.program,
 			self.mint,
@@ -201,10 +205,25 @@ impl SolanaGateway {
 			recipient_wallet,
 			payout_index,
 			signers,
+		)
+		.await
+	}
+
+	/// Sends a signed release and waits a while for its confirmation.
+	pub async fn submit_release(&self, release: &SignedRelease) -> Submission {
+		chain::submit_and_confirm_release(
+			&self.client,
+			self.program,
+			release,
 			std::time::Duration::from_secs(45),
 			std::time::Duration::from_millis(750),
 		)
 		.await
+	}
+
+	/// Finds out what became of a release that an earlier try sent.
+	pub async fn find_release(&self, trace: ReleaseTrace) -> Result<EarlierRelease, ChainFailure> {
+		chain::find_release(&self.client, trace).await
 	}
 }
 
@@ -216,12 +235,18 @@ pub struct PlantedGateway(Mutex<PlantedChain>);
 #[derive(Default)]
 struct PlantedChain {
 	finalized: BTreeMap<Address, RawAccount>,
+	/// Accounts `confirmed` already has and `finalized` does not yet.
+	opening: BTreeMap<Address, RawAccount>,
 	/// Accounts `finalized` still has and `confirmed` no longer does.
 	closing: BTreeSet<Address>,
 	/// The cluster's clock, or the host's until a test moves it.
 	unix_time: Option<i64>,
 	/// How many more reads are answered. `None` answers all of them.
 	reads_left: Option<usize>,
+	/// The one address whose reads all fail.
+	unreadable: Option<Address>,
+	/// What still has to happen before the next escrow's reader gets its answer.
+	meanwhile: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl PlantedGateway {
@@ -234,13 +259,21 @@ impl PlantedGateway {
 	/// Plants `account` at `address`, finalized.
 	pub fn insert(&self, address: Address, account: RawAccount) {
 		let mut chain = self.lock();
+		chain.opening.remove(&address);
 		chain.closing.remove(&address);
 		chain.finalized.insert(address, account);
+	}
+
+	/// Plants `account` at `address` at `confirmed` only: the transaction that
+	/// opened it landed, and its slot is not finalized yet.
+	pub fn insert_unfinalized(&self, address: Address, account: RawAccount) {
+		self.lock().opening.insert(address, account);
 	}
 
 	/// Removes the account at `address`, finalized.
 	pub fn remove(&self, address: &Address) {
 		let mut chain = self.lock();
+		chain.opening.remove(address);
 		chain.closing.remove(address);
 		chain.finalized.remove(address);
 	}
@@ -262,6 +295,17 @@ impl PlantedGateway {
 		self.lock().reads_left = reads;
 	}
 
+	/// Fails every read of `address`, and answers the others.
+	pub fn never_answer(&self, address: Address) {
+		self.lock().unreadable = Some(address);
+	}
+
+	/// Holds back the answer to the next read of an escrow until `work` is done.
+	/// The chain has been read by then, so nothing `work` does changes the answer.
+	pub fn before_next_answer(&self, work: impl Future<Output = ()> + Send + 'static) {
+		self.lock().meanwhile = Some(Box::pin(work));
+	}
+
 	fn lock(&self) -> MutexGuard<'_, PlantedChain> {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner)
 	}
@@ -275,31 +319,52 @@ impl PlantedGateway {
 		Ok(chain)
 	}
 
+	/// The chain, for one read of the account at `address`.
+	fn chain_at(&self, address: &Address) -> Result<MutexGuard<'_, PlantedChain>, ChainFailure> {
+		let chain = self.chain()?;
+		if chain.unreadable.as_ref() == Some(address) {
+			return Err(ChainFailure::RpcUnavailable);
+		}
+		Ok(chain)
+	}
+
 	fn account(
 		&self,
 		address: &Address,
 		commitment: Commitment,
 	) -> Result<Option<RawAccount>, ChainFailure> {
-		let chain = self.chain()?;
-		if commitment != Commitment::Finalized && chain.closing.contains(address) {
-			return Ok(None);
+		let chain = self.chain_at(address)?;
+		if commitment != Commitment::Finalized {
+			if chain.closing.contains(address) {
+				return Ok(None);
+			}
+			if let Some(opening) = chain.opening.get(address) {
+				return Ok(Some(opening.clone()));
+			}
 		}
 		Ok(chain.finalized.get(address).cloned())
 	}
 
-	fn escrow_snapshot(
+	async fn escrow_snapshot(
 		&self,
 		escrow: &Address,
 		vault: &Address,
 	) -> Result<EscrowSnapshot, ChainFailure> {
-		let chain = self.chain()?;
-		Ok(EscrowSnapshot {
-			escrow: chain.finalized.get(escrow).cloned(),
-			vault: chain.finalized.get(vault).cloned(),
-			unix_time: chain
-				.unix_time
-				.unwrap_or_else(|| chrono::Utc::now().timestamp()),
-		})
+		let (snapshot, meanwhile) = {
+			let mut chain = self.chain_at(escrow)?;
+			let snapshot = EscrowSnapshot {
+				escrow: chain.finalized.get(escrow).cloned(),
+				vault: chain.finalized.get(vault).cloned(),
+				unix_time: chain
+					.unix_time
+					.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+			};
+			(snapshot, chain.meanwhile.take())
+		};
+		if let Some(work) = meanwhile {
+			work.await;
+		}
+		Ok(snapshot)
 	}
 }
 

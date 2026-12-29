@@ -114,8 +114,16 @@ impl Scene {
 		backend.draft_allowance = DraftAllowance {
 			enabled: true,
 			per_day,
+			..DraftAllowance::default()
 		};
 		Self { world, model }
+	}
+
+	/// The same server, with `drafts` a day for all accounts together.
+	fn sharing(mut self, drafts: usize) -> Self {
+		let backend = Arc::get_mut(&mut self.world.backend.0).unwrap();
+		backend.draft_allowance.shared_per_day = drafts;
+		self
 	}
 
 	fn db(&self) -> Db {
@@ -238,6 +246,28 @@ async fn the_day_ends_at_midnight_utc_and_is_each_accounts_own() {
 	let midnight = Utc::now().date_naive().and_time(NaiveTime::MIN).and_utc();
 	scene.age(midnight - Duration::seconds(1)).await;
 	scene.draft(&ada, IDEA).await.unwrap();
+}
+
+#[tokio::test]
+async fn all_accounts_together_have_a_day_too() {
+	let scene = Scene::new(Ok(answer(&garden())), 2).await.sharing(3);
+	let ada = scene.world.person("ada@example.com").await;
+	let bob = scene.world.person("bob@example.com").await;
+	let cleo = scene.world.person("cleo@example.com").await;
+	for who in [&ada, &bob, &ada] {
+		scene.draft(who, IDEA).await.unwrap();
+	}
+	// Someone who used their own day hears that, and nobody else is told
+	// whose drafts filled the day.
+	assert_refused(scene.draft(&ada, IDEA).await, "draftAllowanceUsed");
+	assert_refused(scene.draft(&bob, IDEA).await, "draftingPaused");
+	assert_refused(scene.draft(&cleo, IDEA).await, "draftingPaused");
+	assert_eq!(scene.asked(), 3);
+	assert_eq!(scene.kept().await.len(), 3);
+
+	let midnight = Utc::now().date_naive().and_time(NaiveTime::MIN).and_utc();
+	scene.age(midnight - Duration::seconds(1)).await;
+	scene.draft(&cleo, IDEA).await.unwrap();
 }
 
 #[tokio::test]
@@ -401,7 +431,7 @@ async fn postgres_keeps_the_allowance_when_drafts_race() {
 	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
 		.await
 		.unwrap();
-	let scene = Scene::on(world_on(db), Ok(answer(&garden())), 1);
+	let scene = Scene::on(world_on(db), Ok(answer(&garden())), 1).sharing(2);
 	let ada = scene.world.person("ada@example.com").await;
 	let (a, b, c, d) = tokio::join!(
 		scene.draft(&ada, IDEA),
@@ -413,4 +443,19 @@ async fn postgres_keeps_the_allowance_when_drafts_race() {
 	assert_eq!(answers.iter().filter(|one| one.is_ok()).count(), 1);
 	assert_eq!(scene.asked(), 1);
 	assert_eq!(scene.kept().await, ["succeeded"]);
+
+	// One draft is left for everyone, and four accounts ask at once.
+	let mut people = Vec::new();
+	for name in ["bob", "cleo", "dan", "eve"] {
+		people.push(scene.world.person(&format!("{name}@example.com")).await);
+	}
+	let (a, b, c, d) = tokio::join!(
+		scene.draft(&people[0], IDEA),
+		scene.draft(&people[1], IDEA),
+		scene.draft(&people[2], IDEA),
+		scene.draft(&people[3], IDEA),
+	);
+	let answers = [a, b, c, d];
+	assert_eq!(answers.iter().filter(|one| one.is_ok()).count(), 1);
+	assert_eq!(scene.asked(), 2);
 }

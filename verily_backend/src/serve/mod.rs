@@ -21,6 +21,7 @@
 mod abuse;
 mod account;
 mod agent_requests;
+mod appeal_proof;
 mod apps;
 mod attempts;
 mod attest;
@@ -30,7 +31,8 @@ mod drafting;
 pub(crate) mod external;
 pub(crate) mod mcp;
 mod measurement;
-mod moderation;
+pub(crate) mod moderation;
+mod progress;
 pub(crate) mod receipts;
 mod review;
 mod rewards_ops;
@@ -54,10 +56,12 @@ use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
 use verily_api::ProofKind;
+use verily_api::QuickTask;
 use verily_rewards::Rewards;
 use verily_rewards::schema::ActionRow;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
+use verily_shared::LocalCheckTask;
 use verily_verification::app_attest::AppAttestEnvironment;
 use verily_verification::app_attest::AppAttestPolicy;
 use verily_verification::app_attest::AppAttestReceiptVerifier;
@@ -77,10 +81,13 @@ use verily_verification::storage::StorageConfig;
 use verily_verification::storage::StorageError;
 
 pub use abuse::AbuseGate;
+pub(crate) use account::check_creator_name;
 pub use account::close_account;
 pub use account::create_wallet_link_challenge;
+pub use account::get_creator_name;
 pub use account::link_payout_wallet;
 pub use account::list_my_payouts;
+pub use account::set_creator_name;
 pub use account::sign_out;
 pub use account::wallet_status;
 pub use agent_requests::begin_agent_confirmation;
@@ -88,6 +95,7 @@ pub use agent_requests::confirm_agent_request;
 pub use agent_requests::decline_agent_request;
 pub use agent_requests::get_agent_request;
 pub use agent_requests::list_agent_requests;
+pub use appeal_proof::get_appeal_proof;
 pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
 pub use apps::create_app;
@@ -95,6 +103,8 @@ pub use apps::decide_app_link;
 pub use apps::describe_app_link;
 pub(crate) use apps::in_use;
 pub(crate) use apps::keys_work;
+pub use apps::list_app_actions;
+pub use apps::list_app_confirmations;
 pub use apps::list_app_deliveries;
 pub use apps::list_my_apps;
 pub use apps::remove_app_redirect_uri;
@@ -103,6 +113,7 @@ pub use apps::revoke_app_key;
 pub use apps::revoke_app_link;
 pub use apps::rotate_app_key;
 pub use apps::rotate_app_webhook_secret;
+pub use apps::send_webhook_test;
 pub use apps::update_app;
 pub(crate) use apps::validate_link_grant;
 pub use attempts::begin_attempt;
@@ -110,6 +121,7 @@ pub use attempts::begin_capture;
 pub use attempts::complete_attempt;
 pub use attempts::issue_spoken_challenge;
 pub use attempts::list_my_attempts;
+pub(crate) use attempts::lock_attempt_and_action;
 pub(crate) use attempts::record_decision;
 pub(crate) use attempts::settle;
 pub use attempts::submit_attestation;
@@ -127,6 +139,7 @@ pub use attest::register_app_attest_key;
 pub use attest::update_device_check;
 pub use catalogue::get_action;
 pub use catalogue::get_draft;
+pub use catalogue::get_proof_step;
 pub use catalogue::list_action_map;
 pub use catalogue::list_available_actions;
 pub use catalogue::list_my_actions;
@@ -136,10 +149,12 @@ pub use catalogue::save_action;
 pub(crate) use device_risk::refresh_due_receipt;
 pub use drafting::DraftAllowance;
 pub use drafting::draft_action_from_prompt;
+pub use external::app_link_code;
 pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub(crate) use measurement::to_stored as stored_measurement;
 pub use moderation::appeal_moderation;
+pub use moderation::count_waiting_appeals;
 pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
 pub(crate) use moderation::is_attempt_held;
@@ -150,14 +165,18 @@ pub use moderation::list_review_appeals;
 pub use moderation::report_content;
 pub use moderation::resolve_appeal;
 pub use moderation::review_moderation_case;
+pub(crate) use review::appeal_ends;
+pub use review::can_review;
 pub use review::grant_reviewer;
 pub use review::list_review_queue;
 pub(crate) use review::lock_for_decision;
 pub(crate) use review::media_pin;
 pub use review::review_attempt;
+pub(crate) use review::settle_lost_rewards;
 pub use review::submit_appeal;
 pub use rewards_ops::confirm_reward_close;
 pub use rewards_ops::confirm_reward_funding;
+pub use rewards_ops::end_mismatched_escrow;
 pub use rewards_ops::end_reward_early;
 pub use rewards_ops::get_reward_escrow;
 pub use rewards_ops::get_reward_pool;
@@ -554,6 +573,15 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 	}
 }
 
+/// What the screens call the task of a quick check.
+pub(crate) fn quick_task(task: LocalCheckTask) -> QuickTask {
+	match task {
+		LocalCheckTask::Gesture => QuickTask::Gesture,
+		LocalCheckTask::Object => QuickTask::Object,
+		LocalCheckTask::Sound => QuickTask::Sound,
+	}
+}
+
 /// Where sign-in keeps its accounts, for a statement written by hand.
 pub(crate) const fn accounts_table(dialect: Dialect) -> &'static str {
 	match dialect {
@@ -593,6 +621,35 @@ mod tests {
 		assert_eq!(amount_label(2_000_000, 6, "USDC"), "2 USDC");
 		assert_eq!(amount_label(2_500_000, 6, "USDC"), "2.5 USDC");
 		assert_eq!(amount_label(1, 6, "USDC"), "0.000001 USDC");
+	}
+
+	/// The app asks again by itself after these, so a page doesn't keep an error
+	/// from a database that was away for a second.
+	#[test]
+	fn the_app_knows_every_way_to_say_that_the_database_failed() {
+		use verily_rewards::ops::into_rpc;
+		use verily_rewards::store::RewardsError;
+
+		let away = || DbError::Connection("away".into());
+		for error in [
+			db(away()),
+			db(DbError::Query("away".into())),
+			into_rpc(away().into()),
+			into_rpc(RewardsError::Contended),
+			rpc::Error::Contended,
+			backend(&Context::default()).err().unwrap(),
+		] {
+			assert!(verily_api::can_pass(error.message()), "{error}");
+		}
+		for error in [
+			db(DbError::NotFound {
+				table: "actions".into(),
+			}),
+			into_rpc(RewardsError::NotFound),
+			into_rpc(RewardsError::Unavailable),
+		] {
+			assert!(!verily_api::can_pass(error.message()), "{error}");
+		}
 	}
 
 	#[test]

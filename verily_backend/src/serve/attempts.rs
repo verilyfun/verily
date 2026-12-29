@@ -22,7 +22,6 @@ use leptoskit_db::Statement;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
-use verily_api::AppealStatus;
 use verily_api::AttemptOpened;
 use verily_api::AttemptOutcome;
 use verily_api::AttemptRow;
@@ -32,6 +31,7 @@ use verily_api::CaptureWindow;
 use verily_api::PhoneMotion;
 use verily_api::PlaceCheck;
 use verily_api::PlaceRetry;
+use verily_api::ProofMeasurement;
 use verily_api::ProofReceipt;
 use verily_api::RecordingLimits;
 use verily_api::SpokenWord;
@@ -40,7 +40,7 @@ use verily_rewards::RewardsError;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPoolRow;
-use verily_shared::ActionRecurrence;
+use verily_shared::ActionDefinitionStatus;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
@@ -76,10 +76,11 @@ use super::measurement;
 use super::moderation::is_action_safety_held;
 use super::name;
 use super::parse_id;
+use super::progress;
+use super::progress::period_key;
 use super::require_active;
 use super::requirements;
 use crate::schema::AppAttestKeyRow;
-use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::CaptureWindowRow;
 use crate::schema::Evidence;
@@ -97,7 +98,7 @@ use crate::schema::SpokenChallengeRow;
 #[cfg(all(test, debug_assertions))]
 mod partner_event_tests;
 #[cfg(all(test, debug_assertions))]
-mod settlement_tests;
+pub(super) mod settlement_tests;
 
 /// An attempt may open this many capture windows an hour.
 const WINDOWS_PER_HOUR: u64 = 10;
@@ -122,35 +123,16 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	let mut answers = progress::appeal_answers(cx.db(), &attempts).await?;
 	let mut rows = Vec::with_capacity(attempts.len());
 	for attempt in attempts {
-		let appeal = Appeal::query()
-			.filter(|row| row.attempt_id.eq(attempt.id))
-			.first(cx.db())
-			.await
-			.map_err(db)?;
-		let appeal = match appeal.as_ref().map(|row| row.status.as_str()) {
-			Some("open") => AppealStatus::Pending,
-			Some("overturned") => AppealStatus::Accepted,
-			Some("upheld") => AppealStatus::Rejected,
-			None if status_of(&attempt.status) == AttemptStatus::Rejected => {
-				AppealStatus::Available
-			}
-			_ => AppealStatus::Unavailable,
-		};
-		let title = ActionRow::query()
+		let action = ActionRow::query()
 			.filter(|row| row.id.eq(attempt.action_id))
 			.first(cx.db())
 			.await
-			.map_err(db)?
-			.map(|action| action.title)
-			.unwrap_or_default();
-		rows.push(AttemptRow {
-			id: attempt.id.to_string(),
-			action_title: title,
-			status: status_of(&attempt.status),
-			appeal,
-		});
+			.map_err(db)?;
+		let answer = answers.remove(&attempt.id);
+		rows.push(progress::attempt_row(cx.db(), &attempt, action.as_ref(), answer).await?);
 	}
 	Ok(rows)
 }
@@ -181,16 +163,7 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		super::external::confirming_app(cx.tx(), &action, &requirements).await?;
 	}
 	let period_key = period_key(&action, now);
-	let attempt = match Attempt::query()
-		.filter(|row| {
-			row.action_id.eq(action.id)
-				& row.participant_id.eq(participant)
-				& row.period_key.eq(period_key.clone())
-		})
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-	{
+	let attempt = match progress::current_attempt(cx.tx(), participant, &action, now).await? {
 		Some(attempt) => attempt,
 		None => NewAttempt {
 			action_id: action.id,
@@ -283,6 +256,19 @@ pub async fn begin_capture(
 	Ok(view)
 }
 
+/// The movement a video counts, by its stored name, and how many are asked for.
+pub(super) fn video_target(requirement: &ActionRequirementView) -> (Option<String>, Option<u32>) {
+	if requirement.kind != ActionRequirementKind::Video {
+		return (None, None);
+	}
+	(
+		requirement.movement_kind.as_ref().map(name),
+		requirement
+			.target_repetitions
+			.and_then(|count| u32::try_from(count).ok()),
+	)
+}
+
 /// What the capture screen needs to know about a window for `requirement`.
 fn window_view(
 	requirement: &ActionRequirementView,
@@ -295,21 +281,18 @@ fn window_view(
 	} else {
 		None
 	};
-	let video = requirement.kind == ActionRequirementKind::Video;
+	let (movement_kind, target_repetitions) = video_target(requirement);
 	CaptureWindow {
-		movement_kind: requirement
-			.movement_kind
-			.filter(|_| video)
-			.as_ref()
-			.map(name),
-		target_repetitions: requirement
-			.target_repetitions
-			.filter(|_| video)
-			.and_then(|count| u32::try_from(count).ok()),
-		recording: (video || requirement.kind == ActionRequirementKind::Audio)
-			.then(|| recording_limits(requirement)),
+		movement_kind,
+		target_repetitions,
+		recording: matches!(
+			requirement.kind,
+			ActionRequirementKind::Video | ActionRequirementKind::Audio
+		)
+		.then(|| recording_limits(requirement)),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
+		motion_rule: rule,
 		attempt_id: attempt.to_string(),
 		requirement_id: requirement.id.to_string(),
 		challenge,
@@ -427,7 +410,9 @@ async fn open_window(
 	now: DateTime<Utc>,
 	captured_at: DateTime<Utc>,
 ) -> rpc::Result<CaptureWindowRow> {
-	let window = unused_window(connection, attempt, requirement_key, now).await?;
+	let window = unused_window(connection, attempt, requirement_key, now)
+		.await?
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
 	if verily_verification::capture::captured_before_window(captured_at, window.opened_at) {
 		return Err(rpc::Error::invalid("captureWindowClosed"));
 	}
@@ -435,12 +420,12 @@ async fn open_window(
 }
 
 /// The newest window of this proof that nothing has used and is still open.
-async fn unused_window(
+pub(super) async fn unused_window(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement_key: &str,
 	now: DateTime<Utc>,
-) -> rpc::Result<CaptureWindowRow> {
+) -> rpc::Result<Option<CaptureWindowRow>> {
 	CaptureWindowRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id)
@@ -454,8 +439,7 @@ async fn unused_window(
 		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))
+		.map_err(db)
 }
 
 /// Pins the digest of a live capture to this attempt's proof.
@@ -602,7 +586,7 @@ async fn pinned_capture(
 
 // Production rejects local storage at startup. An optional local server can
 // test manual review without hardware, but never downgrade a configured verifier.
-fn allows_unsigned_capture(backend: &Backend) -> bool {
+pub(super) fn allows_unsigned_capture(backend: &Backend) -> bool {
 	backend.verification.signature_mode() == SignatureMode::Optional
 		&& matches!(
 			backend.evidence_store.as_ref(),
@@ -662,6 +646,8 @@ pub async fn submit_media_proof(
 	if reservation.requirement_id != requirement.id.to_string() {
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
+	let now = Utc::now();
+	let is_expired = super::uploads::is_expired(&reservation, now);
 	let (Some(version_id), Some(digest)) = (reservation.version_id, reservation.sha256_digest)
 	else {
 		return Err(rpc::Error::invalid("uploadNotConfirmed"));
@@ -677,15 +663,20 @@ pub async fn submit_media_proof(
 			Err(rpc::Error::conflict("proofAlreadySubmitted"))
 		};
 	}
+	if is_expired {
+		return Err(rpc::Error::invalid("uploadExpired"));
+	}
 
-	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
+	// The recording existed when its upload was reserved. One from before this
+	// window opened was not captured in it.
+	let recorded = reservation.created_at;
+	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, recorded).await?;
 
 	if requirement.spoken_challenge_required {
 		// The word had to be live when the recording was handed over, not
 		// after a slow upload of it.
-		let mut word = live_word(cx.tx(), &attempt, &requirement_key, reservation.created_at)
+		let mut word = live_word(cx.tx(), &attempt, &requirement_key, recorded)
 			.await?
 			.ok_or_else(|| rpc::Error::invalid("spokenChallengeMissing"))?;
 		// A later preview may have replaced the word after this window opened.
@@ -916,7 +907,7 @@ pub async fn submit_qr_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
-		measurement: None,
+		measurement: measurement::to_stored(&ProofMeasurement::VenueCode),
 		captured_at: now,
 	}
 	.insert(cx.tx())
@@ -1046,7 +1037,9 @@ pub async fn submit_location_proof(
 	{
 		return Ok(PlaceCheck::Again(retry));
 	}
-	let mut window = unused_window(cx.tx(), &attempt, &requirement_key, now).await?;
+	let mut window = unused_window(cx.tx(), &attempt, &requirement_key, now)
+		.await?
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
 	let too_old =
 		verily_verification::capture::captured_before_window(captured_at, window.opened_at);
 
@@ -1637,14 +1630,14 @@ pub async fn complete_attempt(
 			cx.enqueue(crate::jobs::LineUpRecordings {}).await?;
 		}
 	}
+	let action = ActionRow::query()
+		.filter(|row| row.id.eq(attempt.action_id))
+		.first(cx.tx())
+		.await
+		.map_err(db)?
+		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+	let requirements = requirements(&action)?;
 	let next_requirement_id = if status == AttemptStatus::CollectingEvidence {
-		let action = ActionRow::query()
-			.filter(|row| row.id.eq(attempt.action_id))
-			.first(cx.tx())
-			.await
-			.map_err(db)?
-			.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-		let requirements = requirements(&action)?;
 		first_unfinished_required(cx.tx(), backend, &attempt, &requirements)
 			.await?
 			.map(|requirement| requirement.id.to_string())
@@ -1654,6 +1647,8 @@ pub async fn complete_attempt(
 	Ok(AttemptOutcome {
 		status,
 		next_requirement_id,
+		reason: progress::reason(cx.tx(), &attempt, &requirements).await?,
+		no_reward: progress::no_reward(&attempt),
 	})
 }
 
@@ -1722,10 +1717,15 @@ pub(super) async fn settle_with_appeal(
 	result
 }
 
-async fn lock_for_settlement(
+/// Locks an attempt and then its action until the transaction ends.
+///
+/// Whoever settles an attempt takes both. A transaction that first stores a row
+/// pointing to the action has to call this before that: the foreign key locks
+/// the action too, but shared. Two that share it each wait for the other as soon
+/// as they settle, until Postgres notices the deadlock a second later.
+pub(crate) async fn lock_attempt_and_action(
 	connection: &impl Connection,
-	attempt: &mut Attempt,
-	appeal: Option<&super::moderation::AppealProofs>,
+	attempt: &Attempt,
 ) -> rpc::Result<()> {
 	// Match lock_for_decision's attempt → action order, before the reward
 	// pool. SQLite already holds the write lock from BEGIN IMMEDIATE.
@@ -1749,6 +1749,15 @@ async fn lock_for_settlement(
 			return Err(rpc::Error::not_found("notFound"));
 		}
 	}
+	Ok(())
+}
+
+async fn lock_for_settlement(
+	connection: &impl Connection,
+	attempt: &mut Attempt,
+	appeal: Option<&super::moderation::AppealProofs>,
+) -> rpc::Result<()> {
+	lock_attempt_and_action(connection, attempt).await?;
 	// A pull may have waited on a webhook or another completion. Appeals
 	// already claimed the rejection in this serializable transaction and
 	// use a scoped conditional save, without general creator read access.
@@ -1816,10 +1825,7 @@ async fn settle_in_transaction(
 		.any(|decision| decision != &Some(EvidenceDecisionStatus::Accepted))
 	{
 		waiting_for(connection, backend, attempt, &requirements, appeal).await?
-	} else if action
-		.max_verified_completions
-		.is_some_and(|limit| action.verified_completions >= limit)
-	{
+	} else if super::catalogue::is_full(&action) {
 		AttemptStatus::CapacityReached
 	} else if super::review::hold_for_payout(connection, backend, attempt, &latest).await? {
 		AttemptStatus::PendingReview
@@ -1854,7 +1860,7 @@ async fn settle_in_transaction(
 
 /// Every proof the attempt needs with its newest decision, or `None` while one
 /// is still missing.
-async fn required_proofs(
+pub(super) async fn required_proofs(
 	connection: &impl Read,
 	backend: &Backend,
 	attempt: &Attempt,
@@ -1892,7 +1898,7 @@ async fn required_proofs(
 			return Err(rpc::Error::conflict("reviewClosed"));
 		}
 		proofs.push(id);
-		latest.push(decision_history(id).first(connection).await.map_err(db)?);
+		latest.push(super::review::decision_on_proof(connection, id).await?);
 	}
 	Ok(Some((proofs, latest)))
 }
@@ -1970,6 +1976,11 @@ pub(super) async fn proof_received_at(
 	Ok(latest)
 }
 
+/// Stored outcomes of an attempt that won no payout.
+pub(super) const POOL_EMPTY: &str = "pool_empty";
+pub(super) const ACCOUNT_LIMIT: &str = "account_limit";
+pub(super) const POOL_CLOSED: &str = "pool_closed";
+
 /// Reserves the payout index a verified attempt earned, in this transaction,
 /// under the pool row `verily_rewards` updates. A retry gets the same index.
 /// The store decides, under that lock, whether `proofs` arrived in time.
@@ -2003,9 +2014,9 @@ async fn reserve_reward(
 	.await
 	{
 		Ok(_) => Ok(Some("won".to_owned())),
-		Err(RewardsError::Reward(RewardProblem::PoolEnded)) => Ok(Some("pool_closed".to_owned())),
-		Err(RewardsError::Conflict("accountLimitReached")) => Ok(Some("account_limit".to_owned())),
-		Err(RewardsError::Conflict("poolEmpty")) => Ok(Some("pool_empty".to_owned())),
+		Err(RewardsError::Reward(RewardProblem::PoolEnded)) => Ok(Some(POOL_CLOSED.to_owned())),
+		Err(RewardsError::Conflict("accountLimitReached")) => Ok(Some(ACCOUNT_LIMIT.to_owned())),
+		Err(RewardsError::Conflict("poolEmpty")) => Ok(Some(POOL_EMPTY.to_owned())),
 		Err(error) => Err(into_rpc(error)),
 	}
 }
@@ -2022,8 +2033,15 @@ pub(super) async fn latest_decision(
 }
 
 pub(super) fn decision_history(evidence: Id<Evidence>) -> leptoskit_db::Query<EvidenceDecision> {
+	decisions_on([evidence])
+}
+
+/// Every decision on any of these proofs, the newest first.
+pub(super) fn decisions_on(
+	evidence: impl IntoIterator<Item = Id<Evidence>>,
+) -> leptoskit_db::Query<EvidenceDecision> {
 	EvidenceDecision::query()
-		.filter(|row| row.evidence_id.eq(evidence))
+		.filter(|row| row.evidence_id.in_list(evidence))
 		.order_by(|row| row.created_at.desc())
 		// Timestamps have millisecond precision. UUIDv7 breaks same-tick ties.
 		.order_by(|row| row.id.desc())
@@ -2130,6 +2148,11 @@ pub(super) async fn open_attempt(
 	{
 		return Err(rpc::Error::invalid("actionUnavailable"));
 	}
+	if action.status == name(&ActionDefinitionStatus::Private)
+		&& !super::verification_requests::app_still_asks(connection, &attempt).await?
+	{
+		return Err(rpc::Error::invalid("actionUnavailable"));
+	}
 	let requirement_id = parse_id(requirement_id)?;
 	let requirement = requirements(&action)?
 		.into_iter()
@@ -2168,17 +2191,27 @@ async fn first_unfinished_required<'a>(
 		.iter()
 		.filter(|requirement| requirement.is_required)
 	{
-		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
-			return Ok(Some(requirement));
-		};
-		if stored_window(connection, backend, attempt, &evidence, now)
-			.await?
-			.is_some_and(|(_, stored)| stored.needs_signature)
-		{
+		if !is_finished(connection, backend, attempt, requirement, now).await? {
 			return Ok(Some(requirement));
 		}
 	}
 	Ok(None)
+}
+
+/// Whether the server has this proof and no longer waits for its signature.
+pub(super) async fn is_finished(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirement: &ActionRequirementView,
+	now: DateTime<Utc>,
+) -> rpc::Result<bool> {
+	let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
+		return Ok(false);
+	};
+	Ok(!stored_window(connection, backend, attempt, &evidence, now)
+		.await?
+		.is_some_and(|(_, stored)| stored.needs_signature))
 }
 
 /// A word that is live, or the one proof is bound to; otherwise a new word
@@ -2238,14 +2271,15 @@ pub(super) async fn live_word(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement_key: &str,
-	now: DateTime<Utc>,
+	at: DateTime<Utc>,
 ) -> Result<Option<SpokenChallengeRow>, rpc::Error> {
 	SpokenChallengeRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id)
 				& row.requirement_id.eq(requirement_key.to_owned())
 				& row.bound_at.is_null()
-				& row.expires_at.gt(now)
+				& row.issued_at.lte(at)
+				& row.expires_at.gt(at)
 		})
 		.order_by(|row| row.issued_at.desc())
 		.first(connection)
@@ -2276,7 +2310,8 @@ fn proof_decision(
 	}
 	let proof = media_proof(requirement);
 	let decided = match backend.verification.assess_media(&proof) {
-		verily_verification::openrouter::Outcome::Decided(assessment) => assessment.decision,
+		verily_verification::openrouter::Outcome::Decided(assessment)
+		| verily_verification::openrouter::Outcome::Unanswered { assessment, .. } => assessment.decision,
 		verily_verification::openrouter::Outcome::Unreadable { .. } => {
 			verily_verification::council::manual_review()
 		}
@@ -2368,25 +2403,27 @@ async fn has_bound_capture(
 	evidence_id: Id<Evidence>,
 ) -> rpc::Result<bool> {
 	let key = requirement.id.to_string();
-	let rows = connection
-		.fetch(Statement::new(
-			"SELECT e.sha256_digest, e.capture_manifest, w.challenge
+	let rows = Statement::new(
+		"SELECT e.sha256_digest, e.capture_manifest, w.challenge
 		 FROM evidence e JOIN capture_windows w ON w.attempt_id = e.attempt_id
 		 AND w.requirement_id = e.requirement_key AND w.sha256_digest = e.sha256_digest
 		 WHERE e.id = $1 AND e.attempt_id = $2 AND e.requirement_key = $3 AND e.kind = $4
 		 AND w.participant_id = $5 AND w.consumed_at IS NOT NULL
 		 AND w.consumed_at >= w.opened_at AND w.consumed_at < w.expires_at
 		 AND e.capture_signature IS NOT NULL AND e.capture_signature <> ''",
-			vec![
-				Value::Uuid(evidence_id.uuid()),
-				Value::Uuid(attempt.id.uuid()),
-				Value::Text(key.clone()),
-				Value::Text(name(&requirement.kind)),
-				Value::Uuid(attempt.participant_id.uuid()),
-			],
-		))
-		.await
-		.map_err(db)?;
+		vec![
+			Value::Uuid(evidence_id.uuid()),
+			Value::Uuid(attempt.id.uuid()),
+			Value::Text(key.clone()),
+			Value::Text(name(&requirement.kind)),
+			Value::Uuid(attempt.participant_id.uuid()),
+		],
+	)
+	.reads::<Evidence>()
+	.reads::<CaptureWindowRow>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
 	let [row] = rows.as_slice() else {
 		return Ok(false);
 	};
@@ -2426,20 +2463,6 @@ pub(super) const fn is_media(kind: ActionRequirementKind) -> bool {
 		kind,
 		ActionRequirementKind::Photo | ActionRequirementKind::Video | ActionRequirementKind::Audio
 	)
-}
-
-/// `once`, or the action's IANA time-zone day for a daily action (falling back to UTC).
-pub(super) fn period_key(action: &ActionRow, now: DateTime<Utc>) -> String {
-	match serde_json::from_value(serde_json::Value::String(action.recurrence.clone())) {
-		Ok(ActionRecurrence::Daily) => {
-			if let Ok(tz) = action.time_zone.parse::<chrono_tz::Tz>() {
-				now.with_timezone(&tz).format("%Y-%m-%d").to_string()
-			} else {
-				now.format("%Y-%m-%d").to_string()
-			}
-		}
-		_ => "once".to_owned(),
-	}
 }
 
 fn op_error(error: &OpError) -> rpc::Error {

@@ -11,6 +11,7 @@ let
   extra = inputs.ifiokjr-nixpkgs.packages.${pkgs.stdenv.system};
   toolPkgs = inputs.ifiokjr-nixpkgs-tools.packages.${pkgs.stdenv.system};
   pinaPkgs = inputs.ifiokjr-nixpkgs-pina.packages.${pkgs.stdenv.system};
+  monoPkgs = inputs.ifiokjr-nixpkgs-monochange.packages.${pkgs.stdenv.system};
   # The tools this repository runs actively, kept off the shared nixpkgs pin so
   # their releases cannot drag Agave and sbpf-linker along. MonoSecret ships an
   # attested prebuilt, so it needs no aws-lc override.
@@ -58,7 +59,7 @@ let
   kitPort = "8184";
   sitePort = "8183";
   postgresPort = 8191;
-  leptoskitVersion = "0.5.1";
+  leptoskitVersion = "0.5.2";
   # The CLI lives in the project, keyed by the exact published SDK version, so
   # a stale shared `lk` can never satisfy the pin. `.devlogs/` is gitignored.
   leptoskitCliRoot = ".devlogs/lk-${leptoskitVersion}";
@@ -99,14 +100,22 @@ let
       exec "${config.env.DEVENV_PROFILE}/bin/${script}" ${arguments} "$@"
     '';
   # Reads the pushed commits that the remote doesn't have. Old local branches
-  # stay out of it, and so does history that is public already. Of a push with
-  # several branches, prek names only the first.
+  # stay out of it, and so does history that is public already. Of a merge it
+  # reads what the merge itself changed, such as how a conflict was resolved. Of
+  # a push with several branches, prek names only the first.
   secretsPushHook = pkgs.writeShellScript "verily-secrets-push-hook" ''
     set -euo pipefail
-    # gitleaks passes when git doesn't know the commit, so ask git first.
-    pushed="$(${pkgs.git}/bin/git rev-parse --verify "''${PRE_COMMIT_TO_REF:-HEAD}^{commit}")"
-    exec ${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml \
-      --log-opts="$pushed --not --remotes=''${PRE_COMMIT_REMOTE_NAME:-origin}"
+    # gitleaks passes when git refuses its options. So use a git that knows
+    # `remerge`, and ask it for the commit first.
+    export PATH="${pkgs.git}/bin:$PATH"
+    pushed="$(git rev-parse --verify "''${PRE_COMMIT_TO_REF:-HEAD}^{commit}")"
+    scan() {
+      ${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml \
+        --log-opts="$1 $pushed --not --remotes=''${PRE_COMMIT_REMOTE_NAME:-origin}"
+    }
+    scan --diff-merges=remerge
+    # `remerge` shows nothing for a merge of more than two branches.
+    scan "--diff-merges=first-parent --min-parents=3"
   '';
   # Reads the port of this checkout's running Postgres from its pid file, so
   # several worktrees can each run a private database.
@@ -146,6 +155,7 @@ in
       rustToolchain
       extra.agave
       mdt
+      monoPkgs.monochange
       pinaPkgs.pina
       extra.sbpf-linker
     ]
@@ -167,10 +177,6 @@ in
     ];
 
   dotenv.disableHint = true;
-
-  env = {
-    SBF_TOOLS_VERSION = "v1.54";
-  };
 
   # Resolve `lk` to the project-local CLI for the pinned version (or fail with
   # the install command), including inside `dev:kit`, `dev:seeker`, `lint:kit`,
@@ -483,7 +489,7 @@ in
         export VERILY_TEST_POSTGRES_SERVER="''${VERILY_TEST_POSTGRES_SERVER:-postgres://postgres@127.0.0.1:$postgres_port}"
         exec "$DEVENV_ROOT/tool/test_postgres.sh"
       '';
-      description = "Run the backend tests that need PostGIS, each on an empty database of its own.";
+      description = "Run the backend and rewards tests that need Postgres, each on an empty database of its own.";
       binary = "bash";
       packages = [
         pkgs.postgresql_19

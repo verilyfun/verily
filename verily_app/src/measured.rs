@@ -4,22 +4,26 @@ use crate::l10n::use_l10n;
 use crate::model::ProofKind;
 use crate::model::ProofMeasurement;
 
-/// One sentence for each thing that was measured. A recording can have none,
-/// because the reviewer opens it instead.
+/// One sentence for each thing that was measured. A photo or recording can have
+/// none, because the reviewer opens it instead.
 pub(crate) fn sentences(kind: ProofKind, measured: Option<&ProofMeasurement>) -> Vec<String> {
 	let l10n = use_l10n();
 	let Some(measured) = measured else {
 		return match kind {
-			// Neither is stored unless it matched.
-			ProofKind::VenueCode => vec![l10n.review_measured_code().to_owned()],
-			ProofKind::App => vec![l10n.review_measured_app().to_owned()],
-			ProofKind::Presence | ProofKind::Movement | ProofKind::Note => {
-				vec![l10n.review_measured_nothing().to_owned()]
-			}
 			ProofKind::Photo | ProofKind::Video | ProofKind::Audio => Vec::new(),
+			ProofKind::VenueCode
+			| ProofKind::App
+			| ProofKind::Presence
+			| ProofKind::Movement
+			| ProofKind::Note => vec![l10n.review_measured_nothing().to_owned()],
 		};
 	};
 	match measured {
+		ProofMeasurement::VenueCode => vec![l10n.review_measured_code().to_owned()],
+		ProofMeasurement::App { confirmed: true } => vec![l10n.review_measured_app().to_owned()],
+		ProofMeasurement::App { confirmed: false } => {
+			vec![l10n.review_measured_app_refused().to_owned()]
+		}
 		ProofMeasurement::Place {
 			distance_meters,
 			radius_meters,
@@ -166,16 +170,31 @@ mod tests {
 	}
 
 	#[test]
+	fn a_code_and_an_app_speak_only_for_what_they_answered() {
+		assert_eq!(
+			said(ProofKind::VenueCode, ProofMeasurement::VenueCode),
+			"The venue code was right. It can't be used again."
+		);
+		for (confirmed, expected) in [
+			(true, "The App confirmed this."),
+			(false, "The App said that this wasn't done."),
+		] {
+			assert_eq!(
+				said(ProofKind::App, ProofMeasurement::App { confirmed }),
+				expected
+			);
+		}
+	}
+
+	#[test]
 	fn proof_without_a_measurement_says_so_unless_it_can_be_opened() {
-		assert_eq!(
-			shown(ProofKind::VenueCode, None),
-			["The venue code was right. It can't be used again."]
-		);
-		assert_eq!(shown(ProofKind::App, None), ["The App confirmed this."]);
-		assert_eq!(
-			shown(ProofKind::Movement, None),
-			["Verily has no measurement for this proof."]
-		);
+		for kind in [ProofKind::VenueCode, ProofKind::App, ProofKind::Movement] {
+			assert_eq!(
+				shown(kind, None),
+				["Verily has no measurement for this proof."],
+				"{kind:?}"
+			);
+		}
 		assert!(shown(ProofKind::Video, None).is_empty());
 	}
 }

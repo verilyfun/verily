@@ -2,16 +2,23 @@
 
 mod support;
 
+use std::task::Poll;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
+use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
+use leptoskit_axum::axum::http::HeaderName;
 use leptoskit_axum::axum::http::Request;
 use leptoskit_axum::axum::http::StatusCode;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_db::Connection as _;
+use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::PoolOptions;
+use leptoskit_db::Read as _;
 use leptoskit_db::Statement;
 use serde_json::Value;
 use serde_json::json;
@@ -22,15 +29,22 @@ use support::assert_forbidden;
 use support::assert_invalid;
 use support::assert_not_found;
 use support::assert_unauthorized;
+use support::save_draft;
 use support::world;
+use tokio::task::JoinSet;
 use tower::ServiceExt as _;
 use verily_api::ActionAvailability;
 use verily_api::AppProofPhase;
 use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
+use verily_api::DraftInput;
+use verily_api::DraftRow;
 use verily_api::ProofKind;
+use verily_api::ProofMeasurement;
+use verily_api::VerilyAppConfirmation;
 use verily_api::VerilyAppCreated;
 use verily_app::ops::AddAppRedirectUri;
+use verily_app::ops::AppLinkCode;
 use verily_app::ops::AppProofStatus;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
@@ -39,12 +53,18 @@ use verily_app::ops::CreateApp;
 use verily_app::ops::DecideAppLink;
 use verily_app::ops::DescribeAppLink;
 use verily_app::ops::GetAction;
+use verily_app::ops::ListAppConfirmations;
+use verily_app::ops::ListAppDeliveries;
+use verily_app::ops::ListMyActions;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::ListReviewQueue;
+use verily_app::ops::PauseAction;
+use verily_app::ops::PublishAction;
 use verily_app::ops::RemoveAppRedirectUri;
 use verily_app::ops::RequestAppVerification;
 use verily_app::ops::ReviewAttempt;
 use verily_app::ops::RevokeAppKey;
+use verily_app::ops::RevokeAppLink;
 use verily_app::ops::RotateAppKey;
 use verily_app::ops::RotateAppWebhookSecret;
 use verily_app::ops::UpdateApp;
@@ -56,17 +76,24 @@ use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAttempt;
 use verily_backend::schema::NewEvidence;
+use verily_backend::schema::NewModerationCaseRow;
+use verily_backend::schema::NewVerilyAppConfirmationReceiptRow;
+use verily_backend::schema::NewVerilyAppConfirmationRow;
 use verily_backend::schema::NewVerilyAppLinkRow;
+use verily_backend::schema::VerificationRequestRow;
 use verily_backend::schema::VerilyAppConfirmationReceiptRow;
 use verily_backend::schema::VerilyAppConfirmationRow;
+use verily_backend::schema::VerilyAppKeyRow;
 use verily_backend::schema::VerilyAppLinkCodeRow;
 use verily_backend::schema::VerilyAppLinkRow;
 use verily_backend::schema::VerilyAppPullCheckRow;
 use verily_backend::schema::VerilyAppRedirectUriRow;
 use verily_backend::schema::VerilyAppRow;
 use verily_backend::serve::AbuseGate;
+use verily_verification::binding::sha256_hex;
 
 const URI: &str = "https://Partner.example:443/link?keep=%2f";
+const EXCHANGE: &str = "/api/v1/links/exchange";
 
 async fn register(world: &World, owner: &Person, slug: &str) -> VerilyAppCreated {
 	let app = world
@@ -125,7 +152,7 @@ async fn grant_for(world: &World, person: &Person, app: &VerilyAppCreated, uri: 
 }
 
 async fn exchange(world: &World, app: &VerilyAppCreated, body: &Value) -> Response {
-	post(world, app, "/api/v1/links/exchange", body).await
+	post(world, app, EXCHANGE, body).await
 }
 
 async fn post(world: &World, app: &VerilyAppCreated, path: &str, body: &Value) -> Response {
@@ -161,8 +188,28 @@ async fn read(response: Response, expected: StatusCode) -> Value {
 }
 
 async fn invalid(response: Response) {
-	let answer = read(response, StatusCode::BAD_REQUEST).await;
-	assert_eq!(answer["error"], "invalid_grant");
+	let message = refusal(response, StatusCode::BAD_REQUEST, "invalid_grant", None).await;
+	assert_eq!(message, "The code is wrong, used or expired.");
+}
+
+/// Reads a refusal, which is JSON of exactly this shape on every route, and
+/// returns its message.
+async fn refusal(
+	response: Response,
+	status: StatusCode,
+	code: &str,
+	field: Option<&str>,
+) -> String {
+	assert_eq!(response.headers()["content-type"], "application/json");
+	let body = read(response, status).await;
+	let message = body["message"].as_str().unwrap().to_owned();
+	let mut expected = json!({"error": code, "message": message});
+	if let Some(field) = field {
+		expected["field"] = json!(field);
+	}
+	assert_eq!(body, expected);
+	assert!(message.ends_with('.'), "{message}");
+	message
 }
 
 #[tokio::test]
@@ -171,11 +218,10 @@ async fn an_exchange_needs_a_current_clock_and_a_stale_one_keeps_the_code() {
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "clock").await;
 	let body = grant(&world, &owner, &app).await;
-	let path = "/api/v1/links/exchange";
 	let now = Utc::now().timestamp();
 	for at in [None, Some(now - 310), Some(now + 310)] {
 		let answer = read(
-			post_at(&world, &app, at, path, &body).await,
+			post_at(&world, &app, at, EXCHANGE, &body).await,
 			StatusCode::UNAUTHORIZED,
 		)
 		.await;
@@ -252,7 +298,10 @@ async fn individual_key_revocation_and_signing_secret_rotation_are_independent()
 		app_id: id.clone(),
 		key_id: app.app.keys[0].id.clone(),
 	};
-	let rotate = RotateAppWebhookSecret { app_id: id.clone() };
+	let rotate = RotateAppWebhookSecret {
+		app_id: id.clone(),
+		seen_version: None,
+	};
 	support::assert_unauthorized(world.call(&world.anonymous(), rotate.clone()).await);
 	assert_not_found(world.call(&user.identity, rotate.clone()).await);
 	assert_not_found(world.call(&user.identity, revoke.clone()).await);
@@ -336,6 +385,7 @@ async fn upgraded_secret_is_retained_only_for_the_first_rotation_overlap() {
 		.unwrap();
 		let rotate = RotateAppWebhookSecret {
 			app_id: row.id.to_string(),
+			seen_version: None,
 		};
 		let first = world.call(&owner.identity, rotate.clone()).await.unwrap();
 		assert_ne!(first.webhook_secret_once, "whsec_old");
@@ -403,6 +453,7 @@ async fn revoked_apps_are_read_only_even_for_a_stale_editor() {
 				&owner.identity,
 				RotateAppWebhookSecret {
 					app_id: app_id.clone(),
+					seen_version: None,
 				},
 			)
 			.await,
@@ -455,6 +506,7 @@ async fn disabled_or_closed_owner_cannot_manage_apps_with_a_stale_identity() {
 					who,
 					RotateAppWebhookSecret {
 						app_id: app_id.clone(),
+						seen_version: None,
 					},
 				)
 				.await,
@@ -517,6 +569,12 @@ async fn concurrent_redeemers_get_one_success_and_pairwise_subjects_survive_new_
 			"code",
 			json!(format!(" {}", body["code"].as_str().unwrap())),
 		),
+	] {
+		let mut wrong = body.clone();
+		wrong[field] = value;
+		invalid(exchange(&world, &app, &wrong).await).await;
+	}
+	for (field, value) in [
 		("externalUserId", Value::Null),
 		("externalUserId", json!("  ")),
 		("externalUserId", json!("a".repeat(129))),
@@ -524,7 +582,14 @@ async fn concurrent_redeemers_get_one_success_and_pairwise_subjects_survive_new_
 	] {
 		let mut wrong = body.clone();
 		wrong[field] = value;
-		invalid(exchange(&world, &app, &wrong).await).await;
+		let answer = exchange(&world, &app, &wrong).await;
+		refusal(
+			answer,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"invalid_field",
+			None,
+		)
+		.await;
 	}
 	let (a, b) = tokio::join!(exchange(&world, &app, &body), exchange(&world, &app, &body));
 	let (good, bad) = if a.status() == StatusCode::OK {
@@ -599,6 +664,60 @@ async fn legacy_partner_id_is_never_the_subject_and_a_failed_rebind_rolls_back()
 	let fresh = grant(&world, &owner, &app).await;
 	let relinked = read(exchange(&world, &app, &fresh).await, StatusCode::OK).await;
 	assert_ne!(relinked["subject"], reply["subject"]);
+}
+
+#[tokio::test]
+async fn someone_may_ask_one_app_for_twenty_link_codes_an_hour() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("reader@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let ask = DescribeAppLink {
+		app: app.app.id.clone(),
+		redirect_uri: URI.into(),
+		state: None,
+	};
+	let view = world.call(&person.identity, ask.clone()).await.unwrap();
+	assert!(!view.already_linked);
+	let answer = |approve| DecideAppLink {
+		request: view.clone(),
+		approve,
+	};
+	let codes = async || {
+		VerilyAppLinkCodeRow::query()
+			.filter(|row| row.account_id.eq(person.account()))
+			.count(&world.db)
+			.await
+			.unwrap()
+	};
+	let used = grant(&world, &person, &app).await;
+	read(exchange(&world, &app, &used).await, StatusCode::OK).await;
+	for _ in 1..20 {
+		world.call(&person.identity, answer(true)).await.unwrap();
+	}
+	assert_conflict(
+		world.call(&person.identity, answer(true)).await,
+		"tooManyLinks",
+	);
+	assert_eq!(codes().await, 20);
+	// Turning the App down needs no code, and nobody else is held up.
+	world.call(&person.identity, answer(false)).await.unwrap();
+	grant(&world, &owner, &app).await;
+
+	// An hour on, the old codes are gone and the link is still known.
+	VerilyAppLinkCodeRow::update()
+		.filter(|row| row.account_id.eq(person.account()))
+		.set(
+			|row| row.expires_at,
+			Utc::now() - chrono::Duration::minutes(56),
+		)
+		.run(&world.db)
+		.await
+		.unwrap();
+	let view = world.call(&person.identity, ask).await.unwrap();
+	assert!(view.already_linked);
+	grant(&world, &person, &app).await;
+	assert_eq!(codes().await, 1);
 }
 
 #[tokio::test]
@@ -680,6 +799,35 @@ async fn exchange_rechecks_expiry_registration_app_and_both_accounts() {
 				.is_none()
 		);
 		assert!(!VerilyAppLinkRow::query().exists(&world.db).await.unwrap());
+	}
+}
+
+#[tokio::test]
+async fn an_app_name_may_be_as_long_in_every_script() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	// One, three, and four bytes each.
+	for (slug, letter) in [("one", "a"), ("three", "腹"), ("four", "𠮷")] {
+		let create = |length| CreateApp {
+			name: letter.repeat(length),
+			slug: slug.into(),
+			webhook_url: None,
+		};
+		let refused = world.call(&owner.identity, create(81)).await;
+		assert_invalid(refused, "invalidRequest");
+		let app = world.call(&owner.identity, create(80)).await.unwrap().app;
+		assert_eq!(app.name, letter.repeat(80));
+
+		let rename = |length| UpdateApp {
+			app_id: app.id.clone(),
+			name: letter.repeat(length),
+			webhook_url: None,
+			active: true,
+		};
+		let refused = world.call(&owner.identity, rename(81)).await;
+		assert_invalid(refused, "invalidRequest");
+		let renamed = world.call(&owner.identity, rename(79)).await.unwrap();
+		assert_eq!(renamed.name, letter.repeat(79));
 	}
 }
 
@@ -960,10 +1108,6 @@ fn status(opened: &AttemptOpened) -> AppProofStatus {
 	}
 }
 
-fn confirmation(action: &str, user: &str, key: &str, verified: bool) -> Value {
-	json!({"actionId":action, "externalUserId":user, "idempotencyKey":key, "verified":verified})
-}
-
 async fn link(world: &World, person: &Person, app: &VerilyAppCreated, user: &str) -> String {
 	let mut body = grant(world, person, app).await;
 	body["externalUserId"] = json!(user);
@@ -984,17 +1128,22 @@ async fn app_proof_requires_the_bound_partner_and_cannot_be_captured_or_self_rep
 		world.call(&walker.identity, status(&opened)).await.unwrap(),
 		Some(("hiker".into(), AppProofPhase::LinkFirst))
 	);
-	let body = confirmation(&action, "member", "walk-1", true);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
+	// The App knows nobody by this subject.
+	let stranger = event("vls_ABCDEFGHIJKLMNOPQRSTUV");
+	let refused = read(
+		deliver(&world, &app, &stranger).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
+	assert_eq!(refused["error"], "unknown_subject");
 	link(&world, &walker, &app, "member").await;
-	link(&world, &walker, &sibling, "member").await;
-	assert_eq!(
-		post(&world, &sibling, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
+	// The sibling knows the walker too, but the action isn't its own.
+	let subject = link(&world, &walker, &sibling, "member").await;
+	undecided(
+		deliver(&world, &sibling, &event(&subject)).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
 	support::assert_invalid(
 		world
 			.call(
@@ -1044,6 +1193,73 @@ async fn app_proof_requires_the_bound_partner_and_cannot_be_captured_or_self_rep
 }
 
 #[tokio::test]
+async fn a_link_code_lets_an_app_confirm_someone_it_never_linked() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let other = world.person("other@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let opened = begin(&world, &walker, &action).await;
+	let code = |opened: &AttemptOpened| AppLinkCode {
+		attempt_id: opened.attempt_id.clone(),
+		requirement_id: opened.requirement_id.clone(),
+	};
+	assert_not_found(world.call(&other.identity, code(&opened)).await);
+	assert_unauthorized(world.call(&world.anonymous(), code(&opened)).await);
+	let sys = world.db.system("read the links in a test");
+	assert_eq!(VerilyAppLinkRow::query().count(&sys).await.unwrap(), 0);
+
+	let first = world.call(&walker.identity, code(&opened)).await.unwrap();
+	assert!(first.starts_with("vls_") && first.len() == 26, "{first}");
+	assert!(!first.contains(&walker.account().to_string()));
+	assert_eq!(
+		world.call(&walker.identity, status(&opened)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::AwaitPush))
+	);
+	// It stays the same, also when the App links the account by itself.
+	let again = world.call(&walker.identity, code(&opened)).await.unwrap();
+	assert_eq!(again, first);
+	assert_eq!(link(&world, &walker, &app, "member").await, first);
+	assert_eq!(VerilyAppLinkRow::query().count(&sys).await.unwrap(), 1);
+
+	// Someone else's is another one.
+	let second = begin(&world, &other, &action).await;
+	let others = world.call(&other.identity, code(&second)).await.unwrap();
+	assert_ne!(others, first);
+
+	// Whoever revokes the link is unknown to the App until they give it a new
+	// code, and the old one stays dead.
+	let revoke = RevokeAppLink {
+		app_id: app.app.id.clone(),
+	};
+	world.call(&other.identity, revoke).await.unwrap();
+	let fresh = world.call(&other.identity, code(&second)).await.unwrap();
+	assert_ne!(fresh, others);
+	let refused = read(
+		deliver(&world, &app, &event(&others)).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
+	assert_eq!(refused["error"], "unknown_subject");
+
+	let mut done = event(&first);
+	done["eventId"] = json!("evt:first");
+	read(deliver(&world, &app, &done).await, StatusCode::ACCEPTED).await;
+	let complete = CompleteAttempt {
+		attempt_id: opened.attempt_id.clone(),
+	};
+	let outcome = world.call(&walker.identity, complete).await.unwrap();
+	assert_eq!(outcome.status, AttemptStatus::Verified);
+	// There is nothing left for the App to confirm.
+	assert_not_found(world.call(&walker.identity, code(&opened)).await);
+	assert_eq!(
+		world.call(&other.identity, status(&second)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::AwaitPush))
+	);
+}
+
+#[tokio::test]
 async fn confirmations_are_idempotent_and_never_transfer_to_another_participant() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
@@ -1054,17 +1270,18 @@ async fn confirmations_are_idempotent_and_never_transfer_to_another_participant(
 	let opened = begin(&world, &walker, &action).await;
 	let second = begin(&world, &other, &action).await;
 	assert_not_found(world.call(&other.identity, status(&opened)).await);
-	link(&world, &walker, &app, "member").await;
-	link(&world, &other, &app, "someone-else").await;
-	let body = confirmation(&action, "member", "walk-1", true);
+	let body = event(&link(&world, &walker, &app, "member").await);
+	let others = event(&link(&world, &other, &app, "someone-else").await);
 	let sys = world.db.system("check partner proof");
 	let complete = || CompleteAttempt {
 		attempt_id: opened.attempt_id.clone(),
 	};
-	let first = read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
-	let retry = read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
-	assert_eq!(first, retry);
-	assert_eq!(first["recorded"], true);
+	for status in ["accepted", "duplicate"] {
+		assert_eq!(
+			read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await,
+			json!({"eventId":"evt:walk-1","status":status,"attemptStatus":"verified"})
+		);
+	}
 	assert_eq!(
 		world
 			.call(&walker.identity, complete())
@@ -1080,15 +1297,11 @@ async fn confirmations_are_idempotent_and_never_transfer_to_another_participant(
 			AppProofPhase::Outcome(AttemptStatus::Verified)
 		))
 	);
-	for changed in [
-		confirmation(&action, "member", "walk-1", false),
-		confirmation(&action, "someone-else", "walk-1", true),
-		confirmation(&action, "member", "walk-2", true),
-	] {
-		assert_eq!(
-			post(&world, &app, CONFIRM, &changed).await.status(),
-			StatusCode::CONFLICT
-		);
+	let mut again = body.clone();
+	again["eventId"] = json!("evt:walk-2");
+	for (changed, error) in [(&others, "event_conflict"), (&again, "action_unavailable")] {
+		let refused = read(deliver(&world, &app, changed).await, StatusCode::CONFLICT).await;
+		assert_eq!(refused["error"], error);
 	}
 	assert_eq!(
 		world.call(&other.identity, status(&second)).await.unwrap(),
@@ -1114,19 +1327,6 @@ async fn confirmations_are_idempotent_and_never_transfer_to_another_participant(
 			.unwrap()
 			.verifier_type,
 		"verily-app"
-	);
-	let rejection = confirmation(&action, "someone-else", "other-1", false);
-	read(
-		post(&world, &app, CONFIRM, &rejection).await,
-		StatusCode::OK,
-	)
-	.await;
-	assert_eq!(
-		world.call(&other.identity, status(&second)).await.unwrap(),
-		Some((
-			"hiker".into(),
-			AppProofPhase::Outcome(AttemptStatus::Rejected)
-		))
 	);
 	assert_eq!(
 		ActionRow::query()
@@ -1195,10 +1395,10 @@ async fn a_confirmation_the_abuse_gate_holds_reaches_a_reviewer() {
 		let app = register(&world, &owner, "hiker").await;
 		let action = publish(&world, &app).await;
 		let opened = begin(&world, &walker, &action).await;
-		link(&world, &walker, &app, "member").await;
+		let body = event(&link(&world, &walker, &app, "member").await);
 		busy(&world, &walker, &action).await;
-		let body = confirmation(&action, "member", "walk-1", true);
-		read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
+		let held = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+		assert_eq!(held["attemptStatus"], "pendingReview");
 		let attempt = async || {
 			Attempt::get(
 				&world.db.system("read the held attempt"),
@@ -1216,6 +1416,10 @@ async fn a_confirmation_the_abuse_gate_holds_reaches_a_reviewer() {
 			.unwrap();
 		assert_eq!(queue.len(), 1);
 		assert_eq!(queue[0].kind, ProofKind::App);
+		assert_eq!(
+			queue[0].measured,
+			Some(ProofMeasurement::App { confirmed: true })
+		);
 		assert_eq!(queue[0].media_review_url, None);
 		world
 			.call(
@@ -1236,60 +1440,6 @@ async fn a_confirmation_the_abuse_gate_holds_reaches_a_reviewer() {
 }
 
 #[tokio::test]
-async fn blocked_settlement_rolls_back_the_receipt_and_proof_so_the_partner_can_retry() {
-	let world = world().await;
-	let owner = world.person("owner@example.test").await;
-	let person = world.person("person@example.test").await;
-	let app = register(&world, &owner, "hiker").await;
-	let action = publish(&world, &app).await;
-	link(&world, &person, &app, "member").await;
-	let body = confirmation(&action, "member", "event", true);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
-	let opened = begin(&world, &person, &action).await;
-	let sys = world.db.system("simulate held partner proof");
-	let mut hold = verily_backend::schema::NewModerationCaseRow {
-		reporter_id: owner.account(),
-		owner_id: None,
-		target_kind: "attempt".into(),
-		target_id: opened.attempt_id,
-		reason: "unsafe_location".into(),
-		holds_on_report: false,
-		status: "held".into(),
-		notes: None,
-		assigned_moderator_id: None,
-	}
-	.insert(&sys)
-	.await
-	.unwrap();
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::CONFLICT
-	);
-	assert!(!Evidence::query().exists(&sys).await.unwrap());
-	assert!(!EvidenceDecision::query().exists(&sys).await.unwrap());
-	assert!(
-		!VerilyAppConfirmationRow::query()
-			.exists(&sys)
-			.await
-			.unwrap()
-	);
-	hold.status = "cleared".into();
-	hold.save(&sys).await.unwrap();
-	read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
-	assert_eq!(
-		ActionRow::query()
-			.one(&sys)
-			.await
-			.unwrap()
-			.verified_completions,
-		1
-	);
-}
-
-#[tokio::test]
 async fn ambiguous_or_disabled_accounts_cannot_supply_partner_proof() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
@@ -1297,9 +1447,9 @@ async fn ambiguous_or_disabled_accounts_cannot_supply_partner_proof() {
 	let other = world.person("other@example.test").await;
 	let app = register(&world, &owner, "hiker").await;
 	let action = publish(&world, &app).await;
-	link(&world, &person, &app, "member").await;
+	let subject = link(&world, &person, &app, "member").await;
 	let opened = begin(&world, &person, &action).await;
-	let body = confirmation(&action, "member", "event", true);
+	let body = event(&subject);
 	for (account_id, external) in [(other.account(), "member"), (person.account(), "duplicate")] {
 		let mut extra = NewVerilyAppLinkRow {
 			app_id: Id::from_uuid(app.app.id.parse().unwrap()),
@@ -1314,10 +1464,7 @@ async fn ambiguous_or_disabled_accounts_cannot_supply_partner_proof() {
 			world.call(&person.identity, status(&opened)).await.unwrap(),
 			Some(("hiker".into(), AppProofPhase::LinkFirst))
 		);
-		assert_eq!(
-			post(&world, &app, CONFIRM, &body).await.status(),
-			StatusCode::NOT_FOUND
-		);
+		undecided(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
 		extra.delete(&world.db).await.unwrap();
 	}
 	world
@@ -1325,10 +1472,7 @@ async fn ambiguous_or_disabled_accounts_cannot_supply_partner_proof() {
 		.disable(person.account(), &leptoskit_auth::RequestInfo::default())
 		.await
 		.unwrap();
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::FORBIDDEN
-	);
+	undecided(deliver(&world, &app, &body).await, StatusCode::FORBIDDEN).await;
 	assert!(
 		!VerilyAppConfirmationRow::query()
 			.exists(&world.db)
@@ -1345,10 +1489,10 @@ async fn a_replacement_link_cannot_replay_an_old_confirmation() {
 	let successor = world.person("successor@example.test").await;
 	let app = register(&world, &owner, "hiker").await;
 	let action = publish(&world, &app).await;
-	link(&world, &person, &app, "member").await;
+	let subject = link(&world, &person, &app, "member").await;
 	begin(&world, &person, &action).await;
-	let body = confirmation(&action, "member", "event", true);
-	read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
+	let body = event(&subject);
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
 	world
 		.call(
 			&person.identity,
@@ -1358,16 +1502,19 @@ async fn a_replacement_link_cannot_replay_an_old_confirmation() {
 		)
 		.await
 		.unwrap();
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
-	link(&world, &successor, &app, "member").await;
+	let unknown = read(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
+	assert_eq!(unknown["error"], "unknown_subject");
+	let inherited = link(&world, &successor, &app, "member").await;
+	assert_ne!(inherited, subject);
 	let opened = begin(&world, &successor, &action).await;
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::CONFLICT
-	);
+	let unknown = read(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
+	assert_eq!(unknown["error"], "unknown_subject");
+	let conflict = read(
+		deliver(&world, &app, &event(&inherited)).await,
+		StatusCode::CONFLICT,
+	)
+	.await;
+	assert_eq!(conflict["error"], "event_conflict");
 	assert_eq!(
 		world
 			.call(&successor.identity, status(&opened))
@@ -1387,11 +1534,13 @@ async fn a_replacement_link_cannot_replay_an_old_confirmation() {
 		)
 		.await
 		.unwrap();
-	let fresh = confirmation(&action, "member", "new-event", true);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &fresh).await.status(),
-		StatusCode::FORBIDDEN
-	);
+	let mut fresh = event(&inherited);
+	fresh["eventId"] = json!("evt:walk-2");
+	undecided(
+		deliver(&world, &app, &fresh).await,
+		StatusCode::UNAUTHORIZED,
+	)
+	.await;
 	assert_not_found(world.call(&successor.identity, status(&opened)).await);
 }
 
@@ -1498,6 +1647,12 @@ async fn an_action_says_when_its_app_cannot_confirm_it() {
 			};
 			let started = world.call(&walker.identity, start).await;
 			assert_eq!(started.is_ok(), expected == Open, "{started:?}");
+			// Nor can they go on with what they started while it was open.
+			let read = GetAction {
+				action_id: action.clone(),
+			};
+			let page = world.call(&walker.identity, read).await.unwrap();
+			assert_eq!(page.mine.unwrap().can_continue, expected == Open);
 		}
 		// Nobody can start a draft anyway, and that is the first thing to change.
 		assert_eq!(availability(&owner, &unpublished).await, Draft);
@@ -1527,13 +1682,54 @@ async fn an_action_says_when_its_app_is_gone() {
 			Some(ActionAvailability::AppUnavailable)
 		);
 	}
+	let stands = listed(&world, &owner, &action).await;
+	assert_eq!(stands, ActionAvailability::AppUnavailable);
 	let start = BeginAttempt { action_id: action };
 	let refused = world.call(&walker.identity, start).await.unwrap_err();
 	assert!(matches!(refused, leptoskit_rpc::Error::NotFound(_)));
 	assert_eq!(refused.message(), "appProofUnavailable");
 }
 
-/// Without an answer about the App, the page mustn't promise that it's open.
+/// The page and the list never trust more than starting does: only an App of the
+/// action's own creator, named by a rule that starting accepts.
+#[tokio::test]
+async fn an_action_needs_its_creators_own_app_and_a_rule_that_works() {
+	use ActionAvailability::{AppUnavailable, Open};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let other = world.person("other@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action_id = publish(&world, &app).await;
+	let system = world.db.system("change an App and a rule in a test");
+	let app_id = Id::from_uuid(app.app.id.parse().unwrap());
+	let id = Id::<ActionRow>::from_uuid(action_id.parse().unwrap());
+	for (app_owner, required, stands) in [
+		(&other, true, AppUnavailable),
+		(&owner, false, AppUnavailable),
+		(&owner, true, Open),
+	] {
+		let mut row = VerilyAppRow::get(&system, app_id).await.unwrap();
+		row.owner_id = app_owner.account();
+		row.save(&system).await.unwrap();
+		let mut row = ActionRow::get(&system, id).await.unwrap();
+		let mut rules: Value = serde_json::from_str(&row.requirements_json).unwrap();
+		rules[0]["draft"]["isRequired"] = json!(required);
+		row.requirements_json = rules.to_string();
+		row.save(&system).await.unwrap();
+
+		assert_eq!(listed(&world, &owner, &action_id).await, stands);
+		let start = BeginAttempt {
+			action_id: action_id.clone(),
+		};
+		let started = world.call(&walker.identity, start).await;
+		assert_eq!(started.is_ok(), stands == Open, "{started:?}");
+	}
+}
+
+/// Without an answer about the App, neither the page nor the list may promise
+/// that it's open. Nobody asks about Apps for actions without one.
 #[tokio::test]
 async fn an_app_check_that_fails_is_an_error() {
 	let world = world().await;
@@ -1541,6 +1737,7 @@ async fn an_app_check_that_fails_is_an_error() {
 	let walker = world.person("walker@example.test").await;
 	let app = register(&world, &owner, "hiker").await;
 	let action = publish_as(&world, &app, "stroll").await;
+	let photo = photo_action(&world, &walker).await;
 	world
 		.db
 		.system("break the Apps table in a test")
@@ -1567,6 +1764,191 @@ async fn an_app_check_that_fails_is_an_error() {
 		matches!(failed, Err(leptoskit_rpc::Error::Server(_))),
 		"{failed:?}"
 	);
+	let failed = world.call(&owner.identity, ListMyActions {}).await;
+	assert!(
+		matches!(failed, Err(leptoskit_rpc::Error::Server(_))),
+		"{failed:?}"
+	);
+	let stands = listed(&world, &walker, &photo).await;
+	assert_eq!(stands, ActionAvailability::Open);
+}
+
+/// A live action that asks for a photo, so no App has a say in it.
+async fn photo_action(world: &World, owner: &Person) -> String {
+	let draft = DraftInput {
+		title: "Photograph the oak".into(),
+		summary: "Take a photo of the oak by the gate.".into(),
+		place_name: "The old oak".into(),
+		proofs: vec![ProofKind::Photo],
+		..DraftInput::blank()
+	};
+	let saved = world.call(&owner.identity, save_draft(draft)).await;
+	let live = PublishAction {
+		action_id: saved.unwrap().id,
+		revision: 1,
+		with_reward: false,
+	};
+	world.call(&owner.identity, live.clone()).await.unwrap();
+	live.action_id
+}
+
+/// The creator's list, which has to say what the page of each action says.
+async fn my_list(world: &World, owner: &Person) -> Vec<DraftRow> {
+	let rows = world.call(&owner.identity, ListMyActions {}).await.unwrap();
+	for row in &rows {
+		let read = GetAction {
+			action_id: row.id.clone(),
+		};
+		let page = world.call(&owner.identity, read).await.unwrap();
+		assert_eq!(row.availability, page.availability, "{}", row.title);
+	}
+	rows
+}
+
+/// Where the creator's list says that `action` stands.
+async fn listed(world: &World, owner: &Person, action: &str) -> ActionAvailability {
+	let rows = my_list(world, owner).await;
+	let row = rows.into_iter().find(|row| row.id == action).unwrap();
+	row.availability.unwrap()
+}
+
+async fn hold(world: &World, reporter: &Person, kind: &str, id: &str) {
+	NewModerationCaseRow {
+		reporter_id: reporter.account(),
+		owner_id: None,
+		target_kind: kind.into(),
+		target_id: id.into(),
+		reason: "unsafe_location".into(),
+		status: "held".into(),
+		holds_on_report: false,
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&world.db)
+	.await
+	.unwrap();
+}
+
+/// One App that can't confirm says nothing about the actions of another, or
+/// about those that need no App.
+#[tokio::test]
+async fn a_creators_list_says_which_actions_their_app_cannot_confirm() {
+	use ActionAvailability::{AppUnavailable, Draft, Open};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let reporter = world.person("reporter@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let other = register(&world, &owner, "climber").await;
+	let unpublished = draft(&world, &app).await;
+	let push = publish_as(&world, &app, "stroll").await;
+	let pull = pull_action(&world, &owner, &app).await;
+	let climb = publish_as(&world, &other, "climb").await;
+	let photo = photo_action(&world, &owner).await;
+
+	let hook = Some("https://partner.example/verify");
+	for (webhook_url, active, pushed, pulled) in [
+		(hook, true, Open, Open),
+		(None, true, Open, AppUnavailable),
+		(hook, false, AppUnavailable, AppUnavailable),
+	] {
+		let change = UpdateApp {
+			app_id: app.app.id.clone(),
+			name: "hiker".into(),
+			webhook_url: webhook_url.map(Into::into),
+			active,
+		};
+		world.call(&owner.identity, change).await.unwrap();
+		for (action, stands) in [
+			(&unpublished, Draft),
+			(&push, pushed),
+			(&pull, pulled),
+			(&climb, Open),
+			(&photo, Open),
+		] {
+			let case = format!("{webhook_url:?}, {active}");
+			assert_eq!(listed(&world, &owner, action).await, stands, "{case}");
+		}
+	}
+
+	hold(&world, &reporter, "app", &other.app.id).await;
+	assert_eq!(listed(&world, &owner, &climb).await, AppUnavailable);
+	assert_eq!(listed(&world, &owner, &photo).await, Open);
+}
+
+/// Whatever else keeps people out comes first, because the App alone wouldn't
+/// let them back in.
+#[tokio::test]
+async fn an_app_is_only_the_reason_when_nothing_else_is() {
+	use ActionAvailability::{AppUnavailable, Closed, Completed, Full, Held, NotYetOpen, Paused};
+	use chrono::Duration;
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let reporter = world.person("reporter@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let revoke = UpdateApp {
+		app_id: app.app.id.clone(),
+		name: "hiker".into(),
+		webhook_url: None,
+		active: false,
+	};
+	world.call(&owner.identity, revoke).await.unwrap();
+	assert_eq!(listed(&world, &owner, &action).await, AppUnavailable);
+
+	let before = Some(Utc::now() - Duration::days(1));
+	let after = Some(Utc::now() + Duration::days(1));
+	let id = Id::<ActionRow>::from_uuid(action.parse().unwrap());
+	for (status, opens_at, closes_at, limit, stands) in [
+		("active", after, None, None, NotYetOpen),
+		("active", None, before, None, Closed),
+		("active", None, None, Some(0), Full),
+		("paused", None, None, None, Paused),
+		("completed", None, None, None, Completed),
+		("active", before, after, Some(1), AppUnavailable),
+	] {
+		let mut row = ActionRow::get(&world.db, id).await.unwrap();
+		status.clone_into(&mut row.status);
+		row.opens_at = opens_at;
+		row.closes_at = closes_at;
+		row.max_verified_completions = limit;
+		row.save(&world.db).await.unwrap();
+		assert_eq!(listed(&world, &owner, &action).await, stands, "{status}");
+	}
+	hold(&world, &reporter, "action", &action).await;
+	assert_eq!(listed(&world, &owner, &action).await, Held);
+}
+
+/// Resuming only asks whether the App is on. Its name can be older than the
+/// rule about names, and then it still can't confirm anyone.
+#[tokio::test]
+async fn pausing_and_resuming_answer_with_what_the_list_says() {
+	use ActionAvailability::{AppUnavailable, Open, Paused};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	for (name, resumed) in [("hiker", Open), ("hiker\u{202e}", AppUnavailable)] {
+		let system = world.db.system("name an App in a test");
+		let id = Id::from_uuid(app.app.id.parse().unwrap());
+		let mut row = VerilyAppRow::get(&system, id).await.unwrap();
+		name.clone_into(&mut row.name);
+		row.save(&system).await.unwrap();
+		for (paused, stands) in [(true, Paused), (false, resumed)] {
+			let change = PauseAction {
+				action_id: action.clone(),
+				paused,
+			};
+			let mut answer = world.call(&owner.identity, change).await.unwrap();
+			assert_eq!(answer.availability, Some(stands), "{name:?}");
+			let rows = my_list(&world, &owner).await;
+			// Only the list counts who took it up.
+			answer.uptake = rows[0].uptake;
+			assert_eq!(rows, [answer], "{name:?}");
+		}
+	}
 }
 
 fn ask(opened: &AttemptOpened) -> RequestAppVerification {
@@ -1701,13 +2083,10 @@ async fn a_replacement_mapping_cannot_inherit_a_waiting_pull_check() {
 		)
 		.await
 		.unwrap();
-	link(&world, &walker, &app, "member").await;
-	let mut body = confirmation(&action, "member", "old", true);
+	let mut body = event(&link(&world, &walker, &app, "member").await);
+	body["action"] = json!("pull-walk");
 	body["attempt"] = json!(opened.attempt_id);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
+	undecided(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
 	assert_eq!(
 		world.call(&walker.identity, status(&opened)).await.unwrap(),
 		Some(("hiker".into(), AppProofPhase::Retry))
@@ -1735,41 +2114,52 @@ async fn only_the_bound_partner_can_answer_a_waiting_pull_for_the_exact_attempt(
 	let grant = grant(&world, &walker, &app).await;
 	let linked = read(exchange(&world, &app, &grant).await, StatusCode::OK).await;
 	let subject = linked["subject"].as_str().unwrap();
-	let mut body = confirmation(&action, subject, "answer", true);
+	let answer = |id: &str, subject: &str, attempt: Option<&str>| {
+		let mut body = event(subject);
+		body["eventId"] = json!(id);
+		body["action"] = json!("pull-walk");
+		if let Some(attempt) = attempt {
+			body["attempt"] = json!(attempt);
+		}
+		body
+	};
+	let refused = async |body: &Value, status| {
+		read(deliver(&world, &app, body).await, status).await["error"].clone()
+	};
 	world.call(&walker.identity, ask(&opened)).await.unwrap();
 	let sys = world.db.system("simulate partner pending without network");
-	body["attempt"] = json!(opened.attempt_id);
+	let own = Some(opened.attempt_id.as_str());
+	let early = answer("evt:early", subject, own);
 	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
+		refused(&early, StatusCode::CONFLICT).await,
+		"no_open_pull_check"
 	);
 	let mut check = VerilyAppPullCheckRow::query().one(&sys).await.unwrap();
 	check.attempts = 1;
 	check.save(&sys).await.unwrap();
+	// The sibling knows the walker too, but the check asked the other App.
+	let known = link(&world, &walker, &sibling, "member").await;
+	undecided(
+		deliver(&world, &sibling, &answer("evt:sibling", &known, own)).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
+	let unnamed = answer("evt:unnamed", subject, None);
 	assert_eq!(
-		post(&world, &sibling, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
+		refused(&unnamed, StatusCode::UNPROCESSABLE_ENTITY).await,
+		"pull_requires_attempt"
 	);
+	let nobodys = uuid::Uuid::new_v4().to_string();
+	let elsewhere = answer("evt:elsewhere", subject, Some(&nobodys));
 	assert_eq!(
-		post(
-			&world,
-			&app,
-			CONFIRM,
-			&confirmation(&action, subject, "answer", true)
-		)
-		.await
-		.status(),
-		StatusCode::NOT_FOUND
-	);
-	body["attempt"] = json!(uuid::Uuid::new_v4());
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
+		refused(&elsewhere, StatusCode::NOT_FOUND).await,
+		"unknown_attempt"
 	);
 	assert!(!Evidence::query().exists(&sys).await.unwrap());
-	body["attempt"] = json!(opened.attempt_id);
-	for _ in 0..2 {
-		read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
+	let body = answer("evt:answer", subject, own);
+	for status in ["accepted", "duplicate"] {
+		let reply = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+		assert_eq!(reply["status"], status);
 	}
 	assert_eq!(
 		world.call(&walker.identity, status(&opened)).await.unwrap(),
@@ -1790,15 +2180,21 @@ async fn only_the_bound_partner_can_answer_a_waiting_pull_for_the_exact_attempt(
 	);
 }
 
-#[tokio::test]
-async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call() {
-	let world = world().await;
+/// Someone's pull check that the App said is pending, a day after that.
+struct ExpiredPull {
+	app: VerilyAppCreated,
+	walker: Person,
+	subject: String,
+	opened: AttemptOpened,
+}
+
+async fn expired_pull(world: &World) -> ExpiredPull {
 	let owner = world.person("owner@example.test").await;
 	let walker = world.person("walker@example.test").await;
-	let app = register(&world, &owner, "hiker").await;
-	let action = pull_action(&world, &owner, &app).await;
-	let opened = begin(&world, &walker, &action).await;
-	link(&world, &walker, &app, "member").await;
+	let app = register(world, &owner, "hiker").await;
+	let action = pull_action(world, &owner, &app).await;
+	let opened = begin(world, &walker, &action).await;
+	let subject = link(world, &walker, &app, "member").await;
 	world.call(&walker.identity, ask(&opened)).await.unwrap();
 	let sys = world.db.system("age waiting pull");
 	let old = Utc::now() - chrono::Duration::hours(25);
@@ -1815,12 +2211,29 @@ async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call(
 		.run(&sys)
 		.await
 		.unwrap();
-	let mut body = confirmation(&action, "member", "late", true);
+	ExpiredPull {
+		app,
+		walker,
+		subject,
+		opened,
+	}
+}
+
+#[tokio::test]
+async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call() {
+	let world = world().await;
+	let ExpiredPull {
+		app,
+		walker,
+		subject,
+		opened,
+	} = expired_pull(&world).await;
+	let sys = world.db.system("inspect expired pull");
+	let mut body = event(&subject);
+	body["action"] = json!("pull-walk");
 	body["attempt"] = json!(opened.attempt_id);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
+	let late = read(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
+	assert_eq!(late["error"], "no_open_pull_check");
 	for expected in [1, 0] {
 		assert_eq!(
 			verily_backend::jobs::run_pull_check_sweep(&world.db, &world.backend)
@@ -1865,6 +2278,18 @@ async fn deliver(world: &World, app: &VerilyAppCreated, body: &Value) -> Respons
 	.await
 }
 
+/// An answer that decides nothing has no receipt, and leaves the event id free.
+async fn undecided(response: Response, expected: StatusCode) {
+	let code = match expected {
+		StatusCode::UNAUTHORIZED => "invalid_credentials",
+		StatusCode::FORBIDDEN => "account_unavailable",
+		StatusCode::NOT_FOUND => "not_found",
+		StatusCode::CONFLICT => "not_ready",
+		_ => "internal_error",
+	};
+	refusal(response, expected, code, None).await;
+}
+
 async fn deliver_raw(
 	world: &World,
 	app: &VerilyAppCreated,
@@ -1885,7 +2310,7 @@ async fn deliver_raw(
 }
 
 #[tokio::test]
-async fn event_replay_binds_normalized_time_and_cannot_cross_contracts_or_settle_twice() {
+async fn event_replay_binds_normalized_time_and_cannot_settle_twice() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let person = world.person("walker@example.test").await;
@@ -1941,11 +2366,6 @@ async fn event_replay_binds_normalized_time_and_cannot_cross_contracts_or_settle
 	body["occurredAt"] = json!((time + chrono::Duration::microseconds(1)).to_rfc3339());
 	let conflict = read(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
 	assert_eq!(conflict["error"], "event_conflict");
-	let verdict = confirmation(&action, "member", "evt:walk-1", true);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &verdict).await.status(),
-		StatusCode::CONFLICT
-	);
 	body["eventId"] = json!("another");
 	assert_eq!(
 		deliver(&world, &app, &body).await.status(),
@@ -2069,6 +2489,46 @@ async fn events_require_a_strict_object_and_fresh_timestamp_and_event() {
 }
 
 #[tokio::test]
+async fn an_event_is_read_from_one_whole_json_object_only() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject);
+	let text = body.to_string();
+	let ts = Utc::now().timestamp().to_string();
+	// The right values in the right order, but no fields.
+	let list = json!([
+		body["eventId"],
+		body["action"],
+		body["subject"],
+		body["occurredAt"]
+	]);
+	let unknown = text.replacen('{', r#"{"verified":true,"#, 1);
+	for (raw, error) in [
+		(list.to_string(), "invalid_json"),
+		("null".to_owned(), "invalid_json"),
+		(unknown.clone(), "invalid_field"),
+		// Cut off, and wrong before that.
+		(unknown.trim_end_matches('}').to_owned(), "invalid_json"),
+		(format!("{text}x"), "invalid_json"),
+		(String::new(), "invalid_json"),
+	] {
+		let refused = read(
+			deliver_raw(&world, &app, raw.clone(), &ts).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+		)
+		.await;
+		assert_eq!(refused["error"], error, "{raw}");
+	}
+	assert_nothing_recorded(&world).await;
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+}
+
+#[tokio::test]
 async fn event_subject_and_action_are_scoped_to_the_app_and_an_existing_unambiguous_attempt() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
@@ -2189,6 +2649,7 @@ async fn event_can_only_answer_the_linked_participants_pending_pull() {
 			.status,
 		"verified"
 	);
+	assert_fingerprints(&world, &body).await;
 	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
 }
 
@@ -2450,6 +2911,348 @@ async fn a_late_event_without_its_period_attempt_is_refused_and_creates_none() {
 	);
 }
 
+async fn confirmations(
+	world: &World,
+	owner: &Person,
+	app: &VerilyAppCreated,
+) -> Vec<VerilyAppConfirmation> {
+	let list = ListAppConfirmations {
+		app_id: app.app.id.clone(),
+	};
+	world.call(&owner.identity, list).await.unwrap()
+}
+
+/// Each event of the list with its code and the action it counted for.
+fn told(list: &[VerilyAppConfirmation]) -> Vec<(&str, Option<&str>, Option<&str>)> {
+	list.iter()
+		.map(|row| {
+			assert_eq!(row.accepted, row.action_title.is_some(), "{row:?}");
+			(
+				row.event_id.as_str(),
+				row.code.as_deref(),
+				row.action_title.as_deref(),
+			)
+		})
+		.collect()
+}
+
+#[tokio::test]
+async fn an_owner_sees_what_became_of_each_confirmation_but_not_of_whom() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let stranger = world.person("stranger@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sibling = register(&world, &owner, "sibling").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member-42").await;
+	assert_eq!(confirmations(&world, &owner, &app).await, []);
+
+	let named = |id: &str, change: &dyn Fn(&mut Value)| {
+		let mut body = event(&subject);
+		body["eventId"] = json!(id);
+		change(&mut body);
+		body
+	};
+	let send = async |body: &Value| {
+		let answer = deliver(&world, &app, body).await;
+		let status = answer.status();
+		(status, read(answer, status).await)
+	};
+	let started = Utc::now().timestamp();
+	let early = named("evt:early", &|_| {});
+	assert_eq!(send(&early).await.1["error"], "unknown_attempt");
+	let opened = begin(&world, &person, &action).await;
+	let other_action = named("evt:action", &|body| body["action"] = json!("swim"));
+	assert_eq!(send(&other_action).await.1["error"], "unknown_action");
+	let nobody = "vls_ZYXWVUTSRQPONMLKJIHGFE";
+	let other_subject = named("evt:subject", &|body| body["subject"] = json!(nobody));
+	assert_eq!(send(&other_subject).await.1["error"], "unknown_subject");
+	let done = named("evt:done", &|_| {});
+	assert_eq!(send(&done).await.1["status"], "accepted");
+	let again = named("evt:again", &|_| {});
+	assert_eq!(send(&again).await.1["error"], "action_unavailable");
+
+	// An event that comes again keeps its one entry. What was never decided has
+	// none: an id with other fields, a wrong key, and a malformed body.
+	assert_eq!(send(&done).await.1["status"], "duplicate");
+	assert_eq!(send(&early).await.1["duplicate"], true);
+	let conflict = named("evt:done", &|body| body["action"] = json!("swim"));
+	assert_eq!(send(&conflict).await.1["error"], "event_conflict");
+	let malformed = named("evt malformed", &|_| {});
+	assert_eq!(send(&malformed).await.1["error"], "invalid_field");
+	let mut wrong_key = app.clone();
+	wrong_key.api_key_once.push('x');
+	let refused = deliver(&world, &wrong_key, &named("evt:key", &|_| {})).await;
+	assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+	let list = confirmations(&world, &owner, &app).await;
+	assert_eq!(
+		told(&list),
+		[
+			("evt:again", Some("action_unavailable"), None),
+			("evt:done", Some("accepted"), Some("Take a walk")),
+			("evt:subject", Some("unknown_subject"), None),
+			("evt:action", Some("unknown_action"), None),
+			("evt:early", Some("unknown_attempt"), None),
+		]
+	);
+	let now = Utc::now().timestamp();
+	assert!(
+		list.iter()
+			.all(|row| (started..=now).contains(&row.received_at_unix))
+	);
+
+	let answer = serde_json::to_string(&list).unwrap();
+	for secret in [
+		subject.as_str(),
+		nobody,
+		"member-42",
+		"walker",
+		opened.attempt_id.as_str(),
+		&person.account().to_string(),
+		"digest",
+	] {
+		assert!(!answer.contains(secret), "{secret} in {answer}");
+	}
+
+	let mine = ListAppConfirmations {
+		app_id: app.app.id.clone(),
+	};
+	assert_unauthorized(world.call(&world.anonymous(), mine.clone()).await);
+	assert_not_found(world.call(&stranger.identity, mine).await);
+	assert_eq!(confirmations(&world, &owner, &sibling).await, []);
+
+	let revoke = UpdateApp {
+		app_id: app.app.id.clone(),
+		name: "hiker".into(),
+		webhook_url: None,
+		active: false,
+	};
+	world.call(&owner.identity, revoke).await.unwrap();
+	assert_eq!(confirmations(&world, &owner, &app).await, list);
+}
+
+#[tokio::test]
+async fn the_newest_fifty_confirmations_are_listed_whichever_way_they_ended() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sibling = register(&world, &owner, "sibling").await;
+	let action = Id::from_uuid(publish(&world, &app).await.parse().unwrap());
+	let sys = world.db.system("fill the confirmations of an app");
+	let now = Utc::now();
+	let accept = async |app: &VerilyAppCreated, event_id: String, verified, minutes| {
+		let row = NewVerilyAppConfirmationRow {
+			app_id: partner_app(app),
+			action_id: action,
+			external_user_id: "member".into(),
+			idempotency_key: event_id,
+			verified,
+			payload_digest: None,
+		}
+		.insert(&sys)
+		.await
+		.unwrap();
+		VerilyAppConfirmationRow::update()
+			.filter(|other| other.id.eq(row.id))
+			.set(
+				|row| row.created_at,
+				now - chrono::Duration::minutes(minutes),
+			)
+			.run(&sys)
+			.await
+			.unwrap();
+		row.id.to_string()
+	};
+	let refuse = async |event_id: String, minutes| {
+		let row = NewVerilyAppConfirmationReceiptRow {
+			app_id: partner_app(&app),
+			event_id,
+			payload_digest: support::digest(1),
+			rejection_code: "unknown_subject".into(),
+		}
+		.insert(&sys)
+		.await
+		.unwrap();
+		VerilyAppConfirmationReceiptRow::update()
+			.filter(|other| other.id.eq(row.id))
+			.set(
+				|row| row.created_at,
+				now - chrono::Duration::minutes(minutes),
+			)
+			.run(&sys)
+			.await
+			.unwrap();
+		row.id.to_string()
+	};
+	// Every fourth event was accepted, and the newest was stored last.
+	let mut expected = Vec::new();
+	for minutes in (1..=60).rev() {
+		let event_id = format!("evt:{minutes}");
+		if minutes % 4 == 0 {
+			accept(&app, event_id.clone(), true, minutes).await;
+		} else {
+			refuse(event_id.clone(), minutes).await;
+		}
+		expected.insert(0, event_id);
+	}
+	let ids = async || {
+		let list = confirmations(&world, &owner, &app).await;
+		list.into_iter().map(|row| row.event_id).collect::<Vec<_>>()
+	};
+	assert_eq!(ids().await, expected[..50]);
+
+	// More accepted ones than fit, and all at the same moment as the refused
+	// ones, so only their ids can order them. Another App's stay out.
+	let mut same = Vec::new();
+	for number in 0..60 {
+		let event_id = format!("evt:same-{number}");
+		let id = if number % 10 == 0 {
+			refuse(event_id.clone(), 0).await
+		} else {
+			accept(&app, event_id.clone(), true, 0).await
+		};
+		same.push((id, event_id));
+	}
+	accept(&sibling, "evt:sibling".into(), true, 0).await;
+	same.sort_unstable();
+	let newest = same.into_iter().rev().take(50);
+	let newest = newest.map(|(_, event_id)| event_id).collect::<Vec<_>>();
+	for _ in 0..2 {
+		assert_eq!(ids().await, newest);
+	}
+
+	// Only the request form from before the events could say that somebody
+	// didn't do it. The App's server got no code for that.
+	accept(&app, "old-1".into(), false, -1).await;
+	let list = confirmations(&world, &owner, &app).await;
+	assert_eq!(told(&list)[0], ("old-1", None, None));
+}
+
+/// How many rows of each kind [`fill_history`] stores.
+const HISTORY: i64 = 5_000;
+
+/// Stores everything that a busy App leaves behind, a row of each kind a minute.
+async fn fill_history(world: &World, app: &str, action: &str, member: Id<leptoskit_auth::Account>) {
+	let sys = world.db.system("fill an App's history");
+	for (table, columns, values) in [
+		(
+			"verily_app_confirmations",
+			"action_id, external_user_id, idempotency_key, verified, created_at",
+			format!("'{action}', 'old-' || n, 'evt:old-' || n, true, at"),
+		),
+		(
+			"verily_app_links",
+			"account_id, external_user_id, subject, created_at",
+			format!("'{member}', 'old-' || n, 'vls_' || lpad(n::text, 22, '0'), at"),
+		),
+		(
+			"verily_app_webhook_deliveries",
+			"event_type, payload_json, status, attempts, created_at, updated_at",
+			"'webhook.test', '{}', 'delivered', 1, at, at".to_owned(),
+		),
+		(
+			"verification_requests",
+			"participant_id, subject, accepted_at, kind, checks_content, spoken_challenge, \
+			 share_evidence, redirect_uri, status, expires_at, created_at, updated_at",
+			format!(
+				"'{member}', 'vls_old-' || n, at, 'photo', false, false, false, \
+				 'https://partner.example/done', 'completed', at, at, at"
+			),
+		),
+	] {
+		let fill = format!(
+			"INSERT INTO {table} (id, app_id, {columns}) SELECT gen_random_uuid(), '{app}', {values} \
+			 FROM (SELECT n, now() - n * interval '1 minute' AS at FROM generate_series(1, \
+			 {HISTORY}) n) old"
+		);
+		for sql in [fill, format!("ANALYZE {table}")] {
+			sys.execute(Statement::new(sql, Vec::new())).await.unwrap();
+		}
+	}
+}
+
+/// The next event is answered without reading the ones before it. A lookup finds
+/// one row at most and the owner's list fifty, so what `PostgreSQL` counts as
+/// read must stay far below what is stored. That needs no clock and no plan.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_partner_lookups_test with PostGIS"]
+async fn postgres_answers_an_app_without_reading_its_history() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_partner_lookups_test");
+	// Names the connections whose reads count.
+	let mut named = parsed;
+	named
+		.query_pairs_mut()
+		.append_pair("application_name", "partner_lookups_test");
+	let db = Db::connect(named.as_str()).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = support::world_on(db);
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let newcomer = world.person("newcomer@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &walker, &app, "member").await;
+	begin(&world, &walker, &action).await;
+	fill_history(&world, &app.app.id, &action, owner.account()).await;
+
+	let answer = deliver(&world, &app, &event(&subject)).await;
+	let answer = read(answer, StatusCode::ACCEPTED).await;
+	assert_eq!(answer["status"], "accepted");
+	link(&world, &newcomer, &app, "newcomer").await;
+	let list = ListAppDeliveries {
+		app_id: app.app.id.clone(),
+	};
+	let calls = world.call(&owner.identity, list).await.unwrap();
+	assert_eq!(calls.len(), 50);
+
+	// A connection has reported all that it read once it has ended.
+	let after = Db::connect(&url).await.unwrap();
+	let after = after.system("count what the requests read");
+	let ended = after
+		.fetch(Statement::new(
+			"SELECT bool_and(pg_terminate_backend(pid, 30000)) FROM pg_stat_activity WHERE datname = \
+			 current_database() AND application_name = 'partner_lookups_test'",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	assert_eq!(ended, [[leptoskit_db::Value::Bool(true)]]);
+	let counts = after
+		.fetch(Statement::new(
+			"SELECT relname::text, n_tup_ins, seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables \
+			 WHERE relname IN ('verily_app_confirmations', 'verily_app_links', \
+			 'verily_app_webhook_deliveries', 'verification_requests')",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	assert_eq!(counts.len(), 4);
+	for row in counts {
+		let [
+			leptoskit_db::Value::Text(table),
+			leptoskit_db::Value::Int(stored),
+			leptoskit_db::Value::Int(seen),
+		] = &row[..]
+		else {
+			panic!("{row:?}");
+		};
+		assert!(*stored >= HISTORY, "{table} counts {stored} stored rows");
+		assert!(*seen < HISTORY / 10, "{seen} rows of {table} were read");
+	}
+}
+
 /// The App's stored confirmation budget, read outside the request it bounds.
 async fn budget(world: &World, app: &VerilyAppCreated) -> (Option<chrono::DateTime<Utc>>, i64) {
 	let row = VerilyAppRow::get(&world.db, partner_app(app))
@@ -2564,6 +3367,893 @@ async fn a_malformed_authenticated_delivery_still_spends_a_slot() {
 	assert_eq!(budget(&world, &app).await.1, 2);
 }
 
+/// A migrated `PostgreSQL` database that no other test uses.
+async fn empty_postgres(name: &str) -> Db {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path().trim_start_matches('/'), name);
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	db
+}
+
+/// Confirms on one server that a test shares between its requests, as an App
+/// that sends several at once does.
+async fn confirm_on(server: Router, key: String, body: String) -> Response {
+	post_on(server, CONFIRM, key, body).await
+}
+
+async fn post_on(server: Router, path: &str, key: String, body: String) -> Response {
+	let request = Request::post(path)
+		.header("authorization", format!("Bearer {key}"))
+		.header("content-type", "application/json")
+		.header("Verily-Timestamp", Utc::now().timestamp())
+		.body(Body::from(body))
+		.unwrap();
+	server.oneshot(request).await.unwrap()
+}
+
+/// How many connections wait for a row somebody else has locked, and how many of
+/// those have already written to the confirmations.
+async fn waiting(world: &World) -> (i64, i64) {
+	let rows = world
+		.db
+		.system("see who waits for a lock")
+		.fetch(Statement::new(
+			"SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = \
+			 a.pid AND l.relation = 'verily_app_confirmations'::regclass AND l.mode = \
+			 'RowExclusiveLock')) FROM pg_stat_activity a WHERE a.datname = current_database() AND \
+			 a.wait_event_type = 'Lock'",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	let [
+		leptoskit_db::Value::Int(all),
+		leptoskit_db::Value::Int(wrote),
+	] = rows[0][..]
+	else {
+		panic!("{rows:?}");
+	};
+	(all, wrote)
+}
+
+/// How many connections are inside a transaction, waiting or not. The one that
+/// asks doesn't count.
+async fn in_transaction(world: &World) -> i64 {
+	let rows = world
+		.db
+		.system("see who is inside a transaction")
+		.fetch(Statement::new(
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND \
+			 backend_type = 'client backend' AND xact_start IS NOT NULL AND pid <> \
+			 pg_backend_pid()",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	let [leptoskit_db::Value::Int(all)] = rows[0][..] else {
+		panic!("{rows:?}");
+	};
+	all
+}
+
+/// The most connections that wait for a row at the same time, until `done`.
+async fn most_waiting(world: &World, done: impl Future<Output = ()>) -> i64 {
+	let mut done = std::pin::pin!(done);
+	let mut most = 0;
+	loop {
+		most = most.max(waiting(world).await.0);
+		let pause = tokio::time::sleep(std::time::Duration::from_millis(5));
+		tokio::select! {
+			() = &mut done => return most,
+			() = pause => {}
+		}
+	}
+}
+
+/// Sends `requests`, and hangs up on each before it can be answered.
+async fn hang_up<F: Future>(requests: impl IntoIterator<Item = F>) {
+	for request in requests {
+		let _ = tokio::time::timeout(std::time::Duration::from_millis(50), request).await;
+	}
+}
+
+/// A window lets exactly 120 requests in, however many come at once, whichever
+/// key they carry and whatever becomes of them. The others learn when to return.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_budget_test with PostGIS"]
+async fn postgres_an_app_spends_exactly_its_budget_at_once() {
+	let world = support::world_on(empty_postgres("verily_app_budget_test").await);
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let rotate = RotateAppKey {
+		app_id: app.app.id.clone(),
+	};
+	let second = world.call(&owner.identity, rotate).await.unwrap();
+	let keys = [app.api_key_once.clone(), second.api_key_once];
+	let server = router(world.db.clone(), world.backend.clone());
+
+	let mut requests = JoinSet::new();
+	for n in 0..200 {
+		let (server, key) = (server.clone(), keys[n % 2].clone());
+		requests.spawn(async move {
+			// Half of them confirm nothing, and half ask about an action.
+			if n % 4 < 2 {
+				return confirm_on(server, key, "{}".to_owned()).await;
+			}
+			let request = Request::get("/api/v1/actions?actionKey=walk")
+				.header("authorization", format!("Bearer {key}"))
+				.header("Verily-Timestamp", Utc::now().timestamp())
+				.body(Body::empty())
+				.unwrap();
+			server.oneshot(request).await.unwrap()
+		});
+	}
+	let answers = requests.join_all().await;
+	let (limited, admitted): (Vec<_>, Vec<_>) = answers
+		.iter()
+		.partition(|answer| answer.status() == StatusCode::TOO_MANY_REQUESTS);
+	for answer in &admitted {
+		let status = answer.status();
+		assert!(
+			matches!(status, StatusCode::OK | StatusCode::UNPROCESSABLE_ENTITY),
+			"{status}"
+		);
+	}
+	assert_eq!((admitted.len(), limited.len()), (120, 80));
+	for answer in limited {
+		assert!((1..=61).contains(&retry_after(answer)));
+	}
+	assert_eq!(budget(&world, &app).await.1, 120);
+}
+
+/// A request waits for its App's row, but not for ever, and then sees the App as
+/// it has become. A transaction that only points to the App is not in its way, and
+/// however many wait, they leave the server's other connections alone.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_budget_wait_test with PostGIS"]
+async fn postgres_a_request_waits_a_bounded_time_for_its_apps_budget() {
+	let world = support::world_on(empty_postgres("verily_app_budget_wait_test").await);
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sys = world.db.system("hold an App's row");
+	let server = router(world.db.clone(), world.backend.clone());
+	let send = || confirm_on(server.clone(), app.api_key_once.clone(), "{}".to_owned());
+
+	// What a foreign key takes when a confirmation is stored.
+	let settling = sys.begin().await.unwrap();
+	settling
+		.execute(Statement::new(
+			"SELECT id FROM verily_apps FOR KEY SHARE",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	assert_eq!(send().await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+	settling.rollback().await.unwrap();
+	assert_eq!(budget(&world, &app).await.1, 1);
+
+	let turn_off = async || {
+		let owner = sys.begin().await.unwrap();
+		VerilyAppRow::update()
+			.filter(|row| row.id.eq(partner_app(&app)))
+			.set(|row| row.active, false)
+			.run(&owner)
+			.await
+			.unwrap();
+		owner
+	};
+	let stuck = turn_off().await;
+	let answer = tokio::time::timeout(std::time::Duration::from_secs(60), send()).await;
+	let answer = answer.expect("a request waits for its App's row for ever");
+	assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert!(support::eventually(async || waiting(&world).await.0 == 0).await);
+
+	// Each has an end of its own, and gets its turn when another one has gone.
+	let mut burst = JoinSet::new();
+	for n in 0..60 {
+		let request = send();
+		burst.spawn(async move {
+			tokio::time::sleep(std::time::Duration::from_millis(20 * n)).await;
+			assert_eq!(request.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+		});
+	}
+	let most = most_waiting(&world, async { drop(burst.join_all().await) }).await;
+	assert_eq!(most, 1, "connections that wait for one App's row");
+	// The last one began just before its end.
+	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+	assert_eq!(
+		waiting(&world).await.0,
+		0,
+		"connections that outlast their time"
+	);
+	assert_eq!(budget(&world, &app).await.1, 1);
+	// Neither does an App leave more behind that hangs up. What it sent counts.
+	let most = most_waiting(&world, hang_up((0..12).map(|_| send()))).await;
+	assert_eq!(most, 1, "connections that wait after their App hung up");
+	stuck.rollback().await.unwrap();
+	assert!(support::eventually(async || budget(&world, &app).await.1 == 13).await);
+
+	// Nothing waits to tell an App that its window is used up.
+	arrange_budget(&world, &app, Some(Utc::now()), 120).await;
+	let stuck = turn_off().await;
+	assert_eq!(send().await.status(), StatusCode::TOO_MANY_REQUESTS);
+	stuck.rollback().await.unwrap();
+	arrange_budget(&world, &app, Some(Utc::now()), 1).await;
+
+	let owner = turn_off().await;
+	let request = tokio::spawn(send());
+	assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
+	owner.commit().await.unwrap();
+	assert_eq!(request.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(budget(&world, &app).await.1, 1);
+	arrange_budget(&world, &app, Some(Utc::now()), 120).await;
+	assert_eq!(send().await.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Drops `request` the `waits`th time that it has to wait for something, and
+/// says whether it came to that.
+async fn give_up<T>(request: impl Future<Output = T>, waits: usize) -> bool {
+	let mut request = std::pin::pin!(request);
+	let mut waited = 0;
+	std::future::poll_fn(|context| {
+		if request.as_mut().poll(context).is_ready() {
+			return Poll::Ready(false);
+		}
+		waited += 1;
+		if waited == waits {
+			Poll::Ready(true)
+		} else {
+			Poll::Pending
+		}
+	})
+	.await
+}
+
+/// A request to a route that settles nothing for the App.
+struct Ask {
+	key: String,
+	path: String,
+	body: String,
+	/// The answer when nothing is in its way.
+	works: StatusCode,
+}
+
+impl Ask {
+	async fn send(&self, server: Router) -> Response {
+		post_on(server, &self.path, self.key.clone(), self.body.clone()).await
+	}
+}
+
+/// Exchanges a code, opens a verification request and collects a receipt with
+/// its code, each for an App of its own.
+async fn other_asks(world: &World) -> [Ask; 3] {
+	let owner = world.person("asker@example.test").await;
+	let person = world.person("answerer@example.test").await;
+	let sys = world.db.system("decline a verification request");
+	let request = json!({
+		"kind": "photo",
+		"check": "captureOnly",
+		"shareEvidence": false,
+		"redirectUri": URI,
+		"expiresInSeconds": 600,
+	});
+	let ask = |app: VerilyAppCreated, path: &str, body: &Value, works| Ask {
+		key: app.api_key_once,
+		path: path.to_owned(),
+		body: body.to_string(),
+		works,
+	};
+	let links = register(world, &owner, "links").await;
+	let code = grant(world, &person, &links).await;
+	let opens = register(world, &owner, "opens").await;
+	let collects = register(world, &owner, "collects").await;
+	let opened = post(world, &collects, REQUESTS, &request).await;
+	assert_eq!(opened.status(), StatusCode::CREATED);
+	let mut declined = VerificationRequestRow::query().one(&sys).await.unwrap();
+	declined.status = "declined".into();
+	declined.code_hash = Some(sha256_hex(b"walk"));
+	declined.code_expires_at = Some(declined.expires_at);
+	declined.save(&sys).await.unwrap();
+	let receipt = format!("{REQUESTS}/{}/receipt", declined.id);
+	[
+		ask(links, EXCHANGE, &code, StatusCode::OK),
+		ask(opens, REQUESTS, &request, StatusCode::CREATED),
+		ask(collects, &receipt, &json!({"code": "walk"}), StatusCode::OK),
+	]
+}
+
+/// How many links were made, link codes used, verification requests opened and
+/// receipt codes used.
+async fn kept(world: &World) -> [u64; 4] {
+	let sys = world.db.system("see what an App's requests have changed");
+	let links = VerilyAppLinkRow::query().count(&sys);
+	let codes = VerilyAppLinkCodeRow::query()
+		.filter(|row| row.exchanged_at.is_not_null())
+		.count(&sys);
+	let requests = VerificationRequestRow::query().count(&sys);
+	let receipts = VerificationRequestRow::query()
+		.filter(|row| row.code_used_at.is_not_null())
+		.count(&sys);
+	let (links, codes, requests, receipts) = tokio::join!(links, codes, requests, receipts);
+	[links, codes, requests, receipts].map(Result::unwrap)
+}
+
+/// Locks what each of [`other_asks`] writes or points to.
+async fn hold_rows(world: &World) -> leptoskit_db::Tx {
+	let sys = world.db.system("hold the rows that an App's requests need");
+	let tx = sys.begin().await.unwrap();
+	for table in [
+		"verily_app_link_codes",
+		"verily_apps",
+		"verification_requests",
+	] {
+		let sql = format!("SELECT id FROM {table} FOR UPDATE");
+		tx.execute(Statement::new(sql, Vec::new())).await.unwrap();
+	}
+	tx
+}
+
+/// A server with one connection, so that whoever asks for that next gets
+/// whatever a request left on it.
+async fn one_connection(world: &World) -> (Db, Router) {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let one = PoolOptions { max_connections: 1 };
+	let one = Db::connect_with(&url, one).await.unwrap();
+	(one.clone(), router(one, world.backend.clone()))
+}
+
+/// A request can be given up at any moment, by its App or at a time limit, and
+/// its connection isn't left in the middle of a transaction then. The next write
+/// on it would report success, and be lost.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_given_up_test with PostGIS"]
+async fn postgres_a_request_given_up_at_any_moment_loses_no_later_write() {
+	let world = support::world_on(empty_postgres("verily_app_given_up_test").await);
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let confirm = Ask {
+		key: app.api_key_once.clone(),
+		path: CONFIRM.to_owned(),
+		body: event(&subject).to_string(),
+		works: StatusCode::ACCEPTED,
+	};
+
+	for ask in other_asks(&world).await.iter().chain([&confirm]) {
+		let mut waits = 0;
+		loop {
+			waits += 1;
+			// A new connection has prepared nothing yet, so each request waits
+			// equally often.
+			let (one, server) = one_connection(&world).await;
+			let given_up = give_up(ask.send(server), waits).await;
+			let name = format!("hiker {waits}");
+			VerilyAppRow::update()
+				.filter(|row| row.id.eq(partner_app(&app)))
+				.set(|row| row.name, name.clone())
+				.run(&one.system("write after a request was given up"))
+				.await
+				.unwrap();
+			// Everybody else sees it.
+			let saved = VerilyAppRow::get(&world.db, partner_app(&app))
+				.await
+				.unwrap();
+			assert_eq!(saved.name, name, "lost a write after {}", ask.path);
+			if !given_up {
+				break;
+			}
+		}
+		// An exchange is one step. The others were given up in both of theirs: while
+		// the key was checked, or the budget charged, and while they settled.
+		let steps = if ask.path == EXCHANGE { 1 } else { 2 };
+		assert!(waits > steps, "{} was given up {waits} times", ask.path);
+	}
+	let server = router(world.db.clone(), world.backend.clone());
+	let answer = read(confirm.send(server).await, confirm.works).await;
+	assert_eq!(answer["status"], "duplicate");
+}
+
+/// An App hears in time that it can send its request again, and that's true:
+/// nothing of the first one happens after that, and its code still works.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_in_time_test with PostGIS"]
+async fn postgres_a_request_that_is_held_up_ends_in_its_time_and_changes_nothing() {
+	let world = support::world_on(empty_postgres("verily_app_in_time_test").await);
+	let asks = other_asks(&world).await;
+	let before = kept(&world).await;
+	let mut servers = Vec::new();
+	for _ in &asks {
+		servers.push(one_connection(&world).await);
+	}
+	let send = async || {
+		let sent = asks
+			.iter()
+			.zip(&servers)
+			.map(|(ask, (_, server))| ask.send(server.clone()));
+		let sent = futures_util::future::join_all(sent);
+		let answers = tokio::time::timeout(std::time::Duration::from_secs(20), sent).await;
+		answers.expect("a request waits for the database for ever")
+	};
+	let held_up = async || {
+		for (answer, ask) in send().await.iter().zip(&asks) {
+			let status = answer.status();
+			assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{}", ask.path);
+		}
+	};
+	let nothing_changes = async || {
+		for (one, _) in &servers {
+			for _ in 0..5 {
+				one.begin().await.unwrap().rollback().await.unwrap();
+			}
+		}
+		assert_eq!(kept(&world).await, before);
+	};
+
+	// None gets a connection until its time is over.
+	let mut held = Vec::new();
+	for (one, _) in &servers {
+		held.push(one.begin().await.unwrap());
+	}
+	held_up().await;
+	for connection in held {
+		connection.rollback().await.unwrap();
+	}
+	nothing_changes().await;
+
+	// Each waits for a row that it writes or points to.
+	let all_wait = async || {
+		let all = support::eventually(async || waiting(&world).await.0 == 3).await;
+		assert!(all, "requests that don't wait for a row");
+	};
+	let rows = hold_rows(&world).await;
+	tokio::join!(held_up(), all_wait());
+	let all_end = support::eventually(async || waiting(&world).await.0 == 0).await;
+	assert!(all_end, "connections that outlast their time");
+	rows.rollback().await.unwrap();
+	nothing_changes().await;
+
+	// Now it gets the row just before its end, and there's no time left for a
+	// commit that takes longer than usual.
+	let sys = world.db.system("make a commit slow");
+	sys.run_script(
+		"CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS
+		 $$ BEGIN PERFORM pg_sleep(0.3); RETURN NULL; END $$;
+		 CREATE CONSTRAINT TRIGGER wait AFTER UPDATE ON verily_app_link_codes
+		 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait();
+		 CREATE CONSTRAINT TRIGGER wait AFTER INSERT OR UPDATE ON verification_requests
+		 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait();",
+	)
+	.await
+	.unwrap();
+	let rows = hold_rows(&world).await;
+	tokio::join!(held_up(), async {
+		all_wait().await;
+		tokio::time::sleep(std::time::Duration::from_millis(9_800)).await;
+		rows.rollback().await.unwrap();
+	});
+	nothing_changes().await;
+	for (answer, ask) in send().await.iter().zip(&asks) {
+		assert_eq!(answer.status(), ask.works, "{}", ask.path);
+	}
+}
+
+/// An App can ask for several things at the same moment, on any number of
+/// servers, and what loses to another one is tried again. On one server they take
+/// turns, so an App that hangs up and asks again leaves one connection waiting.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_turns_test with PostGIS"]
+async fn postgres_an_app_asks_at_once_and_waits_on_one_connection() {
+	let world = support::world_on(empty_postgres("verily_app_turns_test").await);
+	let asks = other_asks(&world).await;
+	let [_, open, _] = &asks;
+	let server = || router(world.db.clone(), world.backend.clone());
+	let burst = futures_util::future::join_all((0..16).map(|_| open.send(server()))).await;
+	for answer in burst {
+		assert_eq!(answer.status(), open.works);
+	}
+
+	let rows = hold_rows(&world).await;
+	for (others, ask) in (0..).zip(&asks) {
+		// Two Apps can share a queue, and then they'd wait on one connection too.
+		let server = server();
+		let again = hang_up((0..8).map(|_| ask.send(server.clone())));
+		let most = most_waiting(&world, again).await;
+		assert_eq!(most, others + 1, "connections after {}", ask.path);
+	}
+	rows.rollback().await.unwrap();
+}
+
+/// A request doesn't wait until the use of its key is recorded. The record waits
+/// for the key's row, but only for a moment, and is lost then.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_key_use_test with PostGIS"]
+async fn postgres_a_keys_use_is_recorded_in_a_moment_or_not_at_all() {
+	let world = support::world_on(empty_postgres("verily_app_key_use_test").await);
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sys = world.db.system("hold a key's row");
+	let used = async || {
+		let key = VerilyAppKeyRow::query().one(&sys).await.unwrap();
+		key.last_used_at.is_some()
+	};
+	let wrong = json!({"code": "walk", "redirectUri": URI});
+
+	let other = sys.begin().await.unwrap();
+	other
+		.execute(Statement::new(
+			"SELECT id FROM verily_app_keys FOR UPDATE",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	invalid(exchange(&world, &app, &wrong).await).await;
+	assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
+	assert!(support::eventually(async || waiting(&world).await.0 == 0).await);
+	other.rollback().await.unwrap();
+	assert!(!used().await);
+	invalid(exchange(&world, &app, &wrong).await).await;
+	assert!(support::eventually(used).await);
+}
+
+/// A pull check and somebody else's decision about the same attempt both finish,
+/// because each has the attempt for itself before it stores anything that points
+/// to it. Two that share it would each wait until the other lets go of it.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_pull_order_test with PostGIS"]
+async fn postgres_a_pull_check_locks_its_attempt_before_it_writes() {
+	let world = support::world_on(empty_postgres("verily_app_pull_order_test").await);
+	let ExpiredPull { walker, opened, .. } = expired_pull(&world).await;
+	let sys = world.db.system("decide about an attempt");
+	let other = sys.begin().await.unwrap();
+	let sql = |text: &str| Statement::new(text, Vec::new());
+	// What a stored proof takes, and then what every decision does.
+	let share = sql("SELECT id FROM attempts FOR KEY SHARE");
+	other.execute(share).await.unwrap();
+	let decide = async {
+		assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
+		let lock = "SELECT a.id FROM attempts a JOIN actions act ON act.id = a.action_id FOR \
+		            UPDATE OF a, act";
+		other.execute(sql(lock)).await.unwrap();
+		other.commit().await.unwrap();
+	};
+	let sweep = verily_backend::jobs::run_pull_check_sweep(&world.db, &world.backend);
+	let (swept, ()) = tokio::join!(sweep, decide);
+	assert_eq!(swept.unwrap(), 1);
+	assert_eq!(
+		world.call(&walker.identity, status(&opened)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::Expired))
+	);
+}
+
+/// Everybody that an App confirms at once is confirmed, an event that comes
+/// several times counts once, and the owner can change the App meanwhile.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_bursts_test with PostGIS"]
+async fn postgres_confirms_everybody_that_an_app_sends_at_once() {
+	const PEOPLE: usize = 16;
+	const REPEATS: usize = 8;
+	let world = support::world_on(empty_postgres("verily_app_bursts_test").await);
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let mut events = Vec::new();
+	for n in 0..=PEOPLE {
+		let person = world.person(&format!("walker-{n}@example.test")).await;
+		let subject = link(&world, &person, &app, &format!("member-{n}")).await;
+		begin(&world, &person, &action).await;
+		let mut body = event(&subject);
+		body["eventId"] = json!(format!("evt:walk-{n}"));
+		events.push(body.to_string());
+	}
+	// The last one's event comes several times.
+	let last = events[PEOPLE].clone();
+	events.extend(vec![last; REPEATS - 1]);
+
+	let server = router(world.db.clone(), world.backend.clone());
+	let mut requests = JoinSet::new();
+	for body in events {
+		requests.spawn(confirm_on(server.clone(), app.api_key_once.clone(), body));
+	}
+	// The owner's change is refused when it loses too often to the budget, and
+	// they save it again.
+	let app_id = app.app.id.clone();
+	let rename = async {
+		let input = UpdateApp {
+			app_id: app_id.clone(),
+			name: "walker".into(),
+			webhook_url: None,
+			active: true,
+		};
+		while let Err(error) = world.call(&owner.identity, input.clone()).await {
+			assert!(error.is_contended(), "{error:?}");
+		}
+	};
+	let rotate = async {
+		let input = RotateAppKey {
+			app_id: app_id.clone(),
+		};
+		while let Err(error) = world.call(&owner.identity, input.clone()).await {
+			assert!(error.is_contended(), "{error:?}");
+		}
+	};
+	let (answers, (), ()) = tokio::join!(requests.join_all(), rename, rotate);
+	let mut told = std::collections::BTreeMap::<String, usize>::new();
+	for answer in answers {
+		let status = answer.status();
+		assert!(status.is_success(), "{status}");
+		let answer = read(answer, status).await;
+		*told
+			.entry(answer["status"].as_str().unwrap().to_owned())
+			.or_default() += 1;
+	}
+	let expected = [
+		("accepted".to_owned(), PEOPLE + 1),
+		("duplicate".to_owned(), REPEATS - 1),
+	];
+	assert_eq!(told, expected.into());
+	let sys = world.db.system("count what an App confirmed");
+	let stored = VerilyAppConfirmationRow::query().count(&sys).await.unwrap();
+	assert_eq!(stored, (PEOPLE + 1) as u64);
+	// The action's publishing spent two.
+	let spent = i64::try_from(2 + PEOPLE + REPEATS).unwrap();
+	assert_eq!(budget(&world, &app).await.1, spent);
+
+	// A deadlock ends in another try, so no answer shows it. A connection has
+	// reported all of its own once it has ended.
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let after = Db::connect(&url).await.unwrap();
+	let after = after.system("count the deadlocks");
+	for (sql, expected) in [
+		(
+			"SELECT bool_and(pg_terminate_backend(pid, 30000)) FROM pg_stat_activity WHERE datname = \
+			 current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()",
+			leptoskit_db::Value::Bool(true),
+		),
+		(
+			"SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+			leptoskit_db::Value::Int(0),
+		),
+	] {
+		let rows = after.fetch(Statement::new(sql, Vec::new())).await.unwrap();
+		assert_eq!(rows, [[expected]]);
+	}
+}
+
+/// Two confirmations for one action can't each hold a lock that the other needs,
+/// because each waits for the action before it writes anything that points to it.
+/// It waits a bounded time, in the database too, and the App can then send the
+/// same event again.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_lock_order_test with PostGIS"]
+async fn postgres_a_confirmation_locks_its_action_before_it_writes() {
+	let world = support::world_on(empty_postgres("verily_app_lock_order_test").await);
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject).to_string();
+	let server = router(world.db.clone(), world.backend.clone());
+	let send = || confirm_on(server.clone(), app.api_key_once.clone(), body.clone());
+
+	let sys = world.db.system("hold an action's row");
+	let other = sys.begin().await.unwrap();
+	other
+		.execute(Statement::new(
+			"SELECT id FROM actions FOR UPDATE",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	let request = tokio::spawn(send());
+	assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
+	assert_eq!(waiting(&world).await, (1, 0));
+	// The App's other requests end the same way. This one is on another server.
+	let path = format!("/api/v1/actions/{action}/pause");
+	let revision = json!({"expectedRevision": 2});
+	let busy = StatusCode::SERVICE_UNAVAILABLE;
+	let both = async { tokio::join!(request, write_action(&world, &app, &path, &revision, busy)) };
+	let answers = tokio::time::timeout(std::time::Duration::from_secs(60), both).await;
+	let (answer, _) = answers.expect("a request waits for its action for ever");
+	assert_eq!(answer.unwrap().status(), busy);
+	// When the first one ends, the second moves up and waits again. In between, it
+	// waits for nothing, and it would still pause the action if the row got free.
+	assert!(support::eventually(async || in_transaction(&world).await == 1).await);
+	other.rollback().await.unwrap();
+	let answer = read(send().await, StatusCode::ACCEPTED).await;
+	assert_eq!(answer["status"], "accepted");
+}
+
+/// A confirmation that is given up keeps its turn, so the App's others don't
+/// start to wait beside it. Its transaction ends soon after its time, although
+/// it waited for two rows, each for less than that.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_left_behind_test with PostGIS"]
+async fn postgres_a_confirmation_that_is_given_up_ends_in_its_time() {
+	let world = support::world_on(empty_postgres("verily_app_left_behind_test").await);
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject).to_string();
+	let server = router(world.db.clone(), world.backend.clone());
+	let send = || confirm_on(server.clone(), app.api_key_once.clone(), body.clone());
+
+	let sys = world.db.system("hold the rows that a confirmation needs");
+	let hold = async |table: &str| {
+		let tx = sys.begin().await.unwrap();
+		let sql = format!("SELECT id FROM {table} FOR UPDATE");
+		tx.execute(Statement::new(sql, Vec::new())).await.unwrap();
+		tx
+	};
+	let after = |seconds| tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+	// The last one that hangs up ends a second later at most.
+	let (later, end) = (after(6), after(11));
+	let first = hold("actions").await;
+	let most = most_waiting(&world, hang_up((0..8).map(|_| send()))).await;
+	assert_eq!(most, 1, "connections that wait after their App hung up");
+	tokio::time::sleep_until(later).await;
+	// Storing the confirmation needs the App, which nobody held before.
+	let second = hold("verily_apps").await;
+	first.rollback().await.unwrap();
+	assert!(support::eventually(async || waiting(&world).await == (1, 1)).await);
+	tokio::time::sleep_until(end).await;
+	assert_eq!(
+		waiting(&world).await.0,
+		0,
+		"connections that outlast their time"
+	);
+	second.rollback().await.unwrap();
+	let answer = read(send().await, StatusCode::ACCEPTED).await;
+	assert_eq!(answer["status"], "accepted");
+}
+
+/// Confirms on a server with one connection, and takes that away after `steps`
+/// uses of it until the App has heard that nothing happened. Returns how often
+/// it was charged and confirmed something by then, unless it was done before.
+async fn confirm_without_a_connection(
+	world: &World,
+	app: &VerilyAppCreated,
+	body: &str,
+	steps: usize,
+) -> Option<(i64, u64)> {
+	let kept = async || {
+		let stored = VerilyAppConfirmationRow::query()
+			.filter(|row| row.app_id.eq(partner_app(app)))
+			.count(&world.db.system("see what an App has confirmed"))
+			.await
+			.unwrap();
+		(budget(world, app).await.1, stored)
+	};
+	let pause = || tokio::time::sleep(std::time::Duration::from_millis(50));
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let one = PoolOptions { max_connections: 1 };
+	let one = Db::connect_with(&url, one).await.unwrap();
+	let server = router(one.clone(), world.backend.clone());
+	let mut held = one.begin().await.unwrap();
+	let (charged, stored) = kept().await;
+	let key = app.api_key_once.clone();
+	let request = tokio::spawn(confirm_on(server, key, body.to_owned()));
+	for _ in 0..steps {
+		// The request waits for the connection by now, and gets it first.
+		pause().await;
+		let (next, given) = tokio::join!(one.begin(), held.rollback());
+		given.unwrap();
+		held = next.unwrap();
+	}
+	pause().await;
+	if request.is_finished() {
+		read(request.await.unwrap(), StatusCode::ACCEPTED).await;
+		return None;
+	}
+	let before = kept().await;
+	let answer = request.await.unwrap();
+	assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE, "{steps}");
+	held.rollback().await.unwrap();
+	// Whatever still waited for the connection gets it before each of these.
+	for _ in 0..5 {
+		pause().await;
+		one.begin().await.unwrap().rollback().await.unwrap();
+	}
+	assert_eq!(kept().await, before, "changed after its time, {steps}");
+	Some((before.0 - charged, before.1 - stored))
+}
+
+/// A connection can come free for a request when its time is over, and then
+/// nothing is charged or stored any more: its App has heard that it has to send
+/// it again.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_late_connection_test with PostGIS"]
+async fn postgres_a_request_that_gets_a_connection_after_its_time_changes_nothing() {
+	let world = support::world_on(empty_postgres("verily_app_late_connection_test").await);
+	let person = world.person("walker@example.test").await;
+	let mut requests = Vec::new();
+	for steps in 0..12 {
+		let owner = world.person(&format!("owner-{steps}@example.test")).await;
+		let app = register(&world, &owner, &format!("hiker-{steps}")).await;
+		let action = publish(&world, &app).await;
+		let subject = link(&world, &person, &app, "member").await;
+		begin(&world, &person, &action).await;
+		requests.push((steps, app, event(&subject).to_string()));
+	}
+	let ends = futures_util::future::join_all(
+		requests
+			.iter()
+			.map(|(steps, app, body)| confirm_without_a_connection(&world, app, body, *steps)),
+	)
+	.await;
+	// They lost it before they were charged, between that and settling, and never.
+	for end in [Some((0, 0)), Some((1, 0)), None] {
+		assert!(ends.contains(&end), "{ends:?}");
+	}
+}
+
+/// A request whose key still works when its headers arrive, and not once its
+/// body has.
+fn revoked_meanwhile(
+	world: &World,
+	app: &VerilyAppCreated,
+	path: &str,
+	body: &Value,
+) -> Request<Body> {
+	let db = world.db.system("revoke a key while a body arrives");
+	let text = body.to_string();
+	let mut request = signed(app, "POST", path, "");
+	*request.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+		let mut key = VerilyAppKeyRow::query().one(&db).await.unwrap();
+		key.revoked_at = Some(Utc::now());
+		key.save(&db).await.unwrap();
+		Ok::<_, std::io::Error>(text)
+	}));
+	request
+}
+
+#[tokio::test]
+async fn a_key_revoked_while_the_body_arrives_redeems_no_code() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let body = grant(&world, &owner, &app).await;
+	let request = revoked_meanwhile(&world, &app, EXCHANGE, &body);
+	undecided(send(&world, request).await, StatusCode::UNAUTHORIZED).await;
+	let code = VerilyAppLinkCodeRow::query().one(&world.db).await.unwrap();
+	assert_eq!(code.exchanged_at, None);
+}
+
+#[tokio::test]
+async fn a_key_revoked_while_the_body_arrives_confirms_nothing_and_still_counts() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let before = budget(&world, &app).await.1;
+	let request = revoked_meanwhile(&world, &app, CONFIRM, &event(&subject));
+	undecided(send(&world, request).await, StatusCode::UNAUTHORIZED).await;
+	assert_eq!(budget(&world, &app).await.1, before + 1);
+	let sys = world.db.system("count what an App confirmed");
+	let stored = VerilyAppConfirmationRow::query().count(&sys).await.unwrap();
+	assert_eq!(stored, 0);
+}
+
 #[tokio::test]
 async fn an_unauthenticated_delivery_cannot_spend_the_app_budget() {
 	let world = world().await;
@@ -2643,7 +4333,11 @@ async fn a_settlement_the_server_must_retry_spends_exactly_one_slot() {
 		.unwrap();
 	// Settlement fails and rolls back, but the slot was already committed, so
 	// a retry of the same delivery cannot spend a second one.
-	assert!(!deliver(&world, &app, &body).await.status().is_success());
+	undecided(
+		deliver(&world, &app, &body).await,
+		StatusCode::INTERNAL_SERVER_ERROR,
+	)
+	.await;
 	assert_eq!(budget(&world, &app).await.1, 1);
 	world
 		.db
@@ -2666,14 +4360,7 @@ async fn a_successful_event_id_binds_its_fields_before_any_lookup() {
 	let body = event(&subject);
 	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
 	let sys = world.db.system("inspect the confirmation payload binding");
-	assert!(
-		VerilyAppConfirmationRow::query()
-			.one(&sys)
-			.await
-			.unwrap()
-			.payload_digest
-			.is_some()
-	);
+	assert_fingerprints(&world, &body).await;
 	// A field that would otherwise read as an unknown action is still the
 	// same event id with other fields.
 	let mut changed = body.clone();
@@ -2711,6 +4398,355 @@ async fn a_successful_event_id_binds_its_fields_before_any_lookup() {
 			.status,
 		"verified"
 	);
+}
+
+/// Checks what the one accepted event left behind to know its retry by. Rows
+/// that are already stored have to match, so neither format can change.
+async fn assert_fingerprints(world: &World, body: &Value) {
+	let sys = world.db.system("read an event's fingerprints");
+	let row = VerilyAppConfirmationRow::query().one(&sys).await.unwrap();
+	let proof = Evidence::query().one(&sys).await.unwrap();
+	let field = |name: &str| body[name].as_str().unwrap_or_default();
+	let (id, action, subject) = (field("eventId"), field("action"), field("subject"));
+	let link = VerilyAppLinkRow::query()
+		.filter(|l| l.app_id.eq(row.app_id) & l.subject.eq(Some(subject.to_owned())))
+		.one(&sys)
+		.await
+		.unwrap();
+	let at = chrono::DateTime::parse_from_rfc3339(field("occurredAt"))
+		.unwrap()
+		.timestamp_micros();
+	let attempt = field("attempt");
+	assert_eq!(
+		row.payload_digest.unwrap(),
+		sha256_hex(
+			format!("verily:confirmation-event:v1:{action}:{subject}:{at}:{attempt}:{id}")
+				.as_bytes()
+		)
+	);
+	let named = !attempt.is_empty();
+	assert_eq!(
+		proof.sha256_digest.unwrap(),
+		sha256_hex(
+			format!(
+				"verily:confirmation:{}:{}:{}:{}:event:{action}:{subject}:{at}:{named}:{id}",
+				row.id, link.id, proof.attempt_id, proof.requirement_key
+			)
+			.as_bytes()
+		)
+	);
+}
+
+/// Apps once had a second, undocumented way to confirm, with other fields and
+/// fewer checks, that could also say no after the fact.
+#[tokio::test]
+async fn the_old_request_form_is_refused_and_changes_nothing() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let opened = begin(&world, &person, &action).await;
+	let sys = world.db.system("inspect a refused confirmation");
+	let attempt = async || {
+		let id = Id::from_uuid(opened.attempt_id.parse().unwrap());
+		let row = Attempt::get(&sys, id).await.unwrap();
+		(row.status, row.updated_at)
+	};
+	let before = attempt().await;
+	assert_eq!(before.0, "collecting_evidence");
+	// Creating and publishing the action spent slots of the same budget.
+	arrange_budget(&world, &app, None, 0).await;
+	let mut spent = 0;
+	for verified in [true, false] {
+		for named in [None, Some(&opened.attempt_id)] {
+			let mut body = json!({
+				"actionId": action,
+				"externalUserId": "member",
+				"idempotencyKey": "walk-1",
+				"verified": verified,
+			});
+			if let Some(id) = named {
+				body["attempt"] = json!(id);
+			}
+			for sent in [None, Some(Utc::now().timestamp())] {
+				let answer = post_at(&world, &app, sent, CONFIRM, &body).await;
+				let status = StatusCode::UNPROCESSABLE_ENTITY;
+				let message = refusal(answer, status, "invalid_field", None).await;
+				assert!(message.contains("only: eventId, action, "), "{message}");
+				spent += 1;
+				assert_eq!(budget(&world, &app).await.1, spent);
+			}
+		}
+	}
+	assert_nothing_recorded(&world).await;
+	assert_eq!(attempt().await, before);
+	// Its key was never taken, so an event may use it.
+	let mut body = event(&subject);
+	body["eventId"] = json!("walk-1");
+	let accepted = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(accepted["status"], "accepted");
+}
+
+/// No answer kept, no proof, no decision, and nobody counted.
+async fn assert_nothing_recorded(world: &World) {
+	let sys = world.db.system("look for traces of a refused confirmation");
+	let confirmations = VerilyAppConfirmationRow::query().count(&sys).await.unwrap();
+	let receipts = VerilyAppConfirmationReceiptRow::query()
+		.count(&sys)
+		.await
+		.unwrap();
+	let evidence = Evidence::query().count(&sys).await.unwrap();
+	let decisions = EvidenceDecision::query().count(&sys).await.unwrap();
+	let action = ActionRow::query().one(&sys).await.unwrap();
+	assert_eq!(
+		(
+			confirmations,
+			receipts,
+			evidence,
+			decisions,
+			action.verified_completions
+		),
+		(0, 0, 0, 0, 0)
+	);
+}
+
+/// A confirmation stored before its fields were fingerprinted has no
+/// `payload_digest`, and neither has one that came in the old request form.
+#[tokio::test]
+async fn an_event_id_from_before_the_fingerprints_never_settles_twice() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject);
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	let sys = world.db.system("age a confirmation");
+	VerilyAppConfirmationRow::update()
+		.filter(|r| r.payload_digest.is_not_null())
+		.set(|r| r.payload_digest, None::<String>)
+		.run(&sys)
+		.await
+		.unwrap();
+	let conflict = async |body: &Value| {
+		let answer = read(deliver(&world, &app, body).await, StatusCode::CONFLICT).await;
+		assert_eq!(answer["error"], "event_conflict");
+	};
+
+	// The proof of an event still tells its retry from another event.
+	let replay = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(replay["status"], "duplicate");
+	let mut later = body.clone();
+	later["occurredAt"] = json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+	conflict(&later).await;
+
+	// The old form bound its proof to less, so no event is ever its retry,
+	// whether the App had said yes or no.
+	let row = VerilyAppConfirmationRow::query().one(&sys).await.unwrap();
+	let link = VerilyAppLinkRow::query().one(&sys).await.unwrap();
+	let proof = Evidence::query().one(&sys).await.unwrap();
+	let digest = sha256_hex(
+		format!(
+			"verily:confirmation:{}:{}:{}:{}",
+			row.id, link.id, proof.attempt_id, proof.requirement_key
+		)
+		.as_bytes(),
+	);
+	Evidence::update()
+		.filter(|e| e.id.eq(proof.id))
+		.set(|e| e.sha256_digest, Some(digest))
+		.run(&sys)
+		.await
+		.unwrap();
+	let mut stranger = body.clone();
+	stranger["subject"] = json!("vls_ZYXWVUTSRQPONMLKJIHGFE");
+	for verified in [true, false] {
+		VerilyAppConfirmationRow::update()
+			.filter(|r| r.id.eq(row.id))
+			.set(|r| r.verified, verified)
+			.run(&sys)
+			.await
+			.unwrap();
+		conflict(&body).await;
+		// The id is taken, so this answer isn't kept for it.
+		for _ in 0..2 {
+			let unknown = read(
+				deliver(&world, &app, &stranger).await,
+				StatusCode::NOT_FOUND,
+			)
+			.await;
+			assert_eq!(unknown["error"], "unknown_subject");
+			assert_eq!(unknown["duplicate"], false);
+		}
+	}
+	assert!(
+		!VerilyAppConfirmationReceiptRow::query()
+			.exists(&sys)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		VerilyAppConfirmationRow::query().count(&sys).await.unwrap(),
+		1
+	);
+	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
+}
+
+#[tokio::test]
+async fn an_app_cannot_confirm_its_own_creator() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &owner, &app, "member").await;
+	let opened = begin(&world, &owner, &action).await;
+	undecided(
+		deliver(&world, &app, &event(&subject)).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
+	assert_nothing_recorded(&world).await;
+	let sys = world.db.system("read the creator's own attempt");
+	let id = Id::from_uuid(opened.attempt_id.parse().unwrap());
+	assert_eq!(
+		Attempt::get(&sys, id).await.unwrap().status,
+		"collecting_evidence"
+	);
+}
+
+#[tokio::test]
+async fn a_revoked_key_cannot_confirm_and_the_next_one_can() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let mut app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject);
+	let next = RotateAppKey {
+		app_id: app.app.id.clone(),
+	};
+	let next = world.call(&owner.identity, next).await.unwrap();
+	let revoke = RevokeAppKey {
+		app_id: app.app.id.clone(),
+		key_id: app.app.keys[0].id.clone(),
+	};
+	world.call(&owner.identity, revoke).await.unwrap();
+	undecided(deliver(&world, &app, &body).await, StatusCode::UNAUTHORIZED).await;
+	assert_nothing_recorded(&world).await;
+	app.api_key_once = next.api_key_once;
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+}
+
+#[tokio::test]
+async fn events_that_arrive_together_complete_an_attempt_once() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject);
+	let mut other = body.clone();
+	other["eventId"] = json!("evt:walk-2");
+	let (first, retry, other) = tokio::join!(
+		deliver(&world, &app, &body),
+		deliver(&world, &app, &body),
+		deliver(&world, &app, &other)
+	);
+	let mut accepted = 0;
+	for answer in [first, retry, other] {
+		let status = answer.status();
+		let answer = read(answer, status).await;
+		match status {
+			StatusCode::ACCEPTED if answer["status"] == "accepted" => accepted += 1,
+			StatusCode::ACCEPTED => assert_eq!(answer["status"], "duplicate"),
+			_ => assert_eq!(answer["error"], "action_unavailable"),
+		}
+	}
+	assert_eq!(accepted, 1);
+	let sys = world.db.system("count what the events settled");
+	assert_eq!(
+		VerilyAppConfirmationRow::query().count(&sys).await.unwrap(),
+		1
+	);
+	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
+}
+
+#[tokio::test]
+async fn events_never_complete_an_action_more_often_than_it_allows() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let sys = world.db.system("leave room for one person");
+	let mut full = ActionRow::query().one(&sys).await.unwrap();
+	full.max_verified_completions = Some(1);
+	full.save(&sys).await.unwrap();
+	let mut events = Vec::new();
+	for name in ["first", "second"] {
+		let person = world.person(&format!("{name}@example.test")).await;
+		let subject = link(&world, &person, &app, name).await;
+		begin(&world, &person, &action).await;
+		let mut body = event(&subject);
+		body["eventId"] = json!(format!("evt:{name}"));
+		events.push(body);
+	}
+	let (first, second) = tokio::join!(
+		deliver(&world, &app, &events[0]),
+		deliver(&world, &app, &events[1])
+	);
+	let (won, lost) = if first.status() == StatusCode::ACCEPTED {
+		(first, second)
+	} else {
+		(second, first)
+	};
+	let won = read(won, StatusCode::ACCEPTED).await;
+	assert_eq!(won["attemptStatus"], "verified");
+	// The first one completed the action, so it's no longer open.
+	let lost = read(lost, StatusCode::UNPROCESSABLE_ENTITY).await;
+	assert_eq!(lost["error"], "occurred_outside_window");
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
+	assert_eq!(
+		Attempt::query()
+			.filter(|a| a.status.eq("verified"))
+			.count(&sys)
+			.await
+			.unwrap(),
+		1
+	);
+	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -2841,10 +4877,7 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 	let body = event(&subject);
 	// A safety hold is not a business rejection: nothing is recorded, and the
 	// App can send the same event id again.
-	assert_eq!(
-		deliver(&world, &app, &body).await.status(),
-		StatusCode::CONFLICT
-	);
+	undecided(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
 	assert_eq!(
 		VerilyAppConfirmationReceiptRow::query()
 			.count(&sys)
@@ -2859,6 +4892,7 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 			.unwrap()
 	);
 	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	assert!(!EvidenceDecision::query().exists(&sys).await.unwrap());
 	hold.status = "cleared".into();
 	hold.save(&sys).await.unwrap();
 	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
@@ -2881,4 +4915,437 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 			.verified_completions,
 		1
 	);
+}
+
+const ACTIONS: &str = "/api/v1/actions";
+const REQUESTS: &str = "/api/v1/verification-requests";
+/// No App has an action or a request with this id.
+const NOBODYS: &str = "0198bc26-4be5-7ca0-94d2-000000000a01";
+/// What a test sends that no answer may repeat.
+const SECRET: &str = "zebra";
+
+/// Every route that takes a key, with a body it can read. A read has none.
+fn routes() -> Vec<(&'static str, String, Value)> {
+	let revision = json!({"expectedRevision": 1});
+	let request = json!({
+		"kind": "video",
+		"check": "captureOnly",
+		"shareEvidence": false,
+		"redirectUri": URI,
+		"expiresInSeconds": 600,
+	});
+	vec![
+		("POST", CONFIRM.into(), event("vls_ABCDEFGHIJKLMNOPQRSTUV")),
+		("POST", ACTIONS.into(), json!({"actionKey": "walk"})),
+		(
+			"POST",
+			format!("{ACTIONS}/{NOBODYS}/publish"),
+			revision.clone(),
+		),
+		("POST", format!("{ACTIONS}/{NOBODYS}/pause"), revision),
+		(
+			"POST",
+			EXCHANGE.into(),
+			json!({"code": "walk", "redirectUri": URI}),
+		),
+		("POST", REQUESTS.into(), request),
+		(
+			"POST",
+			format!("{REQUESTS}/{NOBODYS}/receipt"),
+			json!({"code": "walk"}),
+		),
+		("GET", format!("{ACTIONS}?actionKey=walk"), Value::Null),
+		("GET", format!("{ACTIONS}/{NOBODYS}"), Value::Null),
+	]
+}
+
+fn signed(app: &VerilyAppCreated, method: &str, path: &str, body: &str) -> Request<Body> {
+	Request::builder()
+		.method(method)
+		.uri(path)
+		.header("authorization", format!("Bearer {}", app.api_key_once))
+		.header("content-type", "application/json")
+		.header("verily-timestamp", Utc::now().timestamp())
+		.body(Body::from(body.to_owned()))
+		.unwrap()
+}
+
+async fn send(world: &World, request: Request<Body>) -> Response {
+	let server = router(world.db.clone(), world.backend.clone());
+	server.oneshot(request).await.unwrap()
+}
+
+/// Three keys that worked once: one is revoked, one's App is, and one's owner
+/// closed their account.
+async fn dead_keys(world: &World) -> [String; 3] {
+	let owner = world.person("owner@example.test").await;
+	let revoked = register(world, &owner, "first").await;
+	let revoke = RevokeAppKey {
+		app_id: revoked.app.id.clone(),
+		key_id: revoked.app.keys[0].id.clone(),
+	};
+	world.call(&owner.identity, revoke).await.unwrap();
+	let off = register(world, &owner, "second").await;
+	let turn_off = UpdateApp {
+		app_id: off.app.id.clone(),
+		name: "second".into(),
+		webhook_url: None,
+		active: false,
+	};
+	world.call(&owner.identity, turn_off).await.unwrap();
+	let leaver = world.person("leaver@example.test").await;
+	let left = register(world, &leaver, "third").await;
+	let close = verily_app::ops::CloseAccount {
+		confirmation: "DELETE".into(),
+	};
+	world.call(&leaver.identity, close).await.unwrap();
+	[revoked, off, left].map(|app| format!("Bearer {}", app.api_key_once))
+}
+
+/// What is wrong with a request.
+enum Fault<'a> {
+	Header(&'a str, Option<&'a str>),
+	Body(&'a str),
+}
+
+#[tokio::test]
+async fn every_route_refuses_the_same_fault_in_the_same_words() {
+	use Fault::Body as Sends;
+	use Fault::Header as Has;
+	let world = world().await;
+	let owner = world.person("maker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let [revoked_key, revoked_app, closed_owner] = dead_keys(&world).await;
+	let now = Utc::now().timestamp();
+	let [early, late] = [now - 310, now + 310].map(|at| at.to_string());
+	let large = format!("{{}}{}", " ".repeat(16 * 1024));
+	let key = (StatusCode::UNAUTHORIZED, "invalid_credentials");
+	let clock = (StatusCode::UNAUTHORIZED, "invalid_timestamp");
+	let media = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+	let size = (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+	let json = (StatusCode::UNPROCESSABLE_ENTITY, "invalid_json");
+	for (name, (status, code), fault) in [
+		("no key", key, Has("authorization", None)),
+		("wrong key", key, Has("authorization", Some("Bearer zebra"))),
+		("no bearer", key, Has("authorization", Some("Basic zebra"))),
+		("revoked key", key, Has("authorization", Some(&revoked_key))),
+		("revoked App", key, Has("authorization", Some(&revoked_app))),
+		(
+			"closed owner",
+			key,
+			Has("authorization", Some(&closed_owner)),
+		),
+		("no timestamp", clock, Has("verily-timestamp", None)),
+		("early", clock, Has("verily-timestamp", Some(&early))),
+		("late", clock, Has("verily-timestamp", Some(&late))),
+		("no time", clock, Has("verily-timestamp", Some(SECRET))),
+		("no type", media, Has("content-type", None)),
+		(
+			"another type",
+			media,
+			Has("content-type", Some("text/plain")),
+		),
+		(
+			"a type that isn't one",
+			media,
+			Has("content-type", Some("application/foo/bar+json")),
+		),
+		("too large", size, Sends(&large)),
+		("empty", json, Sends("")),
+		("not JSON", json, Sends(SECRET)),
+		("a list", json, Sends(r#"["zebra"]"#)),
+		("null", json, Sends("null")),
+		("more after it", json, Sends("{}zebra")),
+		("cut off", json, Sends(r#"{"zebra":1"#)),
+	] {
+		let mut words = std::collections::BTreeSet::new();
+		for (method, path, body) in routes() {
+			// A read takes no body, so nothing about one is wrong.
+			if method == "GET" && !["authorization", "verily-timestamp"].contains(&header(&fault)) {
+				continue;
+			}
+			let mut request = signed(&app, method, &path, &body.to_string());
+			match fault {
+				Has(header, None) => drop(request.headers_mut().remove(header)),
+				Has(header, Some(value)) => {
+					let name = header.parse::<HeaderName>().unwrap();
+					request.headers_mut().insert(name, value.parse().unwrap());
+				}
+				Sends(body) => *request.body_mut() = Body::from(body.to_owned()),
+			}
+			let response = send(&world, request).await;
+			assert_eq!(response.status(), status, "{name} {method} {path}");
+			words.insert(refusal(response, status, code, None).await);
+		}
+		assert_eq!(words.len(), 1, "{name}: {words:?}");
+		assert!(!words.first().unwrap().contains(SECRET), "{words:?}");
+	}
+}
+
+fn header<'a>(fault: &Fault<'a>) -> &'a str {
+	match fault {
+		Fault::Header(name, _) => name,
+		Fault::Body(_) => "",
+	}
+}
+
+#[tokio::test]
+async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let status = StatusCode::UNPROCESSABLE_ENTITY;
+	let refused = async |path: &str, body: &Value, field| {
+		let request = signed(&app, "POST", path, &body.to_string());
+		let message = refusal(send(&world, request).await, status, "invalid_field", field).await;
+		assert!(!message.contains(SECRET), "{message}");
+		message
+	};
+	let routes = routes();
+	let writes = routes.iter().filter(|(method, ..)| *method == "POST");
+	for (_, path, body) in writes {
+		let mut body = body.clone();
+		body[SECRET] = json!(SECRET);
+		let message = refused(path, &body, None).await;
+		for (field, _) in body.as_object().unwrap() {
+			assert!(field == SECRET || message.contains(field), "{message}");
+		}
+	}
+
+	let long = json!(SECRET.repeat(26));
+	let receipt = format!("{REQUESTS}/{NOBODYS}/receipt");
+	for (path, field, value, rule) in [
+		(
+			CONFIRM,
+			"eventId",
+			json!("zebra 1"),
+			"must be 1 to 128 letters",
+		),
+		(CONFIRM, "eventId", json!(1), "must be 1 to 128 letters"),
+		(CONFIRM, "eventId", Value::Null, "is required."),
+		(
+			CONFIRM,
+			"action",
+			json!("Zebra"),
+			"must be 3 to 64 lowercase",
+		),
+		(
+			CONFIRM,
+			"subject",
+			json!(SECRET),
+			"must be vls_ and 22 letters",
+		),
+		(CONFIRM, "occurredAt", json!(SECRET), "must be an RFC 3339"),
+		(CONFIRM, "attempt", json!(SECRET), "must be an attempt's id"),
+		(CONFIRM, "attempt", Value::Null, "must be an attempt's id"),
+		(
+			ACTIONS,
+			"actionKey",
+			json!("Zebra"),
+			"must be 3 to 64 lowercase",
+		),
+		(EXCHANGE, "code", json!([SECRET]), "must be text."),
+		(EXCHANGE, "code", Value::Null, "is required."),
+		(EXCHANGE, "redirectUri", json!(true), "must be text."),
+		(
+			EXCHANGE,
+			"externalUserId",
+			long,
+			"must be 1 to 128 characters",
+		),
+		(
+			EXCHANGE,
+			"externalUserId",
+			json!("zebra\n"),
+			"must be 1 to 128 characters",
+		),
+		(
+			EXCHANGE,
+			"externalUserId",
+			Value::Null,
+			"must be 1 to 128 characters",
+		),
+		(REQUESTS, "kind", json!(SECRET), "must be video, photo"),
+		(REQUESTS, "state", Value::Null, "is null."),
+		(&receipt, "code", json!([SECRET]), "must be a receipt code."),
+	] {
+		let mut body = routes
+			.iter()
+			.find(|route| route.1 == path)
+			.unwrap()
+			.2
+			.clone();
+		body[field] = value;
+		// Verification requests name the field in a property of its own too.
+		let property = path.starts_with(REQUESTS).then_some(field);
+		let message = refused(path, &body, property).await;
+		let named = message.starts_with(&format!("{field} {rule}"));
+		assert!(named, "{path} {field}: {message}");
+	}
+	let mut body = routes[5].2.clone();
+	body.as_object_mut().unwrap().remove("kind");
+	assert_eq!(
+		refused(REQUESTS, &body, Some("kind")).await,
+		"kind is required."
+	);
+}
+
+#[tokio::test]
+async fn an_id_that_cannot_be_one_is_not_found() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	for (method, path, body) in routes() {
+		for id in ["walk", "%FF"] {
+			if path.contains(NOBODYS) {
+				let path = path.replace(NOBODYS, id);
+				let request = signed(&app, method, &path, &body.to_string());
+				let answer = send(&world, request).await;
+				refusal(answer, StatusCode::NOT_FOUND, "not_found", None).await;
+			}
+		}
+	}
+}
+
+#[tokio::test]
+async fn only_a_body_sent_as_json_redeems_a_code() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sent_as = |media: &str, body: &Value| {
+		let mut request = signed(&app, "POST", EXCHANGE, &body.to_string());
+		request
+			.headers_mut()
+			.insert("content-type", media.parse().unwrap());
+		send(&world, request)
+	};
+	let body = grant(&world, &owner, &app).await;
+	for media in [
+		"",
+		"json",
+		"text/json",
+		"application/",
+		"application/xml",
+		"application/jsonp",
+		"application/foo/json",
+		"application/foo/bar+json",
+		"application/foo bar+json",
+		"application/json, text/plain",
+	] {
+		let (status, code) = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+		refusal(sent_as(media, &body).await, status, code, None).await;
+	}
+	// None of them spent it.
+	read(sent_as("application/json", &body).await, StatusCode::OK).await;
+	for media in [
+		"Application/JSON; charset=utf-8",
+		"application/vnd.example.v1+json",
+	] {
+		let body = grant(&world, &owner, &app).await;
+		read(sent_as(media, &body).await, StatusCode::OK).await;
+	}
+}
+
+/// Who holds a code that isn't theirs, or that is spent, learns nothing about it.
+#[tokio::test]
+async fn a_code_that_cannot_be_redeemed_never_says_why() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("reader@example.test").await;
+	let left = world.person("left@example.test").await;
+	let app = register(&world, &owner, "first").await;
+	let other = register(&world, &owner, "second").await;
+	let foreign = grant(&world, &person, &other).await;
+	let gone = grant(&world, &left, &app).await;
+	let info = leptoskit_auth::RequestInfo::default();
+	world.auth.disable(left.account(), &info).await.unwrap();
+	let used = grant(&world, &person, &app).await;
+	read(exchange(&world, &app, &used).await, StatusCode::OK).await;
+	let expired = grant(&world, &owner, &app).await;
+	VerilyAppLinkCodeRow::update()
+		.filter(|row| row.account_id.eq(owner.account()))
+		.set(|row| row.expires_at, Utc::now())
+		.run(&world.db)
+		.await
+		.unwrap();
+	let good = grant(&world, &person, &app).await;
+	let changed = |field: &str, value: &str| {
+		let mut body = good.clone();
+		body[field] = json!(value);
+		body
+	};
+	let mut answers = Vec::new();
+	for body in [
+		changed("code", "wrong"),
+		changed("code", ""),
+		used,
+		expired,
+		foreign,
+		gone,
+		changed("redirectUri", "https://partner.example/elsewhere"),
+		changed("redirectUri", ""),
+	] {
+		let response = exchange(&world, &app, &body).await;
+		let (head, body) = response.into_parts();
+		let bytes = to_bytes(body, 8192).await.unwrap();
+		answers.push((head.status, head.headers, bytes));
+	}
+	assert_eq!(answers[0].0, StatusCode::BAD_REQUEST);
+	assert!(
+		answers.iter().all(|answer| *answer == answers[0]),
+		"{answers:?}"
+	);
+	// None of them used up a code that was good.
+	read(exchange(&world, &app, &good).await, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn a_fault_of_verilys_own_says_so_and_nothing_else() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let (busy, failed) = (
+		StatusCode::SERVICE_UNAVAILABLE,
+		StatusCode::INTERNAL_SERVER_ERROR,
+	);
+	let hide = async |table: &str| {
+		let sql = format!("ALTER TABLE {table} RENAME TO private_{table}");
+		world.db.run_script(&sql).await.unwrap();
+	};
+	let mut words = std::collections::BTreeSet::new();
+	// The key still works, and then the request can't be answered.
+	for (table, route) in [
+		("verily_app_link_codes", 4),
+		("verily_app_redirect_uris", 5),
+		("verification_requests", 6),
+		("verily_app_keys", 0),
+	] {
+		hide(table).await;
+		let (method, path, body) = &routes()[route];
+		let request = signed(&app, method, path, &body.to_string());
+		let answer = send(&world, request).await;
+		words.insert(refusal(answer, failed, "internal_error", None).await);
+	}
+	// The listener is gone after this, so a connection is refused at once.
+	let port = {
+		let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		free.local_addr().unwrap().port()
+	};
+	let nowhere = format!("postgres://127.0.0.1:{port}/verily?sslmode=disable");
+	let nowhere = Db::connect(&nowhere).await.unwrap();
+	let mut again = std::collections::BTreeSet::new();
+	for (method, path, body) in routes() {
+		let request = || signed(&app, method, &path, &body.to_string());
+		let answer = send(&world, request()).await;
+		words.insert(refusal(answer, failed, "internal_error", None).await);
+		let server = router(nowhere.clone(), world.backend.clone());
+		let limit = std::time::Duration::from_secs(20);
+		let answer = tokio::time::timeout(limit, server.oneshot(request()))
+			.await
+			.unwrap()
+			.unwrap();
+		again.insert(refusal(answer, busy, "unavailable", None).await);
+	}
+	assert_eq!((words.len(), again.len()), (1, 1), "{words:?} {again:?}");
+	assert!(!words.first().unwrap().contains("private"), "{words:?}");
 }

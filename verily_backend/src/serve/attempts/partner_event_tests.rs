@@ -11,6 +11,10 @@ use super::settlement_tests::accepted;
 use super::settlement_tests::fixture;
 use super::*;
 use crate::events;
+use crate::partner_http::WebhookEvent;
+use crate::schema::NewAccountClosureRow;
+use crate::schema::NewModerationCaseRow;
+use crate::schema::NewVerificationRequestRow;
 use crate::schema::NewVerilyAppLinkRow;
 use crate::schema::NewVerilyAppRow;
 use crate::schema::RewardPayoutRow;
@@ -18,6 +22,7 @@ use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 use crate::serve::BackendHandle;
+use crate::webhook::WebhookKeys;
 
 const SUBJECT: &str = "vls_AAAAAAAAAAAAAAAAAAAAAA";
 
@@ -101,6 +106,46 @@ impl Partner {
 	async fn call(&self, event: &VerilyAppWebhookDeliveryRow, number: i64) -> rpc::Result<()> {
 		events::call_app(&self.db, &self.backend, event.id, number).await
 	}
+
+	/// A call to a server that gives this answer, and what it was sent.
+	async fn answered(
+		&self,
+		event: &VerilyAppWebhookDeliveryRow,
+		number: i64,
+		answer: Result<u16, &'static str>,
+	) -> (rpc::Result<()>, Vec<String>) {
+		let sent = std::sync::Mutex::new(Vec::new());
+		let post = async |url: &str, keys: &WebhookKeys, event: WebhookEvent<'_>, body: &[u8]| {
+			assert_eq!(url, "https://127.0.0.1/hook");
+			assert_eq!(keys.current, "test");
+			assert_eq!(event.attempt, Some(number));
+			let body = String::from_utf8(body.to_vec()).unwrap();
+			sent.lock().unwrap().push(format!("{} {body}", event.kind));
+			answer
+		};
+		let result = events::deliver(&self.db, &self.backend, event.id, number, &post).await;
+		(result, sent.into_inner().unwrap())
+	}
+
+	/// The status, calls, answer and reason of the only event.
+	async fn stands(&self) -> (String, i64, Option<i64>, Option<String>) {
+		let row = self.events().await.remove(0);
+		(row.status, row.attempts, row.last_status_code, row.failure)
+	}
+
+	async fn test_event(&self) -> VerilyAppWebhookDeliveryRow {
+		events::record_test(&self.db, &self.app).await.unwrap();
+		self.events().await.remove(0)
+	}
+}
+
+fn stands(
+	status: &str,
+	calls: i64,
+	answer: Option<i64>,
+	failure: Option<&str>,
+) -> (String, i64, Option<i64>, Option<String>) {
+	(status.into(), calls, answer, failure.map(Into::into))
 }
 
 fn data(event: &VerilyAppWebhookDeliveryRow) -> Json {
@@ -164,6 +209,76 @@ async fn a_rejection_says_why() {
 	assert_eq!(events[0].event_type, "attempt.rejected");
 	assert_eq!(data(&events[0])["status"], "rejected");
 	assert_eq!(data(&events[0])["reason"], "proof_rejected");
+}
+
+#[tokio::test]
+async fn a_reviewer_is_told_what_the_app_answered_and_nothing_it_did_not() {
+	use crate::serve::external::AppDecision;
+
+	let partner = Partner::new().await;
+	for (key, outcome, measured) in [
+		(
+			"yes",
+			AppDecision::Accepted,
+			Some(r#"{"kind":"app","confirmed":true}"#),
+		),
+		(
+			"no",
+			AppDecision::Rejected,
+			Some(r#"{"kind":"app","confirmed":false}"#),
+		),
+		("silence", AppDecision::Expired, None),
+	] {
+		let mut attempt = partner.attempt(&format!("{key}@example.com")).await;
+		let tx = partner.db.begin().await.unwrap();
+		crate::serve::external::decide(&tx, &partner.backend.0, &mut attempt, key, outcome, None)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let proof = Evidence::query()
+			.filter(|row| row.requirement_key.eq(key))
+			.one(&partner.db)
+			.await
+			.unwrap();
+		assert_eq!(proof.measurement.as_deref(), measured, "{key}");
+	}
+}
+
+/// Only the answer to a pull check can be a no.
+#[tokio::test]
+async fn an_app_that_says_no_rejects_the_attempt_and_the_person_hears_why() {
+	use crate::serve::external::AppDecision;
+
+	let partner = Partner::new().await;
+	let mut attempt = partner.attempt("walker@example.com").await;
+	// The App answers in place of the proof that the fixture accepted.
+	let mut proof = Evidence::query().one(&partner.db).await.unwrap();
+	proof.delete(&partner.db).await.unwrap();
+	let rules = requirements(&partner.action).unwrap();
+	let tx = partner.db.begin().await.unwrap();
+	crate::serve::external::decide(
+		&tx,
+		&partner.backend.0,
+		&mut attempt,
+		&rules[0].id.to_string(),
+		AppDecision::Rejected,
+		None,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let attempt = Attempt::get(&partner.db, attempt.id).await.unwrap();
+	assert_eq!(attempt.status, "rejected");
+	assert_eq!(
+		progress::reason(&partner.db, &attempt, &rules)
+			.await
+			.unwrap(),
+		Some(verily_api::ProofReason::AppNotConfirmed)
+	);
+	let action = ActionRow::get(&partner.db, partner.action.id)
+		.await
+		.unwrap();
+	assert_eq!(action.verified_completions, 0);
 }
 
 #[tokio::test]
@@ -232,9 +347,216 @@ async fn permission_that_ends_while_an_event_waits_stops_it_without_a_call() {
 			.unwrap();
 		}
 		let event = partner.events().await.remove(0);
-		partner.call(&event, 1).await.unwrap();
-		let row = partner.events().await.remove(0);
-		assert_eq!((row.status.as_str(), row.attempts), ("failed", 0));
+		let (result, sent) = partner.answered(&event, 1, Ok(200)).await;
+		result.unwrap();
+		assert_eq!(sent, Vec::<String>::new());
+		// The reason names neither the person nor the App's server.
+		let withheld = stands("failed", 0, None, Some("withheld"));
+		assert_eq!(partner.stands().await, withheld);
+	}
+}
+
+#[tokio::test]
+async fn a_test_event_is_the_documented_one_and_gets_one_call_whatever_the_answer() {
+	for (answer, outcome) in [
+		(Ok(204), stands("delivered", 1, Some(204), None)),
+		(Ok(503), stands("failed", 1, Some(503), None)),
+		(Ok(302), stands("failed", 1, Some(302), None)),
+		(Err("timeout"), stands("failed", 1, None, Some("timeout"))),
+	] {
+		let partner = Partner::new().await;
+		let event = partner.test_event().await;
+		let (result, sent) = partner.answered(&event, 1, answer).await;
+		result.unwrap();
+		let [sent] = sent.as_slice() else {
+			panic!("{} calls", sent.len());
+		};
+		let (kind, body) = sent.split_once(' ').unwrap();
+		assert_eq!(kind, "webhook.test");
+		assert_eq!(
+			serde_json::from_str::<Json>(body).unwrap(),
+			json!({
+				"id": crate::partner_http::webhook_event_id(event.id.uuid()),
+				"type": "webhook.test",
+				"createdAt": events::timestamp(event.created_at),
+				"data": {},
+			})
+		);
+		assert_eq!(partner.stands().await, outcome);
+		let (result, sent) = partner.answered(&event, 2, Ok(200)).await;
+		result.unwrap();
+		assert_eq!(sent, Vec::<String>::new());
+		assert_eq!(partner.stands().await, outcome);
+	}
+}
+
+#[tokio::test]
+async fn a_test_whose_call_was_cut_short_is_not_sent_again() {
+	let partner = Partner::new().await;
+	let event = partner.test_event().await;
+	// The first worker stopped before it could say what came of the call.
+	let (result, sent) = partner.answered(&event, 2, Ok(200)).await;
+	result.unwrap();
+	assert_eq!(sent, Vec::<String>::new());
+	let lost = stands("failed", 1, None, Some("other"));
+	assert_eq!(partner.stands().await, lost);
+}
+
+#[tokio::test]
+async fn a_test_waiting_for_its_call_is_stopped_with_its_app() {
+	for stopped in ["revoked", "held", "closed", "no address"] {
+		let partner = Partner::new().await;
+		let event = partner.test_event().await;
+		let app = partner.app.id;
+		let app = VerilyAppRow::update().filter(|row| row.id.eq(app));
+		let db = &partner.db;
+		match stopped {
+			"revoked" => drop(app.set(|row| row.active, false).run(db).await.unwrap()),
+			"no address" => {
+				let none = None::<String>;
+				app.set(|row| row.webhook_url, none).run(db).await.unwrap();
+			}
+			"closed" => {
+				let account_id = partner.app.owner_id;
+				let closure = NewAccountClosureRow { account_id };
+				closure.insert(db).await.unwrap();
+			}
+			_ => {
+				NewModerationCaseRow {
+					reporter_id: partner.app.owner_id,
+					owner_id: Some(partner.app.owner_id),
+					target_kind: "app".into(),
+					target_id: partner.app.id.to_string(),
+					reason: "fraud".into(),
+					holds_on_report: false,
+					status: "held".into(),
+					assigned_moderator_id: None,
+					notes: None,
+				}
+				.insert(db)
+				.await
+				.unwrap();
+			}
+		}
+		let (result, sent) = partner.answered(&event, 1, Ok(200)).await;
+		result.unwrap();
+		assert_eq!(sent, Vec::<String>::new(), "{stopped}");
+		let withheld = stands("failed", 0, None, Some("withheld"));
+		assert_eq!(partner.stands().await, withheld, "{stopped}");
+	}
+}
+
+#[tokio::test]
+async fn an_event_keeps_why_its_last_call_failed_until_the_app_answers() {
+	let partner = Partner::new().await;
+	let mut attempt = partner.attempt("walker@example.com").await;
+	partner.link(&attempt).await;
+	partner.settle(&mut attempt).await;
+	let event = partner.events().await.remove(0);
+	let calls = [
+		(
+			Err("tls_failed"),
+			stands("pending", 1, None, Some("tls_failure")),
+		),
+		(Ok(500), stands("pending", 2, Some(500), None)),
+		(
+			Err("dns_failed"),
+			stands("pending", 3, None, Some("host_not_public")),
+		),
+		(Ok(200), stands("delivered", 4, Some(200), None)),
+	];
+	for (number, (answer, outcome)) in (1..).zip(calls) {
+		let (result, sent) = partner.answered(&event, number, answer).await;
+		assert_eq!((result.is_ok(), sent.len()), (answer == Ok(200), 1));
+		assert_eq!(partner.stands().await, outcome);
+	}
+}
+
+#[tokio::test]
+async fn a_fault_in_verilys_own_key_is_not_called_a_missing_secret() {
+	let partner = Partner::new().await;
+	let event = partner.test_event().await;
+	let app = partner.app.id;
+	VerilyAppRow::update()
+		.filter(|row| row.id.eq(app))
+		.set(|row| row.webhook_secret_version, 1)
+		.set(|row| row.webhook_key_id, Some("b".repeat(64)))
+		.run(&partner.db)
+		.await
+		.unwrap();
+	let (result, sent) = partner.answered(&event, 1, Ok(200)).await;
+	result.unwrap();
+	assert_eq!(sent, Vec::<String>::new());
+	let unavailable = stands("failed", 1, None, Some("unavailable"));
+	assert_eq!(partner.stands().await, unavailable);
+}
+
+#[tokio::test]
+async fn an_outcome_that_an_appeal_changed_is_not_sent_after_the_new_one() {
+	let partner = Partner::new().await;
+	let mut attempt = partner.attempt("walker@example.com").await;
+	partner.link(&attempt).await;
+	attempt.status = "rejected".into();
+	attempt.save(&partner.db).await.unwrap();
+	events::attempt_settled(&partner.db, &partner.action, &attempt)
+		.await
+		.unwrap();
+	NewVerificationRequestRow {
+		app_id: partner.app.id,
+		kind: "photo".into(),
+		checks_content: false,
+		instructions: None,
+		place_latitude: None,
+		place_longitude: None,
+		place_radius_meters: None,
+		spoken_challenge: false,
+		share_evidence: false,
+		redirect_uri: "https://partner.example/done".into(),
+		state: None,
+		status: "completed".into(),
+		participant_id: Some(attempt.participant_id),
+		subject: Some(SUBJECT.into()),
+		action_id: Some(partner.action.id),
+		attempt_id: Some(attempt.id),
+		accepted_at: Some(Utc::now()),
+		code_hash: None,
+		code_expires_at: None,
+		code_used_at: None,
+		completed_at: Some(Utc::now()),
+		expires_at: Utc::now(),
+	}
+	.insert(&partner.db)
+	.await
+	.unwrap();
+	let request = crate::schema::VerificationRequestRow::query()
+		.one(&partner.db)
+		.await
+		.unwrap();
+	for status in ["rejected", "verified"] {
+		events::record(
+			&partner.db,
+			&partner.app,
+			"verification_request.completed",
+			&format!("{}:{status}", request.id),
+			&json!({"request": request.id.to_string(), "status": status}),
+		)
+		.await
+		.unwrap();
+	}
+
+	// The appeal is granted while the App isn't answering.
+	attempt.status = "verified".into();
+	attempt.verified_at = Some(Utc::now());
+	attempt.save(&partner.db).await.unwrap();
+	events::attempt_settled(&partner.db, &partner.action, &attempt)
+		.await
+		.unwrap();
+	let queued = partner.events().await;
+	assert_eq!(queued.len(), 4);
+	for event in &queued {
+		// Nothing answers here, so an event that may still go out fails.
+		let sent = partner.call(event, 1).await.is_err();
+		assert_eq!(sent, data(event)["status"] == "verified", "{event:?}");
 	}
 }
 

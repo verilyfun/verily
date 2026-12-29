@@ -47,7 +47,10 @@ Tell the agent what you want done, for example:
 > 20 people, until the end of next month.
 
 1. The agent asks for what is missing: the exact place, how someone proves it,
-   how many people can be paid and when it ends.
+   how many people can be paid and when it ends. An action doesn't stop by
+   itself when its reward does. So the agent closes it at the time the payouts
+   end, and after as many completions as there are payouts, unless you want
+   people to go on without pay.
 2. It writes a draft and calls `check_action`. This runs the same rules as the
    app's own editor and saves nothing, so the agent fixes problems before it
    bothers you.
@@ -77,24 +80,25 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 
 ## What needs your phone
 
-| Change                                         | Who can do it                              |
-| ---------------------------------------------- | ------------------------------------------ |
-| Create an action or a draft                    | The agent prepares it, your phone confirms |
-| Edit a draft                                   | The agent prepares it, your phone confirms |
-| Publish a draft                                | The agent prepares it, your phone confirms |
-| Publish a draft whose reward has ended         | Only you, in Verily, without the reward    |
-| Pause or resume an action                      | The agent prepares it, your phone confirms |
-| Read, check, list, or withdraw its own request | The agent alone                            |
-| Fund a reward, link a wallet                   | Only you, in Verily on Android for now     |
-| End a reward early, take back what is left     | Only you, in Verily on Android for now     |
-| Make venue codes, decide appeals               | Only you, in Verily                        |
-| Decide proof that needs a second look          | Verily's reviewers                         |
-| Take part in an action                         | Only you, live on your phone               |
+| Change                                         | Who can do it                                                 |
+| ---------------------------------------------- | ------------------------------------------------------------- |
+| Create an action or a draft                    | The agent prepares it, your phone confirms                    |
+| Edit a draft                                   | The agent prepares it, your phone confirms                    |
+| Publish a draft                                | The agent prepares it, your phone confirms                    |
+| Publish a draft whose reward has ended         | Only you, in Verily, without the reward, unless it has closed |
+| Pause or resume an action                      | The agent prepares it, your phone confirms                    |
+| Read, check, list, or withdraw its own request | The agent alone                                               |
+| Fund a reward, link a wallet                   | Only you, in Verily on Android for now                        |
+| End a reward early, take back what is left     | Only you, in Verily on Android for now                        |
+| Make venue codes, decide appeals               | Only you, in Verily                                           |
+| Decide proof that needs a second look          | Verily's reviewers                                            |
+| Take part in an action                         | Only you, live on your phone                                  |
 
 A request waits for 24 hours. One agent can have 5 waiting, and all your
 agents together can make 20 an hour. If the action changed or its reward ended
 after the agent read it, confirming changes nothing and the request is marked
-`outdated`.
+`outdated`. When the reward is why, your phone says so and leads you to the
+draft.
 
 You can also find waiting requests under **Settings → Waiting for you**. A
 signed-in browser can show or decline one but can't confirm it, so an agent
@@ -108,8 +112,8 @@ that controls your browser can't confirm its own request either.
 | `get_open_action`          | `verily:catalogue` | Reads one open action                                   |
 | `list_my_attempt_statuses` | `verily:progress`  | Lists your own recent attempts and their status         |
 | `list_templates`           | `verily:create`    | Lists ready-made drafts to start from                   |
-| `list_my_actions`          | `verily:create`    | Lists your drafts, live and paused actions              |
-| `get_my_action`            | `verily:create`    | Reads one of your actions, with its revision            |
+| `list_my_actions`          | `verily:create`    | Lists your actions and where each one stands            |
+| `get_my_action`            | `verily:create`    | Reads one of your actions, its state and its revision   |
 | `check_action`             | `verily:create`    | Checks a new action and says what to fix. Saves nothing |
 | `propose_new_action`       | `verily:create`    | Asks you to confirm a new action                        |
 | `propose_draft_edit`       | `verily:create`    | Asks you to confirm an edit to a draft                  |
@@ -119,11 +123,30 @@ that controls your browser can't confirm its own request either.
 | `get_my_request`           | `verily:create`    | Reads one request and its outcome                       |
 | `withdraw_my_request`      | `verily:create`    | Takes back a request that is still waiting              |
 
+For your own actions, `state` says where each one stands:
+
+| `state`               | Meaning                                                     |
+| --------------------- | ----------------------------------------------------------- |
+| `draft`               | Not published                                               |
+| `draft_needs_funding` | Not published, and you have to fund its reward first        |
+| `not_yet_open`        | Published, but its opening date is still ahead              |
+| `live`                | Published and open. This is the only state people can start |
+| `paused`              | You paused it, and you can resume it                        |
+| `closed`              | Its closing date has passed. It can't open again            |
+| `full`                | It has every completion it takes. It can't open again       |
+| `completed`           | It's finished                                               |
+| `held`                | Hidden for safety. Only you see it, and its page says why   |
+
+An action that an App confirms can be `live` while the App is turned off.
+
 A refusal says what to change, such as "title must have 1 to 128 characters".
 Text written by other people is checked for prompt injection before an agent
 sees it. When it doesn't pass, `get_open_action` sets `text_withheld` and
 returns only the facts. Text that agents send is checked the same way before it
 is stored.
+
+From `verily:progress` up, `get_open_action` also says how often you have won an
+action's reward and how often you can. An agent that may only browse isn't told.
 
 ## How a confirmation is checked
 

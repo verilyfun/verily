@@ -41,8 +41,10 @@ pub const VERIFIER: &str = "mediapipe-local-check";
 pub const MATCHED: &str = "local_check_matched";
 /// The replay ran and did not find it.
 pub const NOT_MATCHED: &str = "local_check_not_matched";
-/// The replay could not run, so a person decides.
+/// The replay could not run or could not tell, so a person decides.
 pub const REPLAY_UNAVAILABLE: &str = "mp_replay_unavailable";
+/// The replay's own vote, when frames it could not read would have decided.
+pub const FRAMES_MISSING: &str = "mp_frames_missing";
 
 pub const MIN_SCORE: f64 = 0.3;
 pub const MAX_SCORE: f64 = 0.99;
@@ -270,6 +272,8 @@ pub enum LocalCheckReplay {
 	Scored {
 		/// The label's best score in each sampled frame or audio window, in order.
 		scores: Vec<f32>,
+		/// How many of the moments it looks at had no frame to score.
+		missing: usize,
 		/// How long the recording runs. `None` for a photo.
 		length: Option<Duration>,
 	},
@@ -279,18 +283,28 @@ pub enum LocalCheckReplay {
 
 impl LocalCheckReplay {
 	/// Whether enough frames or windows reached the rule's score. `None` when
-	/// the replay could not run.
+	/// the replay could not run, or when the missing frames could have made the
+	/// difference.
 	#[must_use]
 	pub fn matched(&self, check: &ActionLocalCheck) -> Option<bool> {
-		let Self::Scored { scores, .. } = self else {
+		let Self::Scored {
+			scores, missing, ..
+		} = self
+		else {
 			return None;
+		};
+		// An empty rule would accept anything, so it accepts nothing.
+		let Some(needed) = usize::try_from(check.min_frames).ok().filter(|n| *n > 0) else {
+			return Some(false);
 		};
 		let matching = scores
 			.iter()
 			.filter(|score| f64::from(**score) >= check.min_score)
 			.count();
-		// An empty rule would accept anything, so it accepts nothing.
-		Some(check.min_frames > 0 && i64::try_from(matching).is_ok_and(|n| n >= check.min_frames))
+		if matching < needed && matching + missing >= needed {
+			return None;
+		}
+		Some(matching >= needed)
 	}
 
 	/// The highest score. `None` when the replay could not run.
@@ -354,35 +368,42 @@ impl MediaPipeReplayer {
 		self.runtime.is_some()
 	}
 
-	/// The label's scores, and the recording's length.
 	async fn scores(
 		&self,
 		check: &ActionLocalCheck,
 		media: &Path,
 		mime_type: &str,
-	) -> Result<(Vec<f32>, Option<Duration>), Unavailable> {
+	) -> Result<LocalCheckReplay, Unavailable> {
 		validate_local_check(check).map_err(|_| Unavailable::Replay)?;
 		let runtime = self.runtime.clone().ok_or(Unavailable::Runtime)?;
 		let model = self.models.load(&model_pin_for(check.task)).await?;
 		let photo = mime_type.trim().to_ascii_lowercase().starts_with("image/");
-		let (input, length) = match check.task {
+		let (input, missing, length) = match check.task {
 			LocalCheckTask::Sound => {
 				let (samples, length) = decode::audio(media).await?;
-				(Input::Sound(samples), Some(length))
+				(Input::Sound(samples), 0, Some(length))
 			}
 			LocalCheckTask::Gesture | LocalCheckTask::Object if photo => {
-				(Input::Frames(vec![decode::photo(media).await?]), None)
+				(Input::Frames(vec![decode::photo(media).await?]), 0, None)
 			}
 			LocalCheckTask::Gesture | LocalCheckTask::Object => {
-				let (frames, length) = decode::video(media).await?;
-				(Input::Frames(frames), Some(length))
+				let video = decode::video(media).await?;
+				(
+					Input::Frames(video.frames),
+					video.missing,
+					Some(video.length),
+				)
 			}
 		};
 		let check = check.clone();
 		let scores = tokio::task::spawn_blocking(move || infer(&runtime, &model, &check, input))
 			.await
 			.map_err(|_| Unavailable::Replay)??;
-		Ok((scores, length))
+		Ok(LocalCheckReplay::Scored {
+			scores,
+			missing,
+			length,
+		})
 	}
 }
 
@@ -394,10 +415,9 @@ impl LocalCheckReplayer for MediaPipeReplayer {
 		mime_type: &'a str,
 	) -> ReplayFuture<'a> {
 		Box::pin(async move {
-			match self.scores(check, media, mime_type).await {
-				Ok((scores, length)) => LocalCheckReplay::Scored { scores, length },
-				Err(reason) => LocalCheckReplay::Unavailable(reason),
-			}
+			self.scores(check, media, mime_type)
+				.await
+				.unwrap_or_else(LocalCheckReplay::Unavailable)
 		})
 	}
 }
@@ -562,6 +582,7 @@ mod tests {
 	fn a_match_needs_enough_frames_at_the_score() {
 		let replay = LocalCheckReplay::Scored {
 			scores: vec![0.1, 0.61, 0.59, 0.9],
+			missing: 0,
 			length: Some(Duration::from_secs(4)),
 		};
 		assert_eq!(replay.matched(&thumbs_up(0.6, 2)), Some(true));
@@ -573,6 +594,25 @@ mod tests {
 	}
 
 	#[test]
+	fn a_frame_that_is_missing_neither_counts_nor_costs_the_match() {
+		let replay = LocalCheckReplay::Scored {
+			scores: vec![0.9, 0.9, 0.1],
+			missing: 2,
+			length: Some(Duration::from_secs(4)),
+		};
+		for (frames, expected) in [
+			(2, Some(true)),
+			(3, None),
+			(4, None),
+			(5, Some(false)),
+			(0, Some(false)),
+		] {
+			let check = thumbs_up(0.6, frames);
+			assert_eq!(replay.matched(&check), expected, "{frames} frames");
+		}
+	}
+
+	#[test]
 	fn a_replay_that_did_not_run_has_no_opinion() {
 		let replay = LocalCheckReplay::Unavailable(Unavailable::Runtime);
 		assert_eq!(replay.matched(&thumbs_up(0.6, 1)), None);
@@ -581,6 +621,7 @@ mod tests {
 
 		let silent = LocalCheckReplay::Scored {
 			scores: Vec::new(),
+			missing: 0,
 			length: Some(Duration::from_secs(4)),
 		};
 		assert_eq!(silent.matched(&thumbs_up(0.6, 1)), Some(false));

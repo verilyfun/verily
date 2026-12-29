@@ -1,4 +1,4 @@
-//! AI action drafts, within each account's daily allowance.
+//! AI action drafts, within the daily limits of each account and of the server.
 
 use std::collections::HashMap;
 
@@ -40,12 +40,15 @@ const MOST_RUNNING: usize = 2;
 /// A draft that never reported back stops counting as running after this.
 const RUNNING_FOR: Duration = Duration::minutes(15);
 
-/// Whether AI drafting is on, and how many drafts an account gets each day.
+/// Whether AI drafting is on, and how many drafts there are each day. Both
+/// counts start again at midnight UTC, and a draft that failed still counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DraftAllowance {
 	pub enabled: bool,
-	/// Resets at midnight UTC. A draft that failed still counts.
+	/// For one account.
 	pub per_day: usize,
+	/// For all accounts together, so that many of them can't run up a bill.
+	pub shared_per_day: usize,
 }
 
 impl Default for DraftAllowance {
@@ -53,13 +56,14 @@ impl Default for DraftAllowance {
 		Self {
 			enabled: true,
 			per_day: 20,
+			shared_per_day: 500,
 		}
 	}
 }
 
 impl DraftAllowance {
-	/// Reads `VERILY_AI_ENABLED` and `VERILY_AI_ACTION_DRAFT_DAILY_UNITS`.
-	/// Production leaves drafting off until it is turned on, and turning it on
+	/// Reads `VERILY_AI_ENABLED`, `VERILY_AI_ACTION_DRAFT_DAILY_UNITS` and
+	/// `VERILY_AI_ACTION_DRAFT_SHARED_DAILY_UNITS`. Production leaves drafting off until it is turned on, and turning it on
 	/// needs the guardrail that every production model key needs.
 	pub(super) fn configured(
 		env: &HashMap<String, String>,
@@ -80,15 +84,25 @@ impl DraftAllowance {
 				"VERILY_AI_ENABLED=true in production needs VERILY_OPENROUTER_PROMPT_INJECTION_GUARD=block and VERILY_OPENROUTER_PROMPT_INJECTION_GUARD_CONFIRMED=true",
 			);
 		}
-		let per_day = match value("VERILY_AI_ACTION_DRAFT_DAILY_UNITS") {
-			None => Self::default().per_day,
+		let units = |name: &str, default: usize, most: usize| match value(name) {
+			None => Some(default),
 			Some(units) => units
 				.parse()
 				.ok()
-				.filter(|units| (1..=1000).contains(units))
-				.ok_or("VERILY_AI_ACTION_DRAFT_DAILY_UNITS must be from 1 to 1000")?,
+				.filter(|units| (1..=most).contains(units)),
 		};
-		Ok(Self { enabled, per_day })
+		let default = Self::default();
+		Ok(Self {
+			enabled,
+			per_day: units("VERILY_AI_ACTION_DRAFT_DAILY_UNITS", default.per_day, 1000)
+				.ok_or("VERILY_AI_ACTION_DRAFT_DAILY_UNITS must be from 1 to 1000")?,
+			shared_per_day: units(
+				"VERILY_AI_ACTION_DRAFT_SHARED_DAILY_UNITS",
+				default.shared_per_day,
+				100_000,
+			)
+			.ok_or("VERILY_AI_ACTION_DRAFT_SHARED_DAILY_UNITS must be from 1 to 100000")?,
+		})
 	}
 }
 
@@ -122,9 +136,7 @@ pub async fn draft_action_from_prompt(
 		return Err(rpc::Error::conflict("draftingUnavailable"));
 	}
 
-	let draft = reserve(&system, creator, allowance.per_day)
-		.await
-		.map_err(db)??;
+	let draft = reserve(&system, creator, allowance).await.map_err(db)??;
 	// A creator who leaves must not leave the draft counted as running, so it
 	// runs to its end on its own.
 	let drafted = tokio::spawn(async move {
@@ -143,15 +155,16 @@ pub async fn draft_action_from_prompt(
 	})
 }
 
-/// Commits one draft against the account's day before any model is called.
+/// Commits one draft against the account's day and everyone's before any model
+/// is called.
 async fn reserve(
 	system: &Db,
 	account: Id<AuthAccount>,
-	per_day: usize,
+	allowance: DraftAllowance,
 ) -> Result<rpc::Result<Id<AiUsageRow>>, DbError> {
 	system
 		.transaction(async |tx| {
-			alone(tx, &format!("draft:{account}")).await?;
+			alone(tx, "drafts").await?;
 			let now = Utc::now();
 			let midnight = now.date_naive().and_time(NaiveTime::MIN).and_utc();
 			let running_since = now - RUNNING_FOR;
@@ -163,7 +176,7 @@ async fn reserve(
 				})
 				.all(tx)
 				.await?;
-			if recent.iter().filter(|r| r.created_at >= midnight).count() >= per_day {
+			if recent.iter().filter(|r| r.created_at >= midnight).count() >= allowance.per_day {
 				return Ok(Err(rpc::Error::conflict("draftAllowanceUsed")));
 			}
 			let running = recent
@@ -172,6 +185,14 @@ async fn reserve(
 				.count();
 			if running >= MOST_RUNNING {
 				return Ok(Err(rpc::Error::conflict("draftsRunning")));
+			}
+			let everyone = AiUsageRow::query()
+				.filter(|row| row.feature.eq(FEATURE) & row.created_at.gte(midnight))
+				.count(tx)
+				.await?;
+			if usize::try_from(everyone).unwrap_or(usize::MAX) >= allowance.shared_per_day {
+				tracing::warn!("All AI drafts for today are used");
+				return Ok(Err(rpc::Error::conflict("draftingPaused")));
 			}
 			let row = NewAiUsageRow {
 				account_id: account,
@@ -345,7 +366,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_daily_allowance_is_twenty_unless_set() {
+	fn the_daily_allowances_are_twenty_and_five_hundred_unless_set() {
 		let per_day = |value| {
 			configured(&[("VERILY_AI_ACTION_DRAFT_DAILY_UNITS", value)], true)
 				.map(|allowance| allowance.per_day)
@@ -354,6 +375,18 @@ mod tests {
 		assert_eq!(per_day("5"), Ok(5));
 		for wrong in ["0", "1001", "-1", "many"] {
 			assert!(per_day(wrong).is_err(), "{wrong}");
+		}
+		let shared = |value| {
+			configured(
+				&[("VERILY_AI_ACTION_DRAFT_SHARED_DAILY_UNITS", value)],
+				true,
+			)
+			.map(|allowance| allowance.shared_per_day)
+		};
+		assert_eq!(shared(""), Ok(500));
+		assert_eq!(shared("100000"), Ok(100_000));
+		for wrong in ["0", "100001", "-1", "none"] {
+			assert!(shared(wrong).is_err(), "{wrong}");
 		}
 	}
 }

@@ -9,20 +9,34 @@
 
 mod support;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use leptoskit_db::Connection;
+use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Value;
 use solana_kit_core::crypto::Keypair;
 use support::*;
 use uuid::Uuid;
 use verily_api::ActionFilter;
+use verily_api::AppealItem;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::PayoutStatus;
 use verily_api::ProofKind;
+use verily_api::ProofMeasurement;
+use verily_api::ProofNeed;
+use verily_api::ProofReason;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
+use verily_app::ops::CanReview;
 use verily_app::ops::CompleteAttempt;
+use verily_app::ops::CountWaitingAppeals;
 use verily_app::ops::CreateWalletLinkChallenge;
 use verily_app::ops::GetAction;
+use verily_app::ops::GetAppealProof;
 use verily_app::ops::LinkPayoutWallet;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyAppeals;
@@ -36,17 +50,26 @@ use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitLiveProof;
 use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::ActionRow;
+use verily_backend::schema::Appeal;
 use verily_backend::schema::AppealResolutionRow;
 use verily_backend::schema::Attempt;
+use verily_backend::schema::CaptureWindowRow;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
+use verily_backend::schema::NewAppeal;
 use verily_backend::schema::NewAppealResolutionRow;
+use verily_backend::schema::NewAttempt;
+use verily_backend::schema::NewEvidence;
 use verily_backend::schema::NewEvidenceDecision;
 use verily_backend::schema::NewModerationCaseRow;
+use verily_backend::schema::Reviewer;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
-use verily_rewards::ops::AcceptPayoutReview;
+use verily_rewards::Rewards;
+use verily_rewards::RewardsError;
+use verily_rewards::schema::NewRewardPayoutRow;
+use verily_rewards::store::accept_review;
 use verily_rewards::store::release_payout;
 use verily_rewards::store::reserve_payout;
 use verily_shared::RewardPayoutStatus;
@@ -58,6 +81,27 @@ async fn pending_attempt(world: &World, who: &Person, needle: &str) -> String {
 }
 
 async fn submit_attempt(world: &World, who: &Person, needle: &str, upload_media: bool) -> String {
+	let (attempt_id, proofs) = begin(world, who, needle).await;
+	for (index, proof) in (1..).zip(&proofs) {
+		let bytes = upload_media.then(|| media_type(proof.kind)).flatten();
+		send_proof(world, who, &attempt_id, proof, bytes.ok_or(index)).await;
+	}
+	let outcome = world
+		.call(
+			&who.identity,
+			CompleteAttempt {
+				attempt_id: attempt_id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(outcome.status, AttemptStatus::PendingReview);
+	attempt_id
+}
+
+/// `who` starts the seeded action titled with `needle`, or goes on with it.
+/// Returns the attempt's id and what the action asks for.
+async fn begin(world: &World, who: &Person, needle: &str) -> (String, Vec<ProofNeed>) {
 	let cards = world
 		.call(
 			&who.identity,
@@ -86,52 +130,56 @@ async fn submit_attempt(world: &World, who: &Person, needle: &str, upload_media:
 		.call(&who.identity, BeginAttempt { action_id: card.id })
 		.await
 		.unwrap();
-	for (index, proof) in detail.proofs.iter().enumerate() {
-		world
-			.call(
-				&who.identity,
-				BeginCapture {
-					attempt_id: opened.attempt_id.clone(),
-					requirement_id: proof.id.clone(),
-				},
-			)
-			.await
-			.unwrap();
-		let mime = match proof.kind {
-			ProofKind::Photo => Some("image/jpeg"),
-			ProofKind::Audio => Some("audio/mp4"),
-			ProofKind::Video => Some("video/mp4"),
-			_ => None,
-		};
-		if upload_media && let Some(mime) = mime {
-			world
-				.submit_review_media(who, &opened.attempt_id, &proof.id, mime)
-				.await;
-			continue;
-		}
-		world
-			.call(
-				&who.identity,
-				SubmitLiveProof {
-					attempt_id: opened.attempt_id.clone(),
-					requirement_id: proof.id.clone(),
-					digest_hex: digest(u8::try_from(index).unwrap() + 1),
-				},
-			)
-			.await
-			.unwrap();
-	}
-	let outcome = world
+	(opened.attempt_id, detail.proofs)
+}
+
+/// Sends `proof` as a file of the given type, or as a digest of its own.
+async fn send_proof(
+	world: &World,
+	who: &Person,
+	attempt_id: &str,
+	proof: &ProofNeed,
+	sent: Result<&str, u8>,
+) {
+	world
 		.call(
 			&who.identity,
-			CompleteAttempt {
-				attempt_id: opened.attempt_id.clone(),
+			BeginCapture {
+				attempt_id: attempt_id.to_owned(),
+				requirement_id: proof.id.clone(),
 			},
 		)
 		.await
 		.unwrap();
-	assert_eq!(outcome.status, AttemptStatus::PendingReview);
-	opened.attempt_id
+	match sent {
+		Ok(mime) => {
+			world
+				.submit_review_media(who, attempt_id, &proof.id, mime)
+				.await;
+		}
+		Err(byte) => {
+			world
+				.call(
+					&who.identity,
+					SubmitLiveProof {
+						attempt_id: attempt_id.to_owned(),
+						requirement_id: proof.id.clone(),
+						digest_hex: digest(byte),
+					},
+				)
+				.await
+				.unwrap();
+		}
+	}
+}
+
+fn media_type(kind: ProofKind) -> Option<&'static str> {
+	match kind {
+		ProofKind::Photo => Some("image/jpeg"),
+		ProofKind::Audio => Some("audio/mp4"),
+		ProofKind::Video => Some("video/mp4"),
+		_ => None,
+	}
 }
 
 fn review(id: &str, accept: bool, note: &str) -> ReviewAttempt {
@@ -144,6 +192,17 @@ fn review(id: &str, accept: bool, note: &str) -> ReviewAttempt {
 
 async fn status(world: &World, who: &Person) -> AttemptStatus {
 	world.call(&who.identity, ListMyAttempts {}).await.unwrap()[0].status
+}
+
+#[tokio::test]
+async fn only_a_reviewer_is_told_about_the_queue() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	assert!(!world.call(&ada.identity, CanReview {}).await.unwrap());
+	assert!(world.call(&rex.identity, CanReview {}).await.unwrap());
+	assert_unauthorized(world.call(&world.anonymous(), CanReview {}).await);
 }
 
 #[tokio::test]
@@ -554,11 +613,11 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 		)
 		.await
 		.unwrap();
-	assert_eq!(status(&world, &ada).await, AttemptStatus::Rejected);
-	assert_eq!(
-		world.call(&ada.identity, ListMyAttempts {}).await.unwrap()[0].appeal,
-		AppealStatus::Available
-	);
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(mine[0].status, AttemptStatus::Rejected);
+	assert_eq!(mine[0].appeal, AppealStatus::Available);
+	// The reviewer's own note stays with the reviewers.
+	assert_eq!(mine[0].reason, Some(ProofReason::NotShown));
 	assert!(
 		world
 			.call(&ada.identity, ListMyPayouts {})
@@ -598,7 +657,7 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 		("upheld", AppealStatus::Rejected),
 		("overturned", AppealStatus::Accepted),
 	] {
-		verily_backend::schema::Appeal::update()
+		Appeal::update()
 			.filter(|row| {
 				row.id
 					.eq(leptoskit_db::Id::from_uuid(receipt.id.parse().unwrap()))
@@ -618,12 +677,147 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 	}
 }
 
+/// A recording that a reviewer refused `ago`, long after it came in. With its
+/// participant, the reviewer and the attempt.
+async fn refused_recording(ago: chrono::Duration) -> (World, Person, Person, String) {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let attempt = pending_attempt(&world, &ada, "squats").await;
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	world
+		.call(
+			&rex.identity,
+			review(&queue[0].id, false, "Too few squats."),
+		)
+		.await
+		.unwrap();
+	let db = world.db.system("let time pass in a test");
+	let now = chrono::Utc::now();
+	EvidenceDecision::update()
+		.set(|row| row.created_at, now - ago)
+		.run(&db)
+		.await
+		.unwrap();
+	Evidence::update()
+		.set(|row| row.submitted_at, now - chrono::Duration::days(60))
+		.run(&db)
+		.await
+		.unwrap();
+	Attempt::update()
+		.set(
+			|row| row.submitted_at,
+			Some(now - chrono::Duration::days(60)),
+		)
+		.run(&db)
+		.await
+		.unwrap();
+	(world, ada, rex, attempt)
+}
+
+/// How many files the clean-up deletes now.
+async fn cleaned_up(world: &World) -> usize {
+	verily_backend::jobs::run_evidence_retention_sweep(&world.db, &world.backend)
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn a_refusal_can_be_appealed_for_a_week_and_its_proof_stays_as_long() {
+	let week = chrono::Duration::days(7);
+	let hour = chrono::Duration::hours(1);
+	let minute = chrono::Duration::minutes(1);
+	for (ago, open, deleted) in [
+		(week - minute, true, 0),
+		(week, false, 0),
+		// An appeal that was sent just in time can be stored a little later.
+		(week + hour - minute, false, 0),
+		(week + hour, false, 1),
+	] {
+		let (world, ada, _, attempt) = refused_recording(ago).await;
+		let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+		let until: chrono::DateTime<chrono::Utc> =
+			mine[0].appeal_until.as_deref().unwrap().parse().unwrap();
+		assert_eq!(until > chrono::Utc::now(), open);
+		assert_eq!(mine[0].appeal == AppealStatus::Available, open);
+		assert_eq!(cleaned_up(&world).await, deleted, "{ago}");
+		let sent = world
+			.call(
+				&ada.identity,
+				SubmitAppeal {
+					attempt_id: attempt,
+					reason: "All ten are in the second half.".to_owned(),
+				},
+			)
+			.await;
+		if open {
+			sent.unwrap();
+			let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+			assert_eq!(mine[0].appeal, AppealStatus::Pending);
+			assert_eq!(mine[0].appeal_until, None);
+		} else {
+			assert_conflict(sent, "appealClosed");
+		}
+	}
+}
+
+#[tokio::test]
+async fn people_hear_when_their_appeal_cannot_be_accepted_any_more() {
+	let (world, ada, rex, attempt) = refused_recording(chrono::Duration::days(1)).await;
+	let appeal = world
+		.call(
+			&ada.identity,
+			SubmitAppeal {
+				attempt_id: attempt,
+				reason: "All ten are in the second half.".to_owned(),
+			},
+		)
+		.await
+		.unwrap()
+		.id;
+	let gone = async || {
+		let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+		(mine[0].appeal, mine[0].appeal_proof_gone)
+	};
+	assert_eq!(cleaned_up(&world).await, 0);
+	assert_eq!(gone().await, (AppealStatus::Pending, false));
+	Appeal::update()
+		.set(
+			|row| row.created_at,
+			chrono::Utc::now() - chrono::Duration::days(31),
+		)
+		.run(&world.db.system("let time pass in a test"))
+		.await
+		.unwrap();
+	assert_eq!(cleaned_up(&world).await, 1);
+	assert_eq!(gone().await, (AppealStatus::Pending, true));
+
+	let resolve = |overturn| ResolveAppeal {
+		appeal_id: appeal.clone(),
+		overturn,
+		note: "I looked at it again.".to_owned(),
+	};
+	assert_conflict(
+		world.call(&rex.identity, resolve(true)).await,
+		"reviewMediaUnavailable",
+	);
+	world.call(&rex.identity, resolve(false)).await.unwrap();
+	assert_eq!(gone().await, (AppealStatus::Rejected, false));
+}
+
 async fn reviewed_world() -> World {
-	let mut rewards = planted_rewards();
-	rewards.review_threshold_atoms = 1;
-	let world = world_with(rewards).await;
+	let world = world_with(low_threshold()).await;
 	world.seed().await;
 	world
+}
+
+/// Every reward is large enough to need a reviewer.
+fn low_threshold() -> Rewards {
+	let mut rewards = planted_rewards();
+	rewards.review_threshold_atoms = 1;
+	rewards
 }
 
 async fn link(world: &World, who: &Person, seed: u8) -> String {
@@ -672,6 +866,8 @@ async fn a_person_accepting_valuable_proof_leaves_only_the_wallet_to_link() {
 	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
 	let payouts = world.call(&ada.identity, ListMyPayouts {}).await.unwrap();
 	assert_eq!(payouts[0].status, PayoutStatus::AwaitingWallet);
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(payouts[0].attempt_id.as_ref(), Some(&mine[0].id));
 	assert_eq!(sweep(&world).await, 0);
 	let wallet = link(&world, &ada, 7).await;
 	let row = RewardPayoutRow::query()
@@ -689,6 +885,828 @@ async fn a_person_accepting_valuable_proof_leaves_only_the_wallet_to_link() {
 	assert_eq!(retry.status, "releasing");
 	assert_eq!(retry.payout_index, row.payout_index);
 	assert_eq!(retry.person_accepted_by, row.person_accepted_by);
+}
+
+#[tokio::test]
+async fn a_reviewer_sees_when_proof_arrived_and_what_it_would_pay() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let before = chrono::Utc::now();
+	pending_attempt(&world, &ada, "Westminster").await;
+	let after = chrono::Utc::now();
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	for proof in queue {
+		let sent = proof.submitted_at.unwrap();
+		let sent = sent.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+		let slack = chrono::Duration::milliseconds(1);
+		assert!(before - slack <= sent && sent <= after + slack, "{sent}");
+		assert_eq!(proof.pays.as_deref(), Some("2 USDC"));
+	}
+
+	// Others took every payout meanwhile, so accepting it pays nothing.
+	let db = world.db.system("empty a pool in a test");
+	for mut pool in RewardPoolRow::query().all(&db).await.unwrap() {
+		pool.payouts_reserved = pool.max_payouts;
+		pool.save(&db).await.unwrap();
+	}
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	assert!(queue.iter().all(|proof| proof.pays.is_none()));
+}
+
+#[tokio::test]
+async fn proof_shows_no_amount_once_others_took_every_completion() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let first = pending_attempt(&world, &moe, "book market").await;
+	let second = pending_attempt(&world, &ada, "book market").await;
+	let db = world.db.system("limit an action in a test");
+	let attempt = Id::<Attempt>::from_uuid(first.parse().unwrap());
+	let attempt = Attempt::get(&db, attempt).await.unwrap();
+	let mut action = ActionRow::get(&db, attempt.action_id).await.unwrap();
+	action.max_verified_completions = Some(action.verified_completions + 1);
+	action.save(&db).await.unwrap();
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	let amounts = queue.iter().map(|proof| proof.pays.as_deref());
+	assert!(amounts.eq([Some("1 USDC"); 2]));
+	let proof = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.one(&db)
+		.await
+		.unwrap();
+	let accept = review(&proof.id.to_string(), true, "Heard the word.");
+	world.call(&rex.identity, accept).await.unwrap();
+	assert_eq!(status(&world, &moe).await, AttemptStatus::Verified);
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 1);
+	assert_eq!(queue[0].pays, None);
+	// Accepting it pays nothing, as the queue says.
+	let accept = review(&queue[0].id, true, "Heard the word.");
+	world.call(&rex.identity, accept).await.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::CapacityReached);
+	let paid = RewardPayoutRow::query().all(&db).await.unwrap();
+	assert_eq!(paid.len(), 1);
+	assert_ne!(paid[0].attempt_id.to_string(), second);
+}
+
+#[tokio::test]
+async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	world.grant_reviewer(&rex).await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		assert!(!proof.accept_only);
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	link(&world, &ada, 7).await;
+	let db = world.db.system("read a payout in a test");
+	let before = RewardPayoutRow::query().one(&db).await.unwrap();
+	assert_eq!(before.status, "reserved");
+	let removed = Reviewer::query()
+		.filter(|row| row.account_id.eq(rex.account()))
+		.delete(&db)
+		.await
+		.unwrap();
+	assert_eq!(removed, 1);
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, before.id).await.unwrap();
+	assert_eq!(held.status, "heldForReview");
+	// It took the last completion itself, so it's still paid.
+	let mut action = ActionRow::query()
+		.filter(|row| row.verified_completions.eq(1))
+		.one(&db)
+		.await
+		.unwrap();
+	action.max_verified_completions = Some(1);
+	action.save(&db).await.unwrap();
+
+	// Its winner can't accept it, nor can someone without the role.
+	world.grant_reviewer(&ada).await;
+	for person in [&ada, &moe] {
+		assert!(
+			world
+				.call(&person.identity, ListReviewQueue {})
+				.await
+				.unwrap()
+				.is_empty()
+		);
+	}
+	world.grant_reviewer(&moe).await;
+	let queue = world.call(&moe.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	for proof in &queue {
+		assert!(proof.accept_only);
+		assert_eq!(proof.reason, "payout_review");
+		assert_eq!(proof.pays.as_deref(), Some("2 USDC"));
+	}
+	assert!(queue.iter().any(|proof| proof.media_review_url.is_some()));
+	assert_forbidden(
+		world
+			.call(&ada.identity, review(&queue[0].id, true, "Mine."))
+			.await,
+		"ownProof",
+	);
+	assert_conflict(
+		world
+			.call(&moe.identity, review(&queue[0].id, false, "No."))
+			.await,
+		"reviewAcceptOnly",
+	);
+
+	for (index, proof) in queue.iter().enumerate() {
+		let row = RewardPayoutRow::get(&db, before.id).await.unwrap();
+		assert_eq!(row.status, "heldForReview", "{index} accepted");
+		world
+			.call(&moe.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+		assert_conflict(
+			world
+				.call(&moe.identity, review(&proof.id, true, "Again."))
+				.await,
+			"reviewClosed",
+		);
+	}
+	assert!(
+		world
+			.call(&moe.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	let accepted = RewardPayoutRow::get(&db, before.id).await.unwrap();
+	assert_eq!(accepted.status, "reserved");
+	assert_eq!(accepted.person_accepted_by, Some(moe.account().uuid()));
+	assert_eq!(accepted.payout_index, before.payout_index);
+	assert_eq!(accepted.recipient_wallet, before.recipient_wallet);
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	assert_eq!(sweep(&world).await, 1);
+	let tried = RewardPayoutRow::get(&db, before.id).await.unwrap();
+	assert_eq!(tried.status, "releasing");
+}
+
+/// Two reviewers who each accept one of the two proofs, before the attempt
+/// was settled.
+async fn plant_shared_review(world: &World, attempt: &str, reviewers: [&Person; 2]) {
+	let db = world.db.system("share a review in a test");
+	let attempt = Id::<Attempt>::from_uuid(attempt.parse().unwrap());
+	let proofs = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt))
+		.all(&db)
+		.await
+		.unwrap();
+	assert_eq!(proofs.len(), 2);
+	for (proof, reviewer) in proofs.iter().zip(reviewers) {
+		NewEvidenceDecision {
+			evidence_id: proof.id,
+			status: "accepted".to_owned(),
+			verifier_type: "human-review".to_owned(),
+			reason_code: "manual_review_accepted".to_owned(),
+			summary: "It is there.".to_owned(),
+			reviewed_by: Some(reviewer.account()),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+	}
+	Attempt::update()
+		.filter(|row| row.id.eq(attempt))
+		.set(|row| row.status, "collecting_evidence".to_owned())
+		.run(&db)
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn two_reviewers_may_share_the_proof_of_a_large_reward() {
+	// The one who accepts the last proof settles the attempt, or its
+	// participant does. Neither can read the reviewers' accounts.
+	for by_participant in [false, true] {
+		let world = reviewed_world().await;
+		let ada = world.person("ada@example.com").await;
+		let rex = world.person("rex@example.com").await;
+		let moe = world.person("moe@example.com").await;
+		world.grant_reviewer(&rex).await;
+		world.grant_reviewer(&moe).await;
+		let attempt = pending_attempt(&world, &ada, "Westminster").await;
+		if by_participant {
+			plant_shared_review(&world, &attempt, [&rex, &moe]).await;
+			let outcome = world
+				.call(
+					&ada.identity,
+					CompleteAttempt {
+						attempt_id: attempt.clone(),
+					},
+				)
+				.await
+				.unwrap();
+			assert_eq!(outcome.status, AttemptStatus::Verified);
+		} else {
+			for (index, reviewer) in [&rex, &moe].into_iter().enumerate() {
+				let queue = world
+					.call(&reviewer.identity, ListReviewQueue {})
+					.await
+					.unwrap();
+				assert_eq!(queue.len(), 2 - index);
+				world
+					.call(
+						&reviewer.identity,
+						review(&queue[0].id, true, "It is there."),
+					)
+					.await
+					.unwrap();
+			}
+			let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+			assert_eq!(payout.status, "awaitingWallet");
+			assert_eq!(payout.person_accepted_by, Some(moe.account().uuid()));
+			for reviewer in [&rex, &moe] {
+				let queue = world.call(&reviewer.identity, ListReviewQueue {}).await;
+				assert!(queue.unwrap().is_empty());
+			}
+		}
+		assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	}
+}
+
+/// Rex and Moe each accepted one of the two proofs, Moe the last one.
+async fn shared_payout(world: &World, reviewers: [&Person; 2]) -> RewardPayoutRow {
+	let ada = world.person("ada@example.com").await;
+	pending_attempt(world, &ada, "Westminster").await;
+	for reviewer in reviewers {
+		world.grant_reviewer(reviewer).await;
+		let queue = world
+			.call(&reviewer.identity, ListReviewQueue {})
+			.await
+			.unwrap();
+		world
+			.call(
+				&reviewer.identity,
+				review(&queue[0].id, true, "It is there."),
+			)
+			.await
+			.unwrap();
+	}
+	link(world, &ada, 7).await;
+	let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+	assert_eq!(payout.status, "reserved");
+	assert_eq!(
+		payout.person_accepted_by,
+		Some(reviewers[1].account().uuid())
+	);
+	payout
+}
+
+#[tokio::test]
+async fn a_large_payout_needs_every_reviewer_who_accepted_its_proof() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("read a payout in a test");
+	Reviewer::query()
+		.filter(|row| row.account_id.eq(rex.account()))
+		.delete(&db)
+		.await
+		.unwrap();
+
+	// Moe accepted the payout, but only one of its proofs.
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(held.status.as_str(), held.release_tries),
+		("heldForReview", 0)
+	);
+	assert_eq!(held.person_accepted_by, payout.person_accepted_by);
+	assert_eq!(sweep(&world).await, 0, "it doesn't crowd out the others");
+
+	let queue = world.call(&moe.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 1);
+	assert!(queue[0].accept_only);
+	world
+		.call(&moe.identity, review(&queue[0].id, true, "It is there."))
+		.await
+		.unwrap();
+	let accepted = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(accepted.status, "reserved");
+	assert_eq!(sweep(&world).await, 1, "it is due at once");
+	let tried = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(tried.status.as_str(), tried.release_tries),
+		("releasing", 1)
+	);
+}
+
+#[tokio::test]
+async fn a_large_payout_is_held_when_required_proof_is_missing() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("lose proof in a test");
+	let lost = Evidence::query()
+		.filter(|row| {
+			row.attempt_id
+				.eq(Id::<Attempt>::from_uuid(payout.attempt_id))
+		})
+		.first(&db)
+		.await
+		.unwrap()
+		.unwrap();
+	Evidence::query()
+		.filter(|row| row.id.eq(lost.id))
+		.delete(&db)
+		.await
+		.unwrap();
+
+	// A reviewer accepted all that is left.
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(held.status.as_str(), held.release_tries),
+		("heldForReview", 0)
+	);
+}
+
+#[tokio::test]
+async fn a_large_payout_goes_on_when_its_reviewer_is_enabled_again() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("disable a reviewer in a test");
+	world
+		.auth
+		.disable(rex.account(), &leptoskit_auth::RequestInfo::default())
+		.await
+		.unwrap();
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(held.status, "heldForReview");
+
+	world.auth.enable(rex.account()).await.unwrap();
+	// As if ten minutes had passed.
+	RewardPayoutRow::update()
+		.set(|row| row.release_due_at, None)
+		.run(&db)
+		.await
+		.unwrap();
+	assert_eq!(sweep(&world).await, 1);
+	let tried = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(tried.status, "releasing");
+}
+
+#[tokio::test]
+async fn closed_accounts_do_not_fill_the_queue() {
+	queue_leaves_out_closed_accounts(&reviewed_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_review_queue_test with PostGIS"]
+async fn postgres_leaves_closed_accounts_out_of_the_queue() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_review_queue_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = build_world(db, low_threshold());
+	world.seed().await;
+	queue_leaves_out_closed_accounts(&world).await;
+}
+
+async fn queue_leaves_out_closed_accounts(world: &World) {
+	const MANY: i64 = 101;
+	let rex = world.person("rex@example.com").await;
+	let gone = world.person("gone@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let ada = world.person("ada@example.com").await;
+	pending_attempt(world, &ada, "Westminster").await;
+	let db = world.db.system("fill the queue in a test");
+	let pool = RewardPoolRow::query().first(&db).await.unwrap().unwrap();
+	let before = chrono::Utc::now() - chrono::Duration::days(1);
+	for index in 0..MANY {
+		for (status, held) in [("pending_review", false), ("verified", true)] {
+			let attempt = NewAttempt {
+				action_id: pool.action_id,
+				participant_id: gone.account(),
+				period_key: format!("{status}-{index}"),
+				idempotency_key: format!("{status}-{index}"),
+				status: status.to_owned(),
+				verification_score: None,
+				rejection_code: None,
+				reward_outcome: None,
+				submitted_at: Some(before),
+				verified_at: None,
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+			if held {
+				hold_payout(&db, &pool, &attempt, index, before).await;
+			}
+		}
+	}
+	let queue = async || {
+		world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.len()
+	};
+	assert_eq!(queue().await, 0, "the oldest hundred have no proof");
+	NewAccountClosureRow {
+		account_id: gone.account(),
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+	assert_eq!(queue().await, 2);
+	hold_payout_of_ada(world, &rex, &db).await;
+	assert_eq!(queue().await, 2);
+}
+
+/// Ada's reward is held because its threshold was lowered after a reviewer
+/// accepted the proof.
+async fn hold_payout_of_ada(world: &World, rex: &Person, db: &Db) {
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	RewardPayoutRow::update()
+		.filter(|row| row.status.eq("awaitingWallet"))
+		.set(|row| row.status, "heldForReview".to_owned())
+		.run(db)
+		.await
+		.unwrap();
+}
+
+async fn hold_payout(
+	db: &Db,
+	pool: &RewardPoolRow,
+	attempt: &Attempt,
+	index: i64,
+	created_at: chrono::DateTime<chrono::Utc>,
+) {
+	NewRewardPayoutRow {
+		pool_id: pool.id,
+		attempt_id: attempt.id.uuid(),
+		account_id: attempt.participant_id.uuid(),
+		payout_index: 1_000 + index,
+		amount: pool.amount_per_payout,
+		status: "heldForReview".to_owned(),
+		action_title: "Photograph the river".to_owned(),
+		recipient_wallet: None,
+		release_signature: None,
+		person_accepted_at: None,
+		person_accepted_by: None,
+		payable_until: pool.refund_after,
+		release_tries: 0,
+		release_due_at: None,
+		last_error_code: None,
+		sent_signature: None,
+		sent_last_valid_height: None,
+		reported_at: None,
+		created_at,
+		updated_at: created_at,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+}
+
+#[tokio::test]
+async fn proof_accepted_by_a_reviewer_who_left_is_looked_at_again_before_a_large_reward() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	world.grant_reviewer(&rex).await;
+	world.grant_reviewer(&moe).await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	world
+		.call(&rex.identity, review(&queue[0].id, true, "It is there."))
+		.await
+		.unwrap();
+	// The role is still theirs, but the account is not.
+	NewAccountClosureRow {
+		account_id: rex.account(),
+	}
+	.insert(&world.db.system("close a reviewer in a test"))
+	.await
+	.unwrap();
+	world
+		.call(&moe.identity, review(&queue[1].id, true, "It is there."))
+		.await
+		.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::PendingReview);
+	let again = world.call(&moe.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(again.len(), 1);
+	assert_eq!(again[0].id, queue[0].id);
+	assert_eq!(again[0].reason, "payout_review");
+	assert!(!again[0].accept_only);
+	world
+		.call(&moe.identity, review(&again[0].id, true, "I agree."))
+		.await
+		.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+	assert_eq!(payout.status, "awaitingWallet");
+	assert_eq!(payout.person_accepted_by, Some(moe.account().uuid()));
+}
+
+#[tokio::test]
+async fn a_payout_held_by_a_lower_threshold_only_needs_a_reviewer_to_accept_it() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	let db = world.db.system("hold a payout in a test");
+	let mut row = RewardPayoutRow::query().one(&db).await.unwrap();
+	assert_eq!(row.person_accepted_by, None);
+	row.status = "heldForReview".to_owned();
+	row.save(&db).await.unwrap();
+
+	// A reviewer accepted all of it before, so one more look is enough.
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	world
+		.call(&rex.identity, review(&queue[1].id, true, "Still there."))
+		.await
+		.unwrap();
+	let accepted = RewardPayoutRow::get(&db, row.id).await.unwrap();
+	assert_eq!(accepted.person_accepted_by, Some(rex.account().uuid()));
+	assert!(
+		world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.is_empty()
+	);
+
+	// The photo stays for as long as somebody still has to see it, and no
+	// longer. Creators can end a reward early, which moves the pool's date only.
+	let retain = async || {
+		verily_backend::jobs::run_evidence_retention_sweep_at(
+			&world.db,
+			&world.backend,
+			chrono::Utc::now() + chrono::Duration::days(8),
+		)
+		.await
+		.unwrap()
+	};
+	row.status = "heldForReview".to_owned();
+	row.save(&db).await.unwrap();
+	assert_eq!(retain().await, 0);
+	let mut pool = RewardPoolRow::get(&db, row.pool_id).await.unwrap();
+	pool.status = "ended".to_owned();
+	pool.refund_after = chrono::Utc::now();
+	pool.save(&db).await.unwrap();
+	assert_conflict(
+		world
+			.call(&rex.identity, review(&queue[1].id, true, "Too late."))
+			.await,
+		"reviewClosed",
+	);
+	assert_eq!(retain().await, 1);
+	assert!(
+		world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	assert_conflict(
+		world
+			.call(&rex.identity, review(&queue[0].id, true, "Too late."))
+			.await,
+		"reviewClosed",
+	);
+}
+
+/// The file of an unfinished attempt goes after 30 days, and the attempt can
+/// still be finished then. So the person is asked for that proof again.
+#[tokio::test]
+async fn an_attempt_whose_old_proof_was_deleted_can_still_be_finished() {
+	// The first asks for more than one proof, and the second for a spoken word.
+	for title in ["Westminster", "squats"] {
+		let world = world().await;
+		world.seed().await;
+		let ada = world.person("ada@example.com").await;
+		let rex = world.person("rex@example.com").await;
+		world.grant_reviewer(&rex).await;
+		let (attempt, proofs) = begin(&world, &ada, title).await;
+		let first = &proofs[0];
+		send_proof(
+			&world,
+			&ada,
+			&attempt,
+			first,
+			media_type(first.kind).ok_or(1),
+		)
+		.await;
+		let db = world.db.system("read proof in a test");
+		let old = Evidence::query().one(&db).await.unwrap();
+		let again = BeginCapture {
+			attempt_id: attempt.clone(),
+			requirement_id: first.id.clone(),
+		};
+		let window = world.call(&ada.identity, again.clone()).await.unwrap();
+		assert!(window.stored.is_some());
+
+		let sweep = async |days| {
+			verily_backend::jobs::run_evidence_retention_sweep_at(
+				&world.db,
+				&world.backend,
+				chrono::Utc::now() + chrono::Duration::days(days),
+			)
+			.await
+			.unwrap()
+		};
+		assert_eq!(sweep(29).await, 0);
+		assert_eq!(sweep(31).await, 1);
+		assert_eq!(sweep(31).await, 0);
+		let gone = Evidence::get(&db, old.id).await.unwrap();
+		assert_eq!(
+			(&gone.storage_path, &gone.storage_version_id),
+			(&None, &None)
+		);
+		assert_eq!(gone.sha256_digest, old.sha256_digest);
+		let window = world.call(&ada.identity, again).await.unwrap();
+		assert!(window.stored.is_none());
+
+		// The same attempt goes on, with every proof it asks for.
+		assert_eq!(pending_attempt(&world, &ada, title).await, attempt);
+		let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+		assert!(queue.iter().any(|proof| proof.kind == first.kind));
+		assert!(queue.iter().all(|proof| proof.id != old.id.to_string()));
+		for proof in queue {
+			world
+				.call(&rex.identity, review(&proof.id, true, "It is there."))
+				.await
+				.unwrap();
+		}
+		assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	}
+}
+
+/// The clean-up reads an appeal and its attempt one after the other. Here
+/// somebody accepts the appeal in between, while the other proof still waits
+/// for a reviewer.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_old_proof_test with PostGIS"]
+async fn postgres_keeps_old_proof_whose_appeal_is_accepted_meanwhile() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_old_proof_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = build_world(db, low_threshold());
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let attempt_id = pending_attempt(&world, &ada, "Westminster").await;
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	world
+		.call(&rex.identity, review(&queue[0].id, false, "It is not."))
+		.await
+		.unwrap();
+	let reason = "It is there, on the left.".to_owned();
+	let appeal = SubmitAppeal { attempt_id, reason };
+	let appeal_id = world.call(&ada.identity, appeal).await.unwrap().id;
+	let accept = ResolveAppeal {
+		appeal_id,
+		overturn: true,
+		note: "It is, on the left.".to_owned(),
+	};
+	world.call(&rex.identity, accept).await.unwrap();
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(
+		mine[0].appeal_answer.as_deref(),
+		Some("It is, on the left.")
+	);
+
+	// Both change in one transaction. Take that back, and do it again while
+	// the clean-up runs.
+	let db = world.db.system("decide an appeal in a test");
+	let decided = async |attempt: &str, appeal: &str, on: &leptoskit_db::Tx| {
+		for (table, status) in [("attempts", attempt), ("appeals", appeal)] {
+			let update = format!("UPDATE {table} SET status = '{status}'");
+			assert_eq!(on.execute(plain(&update)).await.unwrap(), 1);
+		}
+	};
+	assert_eq!(status(&world, &ada).await, AttemptStatus::PendingReview);
+	db.transaction(async |tx| {
+		decided("rejected", "open", tx).await;
+		Ok::<_, leptoskit_db::DbError>(())
+	})
+	.await
+	.unwrap();
+	let removed = db
+		.transaction(async |tx| {
+			tx.execute(plain("LOCK TABLE appeals IN ACCESS EXCLUSIVE MODE"))
+				.await?;
+			let (db, backend) = (world.db.clone(), world.backend.clone());
+			let sweep = tokio::spawn(async move {
+				let later = chrono::Utc::now() + chrono::Duration::days(8);
+				verily_backend::jobs::run_evidence_retention_sweep_at(&db, &backend, later).await
+			});
+			while world
+				.db
+				.system("wait for the clean-up in a test")
+				.fetch(plain("SELECT 1 FROM pg_locks WHERE NOT granted"))
+				.await?
+				.is_empty()
+			{
+				assert!(!sweep.is_finished());
+				tokio::task::yield_now().await;
+			}
+			decided("pending_review", "overturned", tx).await;
+			Ok::<_, leptoskit_db::DbError>(sweep)
+		})
+		.await
+		.unwrap();
+	assert_eq!(removed.await.unwrap().unwrap(), 0);
+	let kept = Evidence::query().all(&db).await.unwrap();
+	assert!(kept.iter().any(|proof| proof.storage_path.is_some()));
+}
+
+fn plain(sql: &str) -> Statement {
+	Statement::new(sql, Vec::<Value>::new())
+}
+
+/// Somebody sent all of their proof in time, and only the last request got
+/// lost. They can still finish after the action has ended, so a reviewer still
+/// needs the photo.
+#[tokio::test]
+async fn an_attempt_sent_in_time_can_be_finished_after_its_action_has_ended() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let (attempt_id, proofs) = begin(&world, &ada, "Westminster").await;
+	for (index, proof) in (1..).zip(&proofs) {
+		let sent = media_type(proof.kind).ok_or(index);
+		send_proof(&world, &ada, &attempt_id, proof, sent).await;
+	}
+	let db = world.db.system("end an action in a test");
+	let now = chrono::Utc::now();
+	let attempt = Attempt::query().one(&db).await.unwrap();
+	let mut action = ActionRow::get(&db, attempt.action_id).await.unwrap();
+	action.status = "completed".to_owned();
+	action.closes_at = Some(now - chrono::Duration::days(1));
+	action.save(&db).await.unwrap();
+	Evidence::update()
+		.filter(|row| row.storage_path.is_not_null())
+		.set(|row| row.submitted_at, now - chrono::Duration::days(8))
+		.run(&db)
+		.await
+		.unwrap();
+
+	let sweep = verily_backend::jobs::run_evidence_retention_sweep_at(&db, &world.backend, now);
+	assert_eq!(sweep.await.unwrap(), 0);
+	let finish = CompleteAttempt { attempt_id };
+	let outcome = world.call(&ada.identity, finish).await.unwrap();
+	assert_eq!(outcome.status, AttemptStatus::PendingReview);
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
 }
 
 #[tokio::test]
@@ -714,11 +1732,15 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 	.unwrap();
 	let wallet = link(&world, &ada, 8).await;
 	link(&world, &ada, 9).await;
-	let accept = || AcceptPayoutReview {
-		payout_id: payout.view.id.to_string(),
+	let accept = async |person: &Person| {
+		accept_review(&world.db, person.account().uuid(), payout.view.id).await
 	};
-	assert_unauthorized(world.call(&ada.identity, accept()).await);
-	assert_unauthorized(world.call(&rex.identity, accept()).await);
+	for person in [&ada, &rex] {
+		assert!(matches!(
+			accept(person).await,
+			Err(RewardsError::Unauthorized)
+		));
+	}
 	assert_eq!(sweep(&world).await, 0);
 	let mut held = RewardPayoutRow::query().one(&world.db).await.unwrap();
 	assert_eq!(held.status, "heldForReview");
@@ -733,11 +1755,17 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 		.await
 		.unwrap();
 	assert_eq!(blocked.payout.status, RewardPayoutStatus::HeldForReview);
-	let ready = world.call(&rex.identity, accept()).await.unwrap();
+	let ready = accept(&rex).await.unwrap();
 	assert_eq!(ready.status, RewardPayoutStatus::Reserved);
 	assert_eq!(ready.recipient_wallet, Some(wallet));
-	assert_conflict(world.call(&rex.identity, accept()).await, "reviewClosed");
-	assert_eq!(sweep(&world).await, 1);
+	assert!(matches!(
+		accept(&rex).await,
+		Err(RewardsError::Conflict("reviewClosed"))
+	));
+	// This payout has no attempt whose proof the server's own job could check.
+	release_payout(&world.db, &world.rewards, payout.view.id)
+		.await
+		.unwrap();
 	let retry = RewardPayoutRow::get(&world.db, held.id).await.unwrap();
 	assert_eq!(retry.status, "releasing");
 	assert_eq!(retry.payout_index, held.payout_index);
@@ -778,8 +1806,11 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		if index % 5 < 3 {
 			row.recipient_wallet = Some(Keypair::from_seed(&[3; 32]).address().to_string());
 		}
+		if row.status == "failed" {
+			row.release_due_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+		}
 		row.save(&world.db).await.unwrap();
-		if index % 5 < 3 {
+		if matches!(row.status.as_str(), "released" | "expired") {
 			let result = release_payout(&world.db, &world.rewards, row.id.uuid()).await;
 			if row.status == "released" {
 				assert_eq!(
@@ -836,7 +1867,7 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		row.save(&world.db).await.unwrap();
 	}
 	assert_eq!(sweep(&world).await, 2);
-	assert_eq!(sweep(&world).await, 2);
+	assert_eq!(sweep(&world).await, 0, "the next try waits a minute");
 	let rows = RewardPayoutRow::query()
 		.filter(|p| p.account_id.eq(ada.account().uuid()))
 		.all(&world.db)
@@ -844,23 +1875,36 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		.unwrap();
 	for row in rows {
 		assert_eq!(row.payout_index, 15);
+		assert!(row.release_signature.is_none());
+		if row.person_accepted_by.is_some() {
+			// Rex accepted the payout, but nobody the proof behind it.
+			assert_eq!(row.status, "heldForReview");
+			assert_eq!(row.release_tries, 0);
+			continue;
+		}
 		assert_eq!(row.recipient_wallet.as_ref(), Some(&wallet));
 		assert_eq!(row.status, "releasing");
-		assert!(row.release_signature.is_none());
 	}
 }
 
 #[tokio::test]
-async fn recovery_rotates_a_full_batch_of_rolled_back_releases() {
+async fn payouts_that_cannot_be_tried_do_not_hold_up_the_others() {
 	let world = world().await;
 	world.seed().await;
 	let mut pools = RewardPoolRow::query().all(&world.db).await.unwrap();
 	let mut broken = pools.pop().unwrap();
 	let healthy = pools.pop().unwrap();
-	// Still selectable, but release rolls back before reading the planted escrow.
 	broken.max_payouts = 25;
-	broken.escrow_address = None;
 	broken.save(&world.db).await.unwrap();
+	world
+		.db
+		.run_script(&format!(
+			"CREATE TRIGGER fail_claim BEFORE UPDATE OF status ON reward_payouts
+			 WHEN OLD.pool_id = x'{}' BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+			broken.id.uuid().simple()
+		))
+		.await
+		.unwrap();
 	let wallet = Keypair::from_seed(&[7; 32]).address().to_string();
 	let mut rows = Vec::new();
 	for index in 0..=25 {
@@ -875,41 +1919,81 @@ async fn recovery_rotates_a_full_batch_of_rolled_back_releases() {
 		)
 		.await
 		.unwrap();
-		let mut row = RewardPayoutRow::get(&world.db, Id::from_uuid(payout.view.id))
+		let id = Id::from_uuid(payout.view.id);
+		RewardPayoutRow::update()
+			.filter(|row| row.id.eq(id))
+			.set(|row| row.recipient_wallet, Some(wallet.clone()))
+			.run(&world.db)
 			.await
 			.unwrap();
-		row.status = "reserved".into();
-		row.recipient_wallet = Some(wallet.clone());
-		row.updated_at = chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(index);
-		row.save(&world.db).await.unwrap();
-		rows.push(row);
+		rows.push(RewardPayoutRow::get(&world.db, id).await.unwrap());
 	}
 	let ready = rows.pop().unwrap();
 
-	assert_eq!(sweep(&world).await, 25);
-	let waiting = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
-	assert_eq!(waiting.status, "reserved");
-	assert_eq!(waiting.updated_at, ready.updated_at);
-	assert_eq!(sweep(&world).await, 25);
-	let retried = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
-	assert_eq!(retried.status, "releasing");
-	assert_eq!(retried.payout_index, ready.payout_index);
-	assert_eq!(retried.recipient_wallet, ready.recipient_wallet);
-	assert!(retried.release_signature.is_none());
+	assert_eq!(sweep(&world).await, 26);
+	assert_eq!(sweep(&world).await, 0);
+	let tried = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
+	assert_eq!(tried.release_tries, 1);
+	assert_eq!(tried.payout_index, ready.payout_index);
+	assert_eq!(tried.recipient_wallet, ready.recipient_wallet);
+	assert!(tried.release_signature.is_none());
 	for before in rows {
 		let after = RewardPayoutRow::get(&world.db, before.id).await.unwrap();
-		assert!(after.updated_at > waiting.updated_at);
+		assert!(after.release_due_at.unwrap() > chrono::Utc::now());
+		assert_eq!(after.release_tries, 0);
 		assert_eq!(after.status, before.status);
-		assert_eq!(after.attempt_id, before.attempt_id);
 		assert_eq!(after.payout_index, before.payout_index);
-		assert_eq!(after.recipient_wallet, before.recipient_wallet);
-		assert!(after.release_signature.is_none());
 	}
 	for (pool, reserved) in [(broken, 25), (healthy, 1)] {
 		let pool = RewardPoolRow::get(&world.db, pool.id).await.unwrap();
 		assert_eq!(pool.payouts_reserved, reserved);
 		assert_eq!(pool.payouts_released, 0);
 	}
+}
+
+#[tokio::test]
+async fn a_payout_that_failed_is_tried_again_once_it_is_due() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	link(&world, &ada, 7).await;
+	let pool = RewardPoolRow::query()
+		.first(&world.db)
+		.await
+		.unwrap()
+		.unwrap();
+	let payout = reserve_payout(
+		&world.db,
+		&world.rewards,
+		pool.chain_pool_id,
+		Uuid::new_v4(),
+		ada.account().uuid(),
+		chrono::Utc::now(),
+	)
+	.await
+	.unwrap();
+	let id = Id::from_uuid(payout.view.id);
+	// Someone thawed the token account, or topped up the escrow.
+	for (status, tries) in [("reserved", 0), ("releasing", 1), ("failed", 2)] {
+		let mut row = RewardPayoutRow::get(&world.db, id).await.unwrap();
+		assert_eq!(row.release_tries, tries);
+		row.status = status.to_owned();
+		row.release_due_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+		row.save(&world.db).await.unwrap();
+		assert_eq!(sweep(&world).await, 0, "{status} isn't due");
+		row.release_due_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+		row.save(&world.db).await.unwrap();
+		assert_eq!(sweep(&world).await, 1, "{status} is due");
+		let tried = RewardPayoutRow::get(&world.db, id).await.unwrap();
+		assert_eq!(tried.status, "releasing");
+		assert_eq!(tried.last_error_code.as_deref(), Some("signer_unavailable"));
+		assert_eq!(tried.payout_index, 0);
+	}
+}
+
+/// How many appeals Create and Me say are waiting for `who`.
+async fn waiting(world: &World, who: &leptoskit_rpc::Identity) -> u32 {
+	world.call(who, CountWaitingAppeals {}).await.unwrap()
 }
 
 struct OpenAppeal {
@@ -975,6 +2059,32 @@ impl OpenAppeal {
 		}
 	}
 
+	/// The appeal as the list shows it to `who`. It counts as waiting for
+	/// their answer, unless the list tells them to leave it to a reviewer.
+	async fn listed(&self, world: &World, who: &leptoskit_rpc::Identity) -> AppealItem {
+		let mut queue = world
+			.call(who, ListReviewAppeals { after: None })
+			.await
+			.unwrap();
+		assert_eq!((queue.len(), &queue[0].id), (1, &self.id));
+		let item = queue.remove(0);
+		let left = item.accept_blocked && item.reviewer_can_accept;
+		assert_eq!(waiting(world, who).await, u32::from(!left), "{item:?}");
+		item
+	}
+
+	/// Whether the list says up front that `who` can't accept it.
+	async fn accept_blocked(&self, world: &World, who: &leptoskit_rpc::Identity) -> bool {
+		self.listed(world, who).await.accept_blocked
+	}
+
+	/// Whether the list says to `who`, who can't accept it, that a reviewer can.
+	async fn reviewer_can_accept(&self, world: &World, who: &leptoskit_rpc::Identity) -> bool {
+		let item = self.listed(world, who).await;
+		assert!(item.accept_blocked);
+		item.reviewer_can_accept
+	}
+
 	async fn assert_open(&self, world: &World) {
 		let mine = world
 			.call(&self.participant.identity, ListMyAppeals {})
@@ -1004,11 +2114,17 @@ async fn an_appeal_cannot_replace_a_required_device_signature() {
 	let world = world().await;
 	let case = OpenAppeal::new(&world, "book market").await;
 	let strict = world.requiring_signatures(&case.reviewer);
+	assert!(case.accept_blocked(&world, &strict).await);
 	// Legacy App Attest rows carried a label but no signed window manifest.
 	let sys = world.db.system("model an unbound legacy assertion");
 	let mut proof = Evidence::query().one(&sys).await.unwrap();
 	"secure_enclave_attested".clone_into(&mut proof.provenance_level);
 	proof.save(&sys).await.unwrap();
+	// Only settling the attempt finds this out, so the list can't say it. It
+	// doesn't promise a reward for it either.
+	let item = case.listed(&world, &strict).await;
+	assert!(!item.accept_blocked);
+	assert_eq!(item.reward_label, None);
 	assert_conflict(
 		world.call(&strict, case.resolve(true)).await,
 		"reviewClosed",
@@ -1022,7 +2138,12 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 	let case = OpenAppeal::new(&world, "book market").await;
 	let other = world.person("other@example.com").await;
 	world.grant_reviewer(&case.participant).await;
-	assert_unauthorized(world.call(&world.anonymous(), ListReviewAppeals {}).await);
+	assert_unauthorized(
+		world
+			.call(&world.anonymous(), ListReviewAppeals { after: None })
+			.await,
+	);
+	assert_unauthorized(world.call(&world.anonymous(), CountWaitingAppeals {}).await);
 	assert_unauthorized(world.call(&world.anonymous(), case.resolve(false)).await);
 	let mut missing = case.resolve(true);
 	missing.appeal_id = uuid::Uuid::new_v4().to_string();
@@ -1036,21 +2157,19 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 	for actor in [&other, &case.participant] {
 		assert!(
 			world
-				.call(&actor.identity, ListReviewAppeals {})
+				.call(&actor.identity, ListReviewAppeals { after: None })
 				.await
 				.unwrap()
 				.is_empty()
 		);
+		assert_eq!(waiting(&world, &actor.identity).await, 0);
 		assert_not_found(world.call(&actor.identity, case.resolve(true)).await);
 	}
 	for actor in [&case.creator, &case.reviewer] {
-		let queue = world
-			.call(&actor.identity, ListReviewAppeals {})
-			.await
-			.unwrap();
-		assert_eq!(queue.len(), 1);
-		assert_eq!(queue[0].id, case.id);
-		assert_eq!(queue[0].action_title, case.action.title);
+		let item = case.listed(&world, &actor.identity).await;
+		assert_eq!(item.action_title, case.action.title);
+		assert!(!item.accept_blocked && !item.reviewer_can_accept);
+		assert_eq!(waiting(&world, &actor.identity).await, 1);
 	}
 	assert!(
 		world
@@ -1072,11 +2191,14 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 	assert_eq!(result.status, AppealStatus::Rejected);
 	assert!(
 		world
-			.call(&case.creator.identity, ListReviewAppeals {})
+			.call(&case.creator.identity, ListReviewAppeals { after: None })
 			.await
 			.unwrap()
 			.is_empty()
 	);
+	for actor in [&case.creator, &case.reviewer] {
+		assert_eq!(waiting(&world, &actor.identity).await, 0);
+	}
 	assert_eq!(
 		world
 			.call(&case.participant.identity, ListMyAppeals {})
@@ -1112,6 +2234,67 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 	);
 }
 
+/// Whoever decides sees what they decide about, and nobody else does. Verily's
+/// site tells people that a creator may look at their proof for an appeal.
+#[tokio::test]
+async fn an_appealed_proof_is_shown_to_whoever_decides_it() {
+	let world = world().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let other = world.person("other@example.com").await;
+	let ask = || GetAppealProof {
+		appeal_id: case.id.clone(),
+	};
+	let sys = world.db.system("find the proof and what was measured");
+	let mut evidence = Evidence::query().one(&sys).await.unwrap();
+	let measured = ProofMeasurement::VenueCode;
+	evidence.measurement = Some(serde_json::to_string(&measured).unwrap());
+	evidence.save(&sys).await.unwrap();
+	for actor in [&case.creator, &case.reviewer] {
+		let shown = world.call(&actor.identity, ask()).await.unwrap();
+		let [proof] = shown.as_slice() else {
+			panic!("one rejected proof: {shown:?}")
+		};
+		assert_eq!(proof.id, evidence.id.to_string());
+		assert_eq!(proof.kind, ProofKind::Audio);
+		assert_eq!(proof.measured, Some(measured.clone()));
+		assert!(proof.media_review_url.is_some() && proof.media_expires_at_ms.is_some());
+		let printed = format!("{shown:?}");
+		assert!(!printed.contains("http"), "{printed}");
+	}
+	// A place leaves nothing to look at, and a creator isn't told how far away
+	// someone was.
+	let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+	let audio = action.requirements_json.clone();
+	let mut stored: serde_json::Value = serde_json::from_str(&audio).unwrap();
+	stored[0]["draft"]["kind"] = serde_json::json!("location");
+	action.requirements_json = stored.to_string();
+	action.save(&sys).await.unwrap();
+	for (actor, measured) in [
+		(&case.creator, None),
+		(&case.reviewer, Some(measured.clone())),
+	] {
+		let shown = world.call(&actor.identity, ask()).await.unwrap();
+		assert_eq!(shown[0].kind, ProofKind::Presence);
+		assert_eq!(shown[0].measured, measured);
+		assert_eq!(shown[0].media_review_url, None);
+	}
+	let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+	action.requirements_json = audio;
+	action.save(&sys).await.unwrap();
+
+	assert_unauthorized(world.call(&world.anonymous(), ask()).await);
+	for actor in [&other, &case.participant] {
+		assert_not_found(world.call(&actor.identity, ask()).await);
+	}
+	world
+		.call(&case.creator.identity, case.resolve(false))
+		.await
+		.unwrap();
+	for actor in [&case.creator, &case.reviewer] {
+		assert_conflict(world.call(&actor.identity, ask()).await, "alreadyResolved");
+	}
+}
+
 #[tokio::test]
 async fn closed_accounts_cannot_review_or_have_an_appeal_settled() {
 	let world = world().await;
@@ -1125,7 +2308,13 @@ async fn closed_accounts_cannot_review_or_have_an_appeal_settled() {
 		.await
 		.unwrap();
 		assert_forbidden(
-			world.call(&actor.identity, ListReviewAppeals {}).await,
+			world
+				.call(&actor.identity, ListReviewAppeals { after: None })
+				.await,
+			"accountClosed",
+		);
+		assert_forbidden(
+			world.call(&actor.identity, CountWaitingAppeals {}).await,
 			"accountClosed",
 		);
 		assert_forbidden(
@@ -1135,6 +2324,7 @@ async fn closed_accounts_cannot_review_or_have_an_appeal_settled() {
 	}
 	let active = world.person("active@example.com").await;
 	world.grant_reviewer(&active).await;
+	assert_eq!(waiting(&world, &active.identity).await, 1);
 	NewAccountClosureRow {
 		account_id: case.participant.account(),
 	}
@@ -1143,11 +2333,12 @@ async fn closed_accounts_cannot_review_or_have_an_appeal_settled() {
 	.unwrap();
 	assert!(
 		world
-			.call(&active.identity, ListReviewAppeals {})
+			.call(&active.identity, ListReviewAppeals { after: None })
 			.await
 			.unwrap()
 			.is_empty()
 	);
+	assert_eq!(waiting(&world, &active.identity).await, 0);
 	assert_not_found(world.call(&active.identity, case.resolve(true)).await);
 	assert_eq!(AppealResolutionRow::query().count(&sys).await.unwrap(), 0);
 }
@@ -1183,6 +2374,8 @@ async fn a_missing_original_blocks_an_overturn_even_after_a_worker_retry() {
 			world.call(&actor.identity, case.resolve(true)).await,
 			"reviewMediaUnavailable",
 		);
+		// Storage can be out of reach for a moment, so the list doesn't look.
+		assert!(!case.accept_blocked(&world, &actor.identity).await);
 		case.assert_open(&world).await;
 	}
 }
@@ -1303,12 +2496,742 @@ async fn overturn_leaves_other_proof_pending_and_honors_capacity() {
 	}
 }
 
+/// Puts something in the way of the reward of an appealed attempt, or takes it
+/// away again.
+async fn change_reward(world: &World, case: &OpenAppeal, change: &str) {
+	let sys = world.db.system("change what an appealed attempt can win");
+	let mut pool = RewardPoolRow::query()
+		.filter(|row| row.action_id.eq(case.action.id))
+		.one(&sys)
+		.await
+		.unwrap();
+	let sent_at = Evidence::query()
+		.order_by(|row| row.submitted_at.asc())
+		.first(&sys)
+		.await
+		.unwrap()
+		.unwrap()
+		.submitted_at;
+	match change {
+		"as it was" | "its other proof waits" => {}
+		"its other proof is accepted" => accept_other_proof(world, None).await,
+		// Such a reward needed a reviewer then.
+		"its other proof was held for its reward" => {
+			accept_other_proof(world, None).await;
+			let accepted = EvidenceDecision::query()
+				.filter(|row| row.status.eq("accepted"))
+				.one(&sys)
+				.await
+				.unwrap();
+			NewEvidenceDecision {
+				evidence_id: accepted.evidence_id,
+				status: "manual_review".into(),
+				verifier_type: "payout-value-review".into(),
+				reason_code: "high_value_payout_review".into(),
+				summary: String::new(),
+				reviewed_by: None,
+			}
+			.insert(&sys)
+			.await
+			.unwrap();
+		}
+		"the reward ended since" => {
+			pool.status = "ended".into();
+			pool.expires_at = chrono::Utc::now();
+		}
+		"the reward ended before the proof came" => {
+			pool.status = "ended".into();
+			pool.expires_at = sent_at - chrono::Duration::seconds(1);
+		}
+		"the creator can take the rest back" => pool.refund_after = chrono::Utc::now(),
+		"the escrow was never funded" => pool.status = "awaitingFunding".into(),
+		"every payout is taken" => pool.payouts_reserved = pool.max_payouts,
+		"they won it before" => {
+			reserve_payout(
+				&sys,
+				&world.rewards,
+				pool.chain_pool_id,
+				Uuid::new_v4(),
+				case.participant.account().uuid(),
+				sent_at,
+			)
+			.await
+			.unwrap();
+			return;
+		}
+		"there is no reward" => {
+			RewardPoolRow::query()
+				.filter(|row| row.id.eq(pool.id))
+				.delete(&sys)
+				.await
+				.unwrap();
+			return;
+		}
+		"the action has all it asked for" => {
+			let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+			action.verified_completions = 1;
+			action.max_verified_completions = Some(1);
+			action.save(&sys).await.unwrap();
+		}
+		_ => unreachable!("{change}"),
+	}
+	pool.save(&sys).await.unwrap();
+}
+
+/// A check, or this reviewer, accepts the proof that nobody turned down.
+async fn accept_other_proof(world: &World, reviewer: Option<&Person>) {
+	let sys = world.db.system("accept the proof that wasn't turned down");
+	let rejected = EvidenceDecision::query()
+		.filter(|row| row.status.eq("rejected"))
+		.one(&sys)
+		.await
+		.unwrap();
+	let other = Evidence::query()
+		.filter(|row| row.id.ne(rejected.evidence_id))
+		.one(&sys)
+		.await
+		.unwrap();
+	NewEvidenceDecision {
+		evidence_id: other.id,
+		status: "accepted".into(),
+		verifier_type: reviewer.map_or("geofence", |_| "human-review").into(),
+		reason_code: "accepted_in_a_test".into(),
+		summary: String::new(),
+		reviewed_by: reviewer.map(Person::account),
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+}
+
+/// What the appealed attempt was paid once `who` accepted the appeal.
+async fn paid_by_accepting(world: &World, case: &OpenAppeal, who: &Person) -> Option<i64> {
+	let decided = world.call(&who.identity, case.resolve(true)).await.unwrap();
+	assert_eq!(decided.reward_label, None, "only of one that waits");
+	let sys = world.db.system("read what an accepted appeal paid");
+	let attempt = Attempt::query().one(&sys).await.unwrap();
+	RewardPayoutRow::query()
+		.filter(|row| row.attempt_id.eq(attempt.id.uuid()))
+		.first(&sys)
+		.await
+		.unwrap()
+		.map(|payout| payout.amount)
+}
+
 #[tokio::test]
-async fn above_threshold_appeal_needs_a_scoped_reviewer() {
+async fn an_appeal_names_the_reward_exactly_when_accepting_it_pays_one() {
+	const MARKET: &str = "book market";
+	for (title, change, label) in [
+		(MARKET, "as it was", Some("1 USDC")),
+		(MARKET, "the reward ended since", Some("1 USDC")),
+		(MARKET, "the reward ended before the proof came", None),
+		(MARKET, "the creator can take the rest back", None),
+		(MARKET, "the escrow was never funded", None),
+		(MARKET, "every payout is taken", None),
+		(MARKET, "they won it before", None),
+		(MARKET, "there is no reward", None),
+		(MARKET, "the action has all it asked for", None),
+		("Westminster", "its other proof waits", None),
+		("Westminster", "its other proof is accepted", Some("2 USDC")),
+		(
+			"Westminster",
+			"its other proof was held for its reward",
+			Some("2 USDC"),
+		),
+	] {
+		let world = world().await;
+		let case = OpenAppeal::new(&world, title).await;
+		change_reward(&world, &case, change).await;
+		for who in [&case.creator, &case.reviewer] {
+			let item = case.listed(&world, &who.identity).await;
+			assert!(!item.accept_blocked, "{change}");
+			assert_eq!(item.reward_label.as_deref(), label, "{change}");
+		}
+		let paid = paid_by_accepting(&world, &case, &case.creator).await;
+		let paid = paid.map(|atoms| format!("{} USDC", atoms / 1_000_000));
+		assert_eq!(paid.as_deref(), label, "{change}");
+	}
+}
+
+/// What `who` reads as the answers to their appeals: in Me, and on the action's
+/// own page.
+async fn answers(world: &World, case: &OpenAppeal, who: &Person) -> [Vec<Option<String>>; 2] {
+	let page = GetAction {
+		action_id: case.action.id.to_string(),
+	};
+	let mine = world.call(&who.identity, ListMyAttempts {}).await.unwrap();
+	let page = world.call(&who.identity, page).await.unwrap();
+	[mine, page.mine.into_iter().collect()]
+		.map(|rows| rows.into_iter().map(|row| row.appeal_answer).collect())
+}
+
+#[tokio::test]
+async fn the_answer_to_an_appeal_reaches_only_whoever_sent_it() {
+	for overturn in [false, true] {
+		let world = world().await;
+		let case = OpenAppeal::new(&world, "book market").await;
+		let other = world.person("other@example.com").await;
+		pending_attempt(&world, &other, "book market").await;
+		assert_eq!(
+			answers(&world, &case, &case.participant).await,
+			[[None], [None]]
+		);
+		world
+			.call(&case.creator.identity, case.resolve(overturn))
+			.await
+			.unwrap();
+		let answer = Some("Checked the original.".to_owned());
+		assert_eq!(
+			answers(&world, &case, &case.participant).await,
+			[[answer.clone()], [answer]]
+		);
+		assert_eq!(answers(&world, &case, &other).await, [[None], [None]]);
+		for decider in [&case.creator, &case.reviewer] {
+			assert!(answers(&world, &case, decider).await.concat().is_empty());
+		}
+	}
+}
+
+/// One read answers for the whole list, so each attempt has to find its own.
+#[tokio::test]
+async fn each_attempt_in_a_list_has_the_answer_to_its_own_appeal() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	let db = world.db.system("plant decided appeals in a test");
+	let mut planted = Vec::new();
+	for (needle, answer) in [
+		("book market", Some("Too quiet.")),
+		("squats", Some("Only nine.")),
+		("Westminster", None),
+	] {
+		let (attempt, _) = begin(&world, &ada, needle).await;
+		if let Some(answer) = answer {
+			let appeal = NewAppeal {
+				attempt_id: Id::from_uuid(attempt.parse().unwrap()),
+				participant_id: ada.account(),
+				reason: "Please look again.".into(),
+				status: "upheld".into(),
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+			NewAppealResolutionRow {
+				appeal_id: appeal.id,
+				resolved_by: rex.account(),
+				decision: "upheld".into(),
+				note: answer.into(),
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+		}
+		planted.push((attempt, answer.map(str::to_owned)));
+	}
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	let mut listed: Vec<_> = mine
+		.into_iter()
+		.map(|row| (row.id, row.appeal_answer))
+		.collect();
+	listed.sort();
+	planted.sort();
+	assert_eq!(listed, planted);
+}
+
+#[tokio::test]
+async fn a_large_reward_is_named_to_a_reviewer_once_one_has_seen_the_other_proof() {
+	for (seen_by_reviewer, label) in [(false, None), (true, Some("2 USDC"))] {
+		let world = world_of_large_rewards().await;
+		let case = OpenAppeal::new(&world, "Westminster").await;
+		accept_other_proof(&world, seen_by_reviewer.then_some(&case.reviewer)).await;
+		// The creator can't accept this one.
+		let item = case.listed(&world, &case.creator.identity).await;
+		assert!(item.accept_blocked);
+		assert_eq!(item.reward_label, None);
+		let item = case.listed(&world, &case.reviewer.identity).await;
+		assert_eq!(item.reward_label.as_deref(), label);
+		let paid = paid_by_accepting(&world, &case, &case.reviewer).await;
+		assert_eq!(paid.is_some(), seen_by_reviewer);
+	}
+}
+
+#[tokio::test]
+async fn each_appeal_in_a_list_names_its_own_reward() {
+	let world = world().await;
+	let bridge = OpenAppeal::new(&world, "Westminster").await;
+	accept_other_proof(&world, None).await;
+	let market = OpenAppeal::new(&world, "book market").await;
+	let other = world.person("other@example.com").await;
+	let db = world.db.system("appeal about the same action in a test");
+	let other = plant_appeal(&db, &market, &other, "other".into()).await;
+	let labels = async || {
+		let listed = world
+			.call(&bridge.creator.identity, ListReviewAppeals { after: None })
+			.await
+			.unwrap();
+		[&bridge.id, &market.id, &other].map(|id| {
+			let item = listed.iter().find(|item| item.id == *id).unwrap();
+			item.reward_label.clone()
+		})
+	};
+	let [two, one] = ["2 USDC", "1 USDC"].map(|label| Some(label.to_owned()));
+	assert_eq!(labels().await, [two.clone(), one.clone(), one.clone()]);
+	// What someone won with one action counts neither for another action nor for
+	// anyone else.
+	change_reward(&world, &market, "they won it before").await;
+	assert_eq!(labels().await, [two, None, one]);
+}
+
+/// A world in which every reward is large enough to need a reviewer.
+async fn world_of_large_rewards() -> World {
 	let mut rewards = planted_rewards();
 	rewards.review_threshold_atoms = 1;
-	let world = world_with(rewards).await;
+	world_with(rewards).await
+}
+
+#[tokio::test]
+async fn a_creator_hears_of_a_reviewer_only_when_the_role_is_all_they_lack() {
+	let world = world_of_large_rewards().await;
 	let case = OpenAppeal::new(&world, "book market").await;
+	let creator = &case.creator.identity;
+	let sys = world.db.system("put more in the way of an appeal");
+	assert!(case.reviewer_can_accept(&world, creator).await);
+
+	let attempt = Attempt::query().one(&sys).await.unwrap();
+	let mut hold = NewModerationCaseRow {
+		reporter_id: case.participant.account(),
+		owner_id: None,
+		target_kind: "attempt".into(),
+		target_id: attempt.id.to_string(),
+		reason: "unsafe_location".into(),
+		holds_on_report: false,
+		status: "held".into(),
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	assert!(!case.reviewer_can_accept(&world, creator).await, "held");
+	hold.status = "cleared".into();
+	hold.save(&sys).await.unwrap();
+	assert!(case.reviewer_can_accept(&world, creator).await);
+
+	// Nobody accepts their own proof, so this reviewer can't be the one.
+	world.grant_reviewer(&case.participant).await;
+	sys.execute(Statement::new(
+		"UPDATE auth_accounts SET disabled_at = $1 WHERE id = $2",
+		vec![
+			Value::Timestamp(chrono::Utc::now()),
+			Value::Uuid(case.reviewer.account().uuid()),
+		],
+	))
+	.await
+	.unwrap();
+	assert!(!case.reviewer_can_accept(&world, creator).await, "disabled");
+	let second = world.person("second@example.com").await;
+	world.grant_reviewer(&second).await;
+	assert!(case.reviewer_can_accept(&world, creator).await);
+	NewAccountClosureRow {
+		account_id: second.account(),
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	assert!(!case.reviewer_can_accept(&world, creator).await, "closed");
+}
+
+#[tokio::test]
+async fn a_creator_is_not_sent_to_a_reviewer_about_two_rejected_proofs() {
+	let world = world_of_large_rewards().await;
+	let case = OpenAppeal::new(&world, "Westminster").await;
+	let creator = &case.creator.identity;
+	let sys = world.db.system("reject the second proof as well");
+	assert!(case.reviewer_can_accept(&world, creator).await);
+	let rejected = EvidenceDecision::query()
+		.filter(|row| row.status.eq("rejected"))
+		.one(&sys)
+		.await
+		.unwrap();
+	let other = Evidence::query()
+		.filter(|row| row.id.ne(rejected.evidence_id))
+		.one(&sys)
+		.await
+		.unwrap();
+	NewEvidenceDecision {
+		evidence_id: other.id,
+		status: "rejected".into(),
+		verifier_type: "human-review".into(),
+		reason_code: "manual_review_rejected".into(),
+		summary: "Also unclear.".into(),
+		reviewed_by: Some(case.reviewer.account()),
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	assert!(!case.reviewer_can_accept(&world, creator).await);
+	// They hear of the role alone, which would hide the second reason.
+	assert_forbidden(world.call(creator, case.resolve(true)).await, "notReviewer");
+	assert_conflict(
+		world
+			.call(&case.reviewer.identity, case.resolve(true))
+			.await,
+		"ambiguousProof",
+	);
+	case.assert_open(&world).await;
+}
+
+#[tokio::test]
+async fn a_creator_is_not_sent_to_a_reviewer_once_the_recording_is_deleted() {
+	let world = world_of_large_rewards().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let creator = &case.creator.identity;
+	let sweep = async |unix| {
+		let at = chrono::DateTime::from_timestamp(unix, 0).unwrap();
+		verily_backend::jobs::run_evidence_retention_sweep_at(&world.db, &world.backend, at)
+			.await
+			.unwrap()
+	};
+	let sys = world.db.system("read when the appeal was sent");
+	let sent_at = Appeal::query().one(&sys).await.unwrap().created_at;
+	let item = case.listed(&world, creator).await;
+	assert_eq!(item.sent_at_unix, Some(sent_at.timestamp()));
+	// The page says until when it stays, and the sweep keeps to that.
+	let until = item.proof_until_unix.unwrap();
+	assert_eq!(sweep(until).await, 0);
+	assert!(case.reviewer_can_accept(&world, creator).await);
+	assert_eq!(sweep(until + 1).await, 1);
+	assert!(!case.reviewer_can_accept(&world, creator).await);
+	let item = case.listed(&world, creator).await;
+	assert_eq!(item.proof_until_unix, None);
+	assert_conflict(
+		world
+			.call(&case.reviewer.identity, case.resolve(true))
+			.await,
+		"reviewMediaUnavailable",
+	);
+	case.assert_open(&world).await;
+}
+
+#[tokio::test]
+async fn nobody_is_offered_to_accept_an_appeal_once_its_recording_is_deleted() {
+	// The reward is small, so the creator could accept it too.
+	let world = world().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let deciders = [&case.creator.identity, &case.reviewer.identity];
+	let mut last_moment = 0;
+	for who in deciders {
+		let item = case.listed(&world, who).await;
+		assert!(!item.accept_blocked);
+		last_moment = item.proof_until_unix.unwrap();
+	}
+	let after = chrono::DateTime::from_timestamp(last_moment + 1, 0).unwrap();
+	let deleted =
+		verily_backend::jobs::run_evidence_retention_sweep_at(&world.db, &world.backend, after)
+			.await
+			.unwrap();
+	assert_eq!(deleted, 1);
+	for who in deciders {
+		// It still counts as waiting for their answer.
+		let item = case.listed(&world, who).await;
+		assert!(item.accept_blocked && !item.reviewer_can_accept);
+		assert_conflict(
+			world.call(who, case.resolve(true)).await,
+			"reviewMediaUnavailable",
+		);
+	}
+	case.assert_open(&world).await;
+	world.call(deciders[0], case.resolve(false)).await.unwrap();
+	assert_eq!(waiting(&world, deciders[0]).await, 0);
+}
+
+#[tokio::test]
+async fn every_appeal_is_counted_and_can_be_reached() {
+	more_appeals_than_one_answer_lists(&world_of_large_rewards().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_waiting_appeals_test with PostGIS"]
+async fn postgres_counts_every_appeal_and_lists_them_all() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_waiting_appeals_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let mut rewards = planted_rewards();
+	rewards.review_threshold_atoms = 1;
+	more_appeals_than_one_answer_lists(&build_world(db, rewards)).await;
+}
+
+/// The same proof and refusal as in `case` for the same action, with an appeal by
+/// `who`. Returns the appeal's id.
+async fn plant_appeal(db: &Db, case: &OpenAppeal, who: &Person, key: String) -> String {
+	let first = Appeal::get(db, Id::from_uuid(case.id.parse().unwrap()))
+		.await
+		.unwrap();
+	let proof = Evidence::query()
+		.filter(|row| row.attempt_id.eq(first.attempt_id))
+		.one(db)
+		.await
+		.unwrap();
+	let attempt = NewAttempt {
+		action_id: case.action.id,
+		participant_id: who.account(),
+		period_key: key.clone(),
+		idempotency_key: key,
+		status: "rejected".into(),
+		verification_score: None,
+		rejection_code: Some("proof_rejected".into()),
+		reward_outcome: None,
+		submitted_at: Some(chrono::Utc::now()),
+		verified_at: None,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	let evidence = NewEvidence {
+		attempt_id: attempt.id,
+		requirement_key: proof.requirement_key,
+		kind: proof.kind,
+		storage_path: proof.storage_path,
+		storage_version_id: proof.storage_version_id,
+		mime_type: proof.mime_type,
+		sha256_digest: proof.sha256_digest,
+		byte_length: proof.byte_length,
+		provenance_level: proof.provenance_level,
+		capture_manifest: None,
+		capture_signature: None,
+		capture_public_key: None,
+		capture_key_id: None,
+		capture_key_storage: None,
+		measurement: None,
+		captured_at: proof.captured_at,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	NewEvidenceDecision {
+		evidence_id: evidence.id,
+		status: "rejected".into(),
+		verifier_type: "human-review".into(),
+		reason_code: "manual_review_rejected".into(),
+		summary: "Not clear enough.".into(),
+		reviewed_by: Some(case.reviewer.account()),
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	let appeal = NewAppeal {
+		attempt_id: attempt.id,
+		participant_id: who.account(),
+		reason: "Please look again.".into(),
+		status: "open".into(),
+	};
+	appeal.insert(db).await.unwrap().id.to_string()
+}
+
+/// The creator has to leave the oldest hundred and one to the reviewers. Only
+/// the newest is theirs to answer, because nobody can accept it.
+async fn more_appeals_than_one_answer_lists(world: &World) {
+	const OLDER: u32 = 101;
+	let case = OpenAppeal::new(world, "book market").await;
+	let ada = world.person("ada@example.com").await;
+	let db = world.db.system("send many more appeals in a test");
+	for index in 0..OLDER {
+		plant_appeal(&db, &case, &ada, format!("older-{index}")).await;
+	}
+	// All in one moment, so only their ids say which one comes next.
+	Appeal::update()
+		.filter(|row| row.participant_id.eq(ada.account()))
+		.set(
+			|row| row.created_at,
+			chrono::Utc::now() - chrono::Duration::days(1),
+		)
+		.run(&db)
+		.await
+		.unwrap();
+	NewModerationCaseRow {
+		reporter_id: case.reviewer.account(),
+		owner_id: None,
+		target_kind: "account".into(),
+		target_id: case.participant.account().to_string(),
+		reason: "fraud".into(),
+		holds_on_report: false,
+		status: "held".into(),
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+
+	let list = async |who: &Person, after: Option<&String>| {
+		let after = after.cloned();
+		world
+			.call(&who.identity, ListReviewAppeals { after })
+			.await
+			.unwrap()
+	};
+	let first = list(&case.creator, None).await;
+	assert_eq!(first.len(), 100);
+	assert!(first.iter().all(|item| item.reviewer_can_accept));
+	let last = first.iter().filter(|item| item.more_follow);
+	let last = last.map(|item| &item.id).collect::<Vec<_>>();
+	assert_eq!(last, [&first[99].id]);
+	let rest = list(&case.creator, Some(last[0])).await;
+	assert_eq!((rest.len(), &rest[1].id), (2, &case.id));
+	assert!(rest.iter().all(|item| !item.more_follow));
+	let ids = first.iter().chain(&rest).map(|item| &item.id);
+	let ids = ids.collect::<std::collections::HashSet<_>>();
+	assert_eq!(ids.len(), 102, "each of them once");
+
+	// Accepting one of them would pay, whichever a reviewer picks.
+	for item in list(&case.reviewer, None).await {
+		assert_eq!(item.reward_label.as_deref(), Some("1 USDC"));
+	}
+
+	assert_eq!(waiting(world, &case.creator.identity).await, 1);
+	assert_eq!(waiting(world, &case.reviewer.identity).await, OLDER + 1);
+	// Their own never counts, and nobody else is told of any.
+	assert_eq!(waiting(world, &ada.identity).await, 0);
+	world.grant_reviewer(&ada).await;
+	assert_eq!(waiting(world, &ada.identity).await, 1);
+	assert!(
+		list(&case.participant, Some(last[0])).await.is_empty(),
+		"an id from elsewhere opens nothing"
+	);
+
+	// The one the page follows can be decided in the meantime.
+	let decided = ResolveAppeal {
+		appeal_id: last[0].clone(),
+		..case.resolve(false)
+	};
+	world.call(&case.reviewer.identity, decided).await.unwrap();
+	assert_eq!(list(&case.creator, Some(last[0])).await, rest);
+	assert_eq!(waiting(world, &case.reviewer.identity).await, OLDER);
+	assert_invalid(
+		world
+			.call(
+				&case.creator.identity,
+				ListReviewAppeals {
+					after: Some("malformed".into()),
+				},
+			)
+			.await,
+		"invalidRequest",
+	);
+	// An older app doesn't know that there can be more.
+	let older: ListReviewAppeals = serde_json::from_value(serde_json::json!({})).unwrap();
+	assert_eq!(older.after, None);
+
+	// The person behind the one that the page follows can be gone, too.
+	let closure = NewAccountClosureRow {
+		account_id: ada.account(),
+	};
+	closure.insert(&db).await.unwrap();
+	let ids = |items: Vec<AppealItem>| items.into_iter().map(|item| item.id).collect::<Vec<_>>();
+	let newest = [case.id.clone()];
+	assert_eq!(ids(list(&case.creator, Some(last[0])).await), newest);
+
+	// The newest one is on somebody else's action now, and the others aren't.
+	// Whoever decides it can't tell from the answer that the others exist.
+	let other = world.person("other@example.com").await;
+	let mut theirs = ActionRow::query()
+		.filter(|row| row.id.ne(case.action.id))
+		.order_by(|row| row.id.asc())
+		.first(&db)
+		.await
+		.unwrap()
+		.unwrap();
+	theirs.creator_id = other.account().uuid();
+	theirs.save(&db).await.unwrap();
+	Attempt::update()
+		.filter(|row| row.participant_id.eq(case.participant.account()))
+		.set(|row| row.action_id, theirs.id)
+		.run(&db)
+		.await
+		.unwrap();
+	assert_eq!(ids(list(&other, None).await), newest);
+	assert_eq!(ids(list(&case.reviewer, Some(last[0])).await), newest);
+	let unknown = Uuid::now_v7().to_string();
+	for after in [last[0], &unknown] {
+		assert!(list(&other, Some(after)).await.is_empty(), "{after}");
+	}
+}
+
+#[tokio::test]
+async fn a_creator_is_sent_to_a_reviewer_only_with_the_signature_that_settling_needs() {
+	let world = world_of_large_rewards().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let creator = world.requiring_signatures(&case.creator);
+	let reviewer = world.requiring_signatures(&case.reviewer);
+	let sys = world.db.system("sign the recording");
+	let mut proof = Evidence::query().one(&sys).await.unwrap();
+	"secure_enclave_attested".clone_into(&mut proof.provenance_level);
+	proof.save(&sys).await.unwrap();
+	assert!(!case.reviewer_can_accept(&world, &creator).await);
+	let refused = async || {
+		// Not with `listed`, because the count of those that wait only sees that
+		// there is a signature.
+		let listed = world.call(&creator, ListReviewAppeals { after: None });
+		let item = listed.await.unwrap().remove(0);
+		assert!(item.accept_blocked && !item.reviewer_can_accept);
+		assert_eq!(case.listed(&world, &reviewer).await.reward_label, None);
+		assert_conflict(
+			world.call(&reviewer, case.resolve(true)).await,
+			"reviewClosed",
+		);
+	};
+	refused().await;
+
+	let window = CaptureWindowRow::query().one(&sys).await.unwrap();
+	let attempt = proof.attempt_id.to_string();
+	let digest = proof.sha256_digest.clone().unwrap();
+	let request = verily_shared::capture_integrity_request_hash(
+		&attempt,
+		&proof.requirement_key,
+		&window.challenge,
+		&digest,
+	)
+	.unwrap();
+	let manifest = verily_shared::capture_provenance_manifest(
+		&attempt,
+		&proof.requirement_key,
+		&request,
+		&digest,
+	)
+	.unwrap();
+	// A signature alone isn't enough. It has to be about this capture.
+	proof.capture_signature = Some("signature".into());
+	proof.capture_manifest = Some(STANDARD.encode("another capture"));
+	proof.save(&sys).await.unwrap();
+	refused().await;
+
+	proof.capture_manifest = Some(STANDARD.encode(manifest));
+	proof.save(&sys).await.unwrap();
+	assert!(case.reviewer_can_accept(&world, &creator).await);
+	let item = case.listed(&world, &reviewer).await;
+	assert_eq!(item.reward_label.as_deref(), Some("1 USDC"));
+	world.call(&reviewer, case.resolve(true)).await.unwrap();
+	assert_eq!(
+		status(&world, &case.participant).await,
+		AttemptStatus::Verified
+	);
+}
+
+#[tokio::test]
+async fn above_threshold_appeal_needs_a_scoped_reviewer() {
+	let world = world_of_large_rewards().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	assert!(
+		case.reviewer_can_accept(&world, &case.creator.identity)
+			.await
+	);
+	let theirs = case.listed(&world, &case.reviewer.identity).await;
+	assert!(!theirs.accept_blocked && !theirs.reviewer_can_accept);
 	assert_forbidden(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"notReviewer",
@@ -1382,6 +3305,11 @@ async fn missing_ambiguous_and_stale_proof_do_not_consume_the_appeal() {
 	.insert(&sys)
 	.await
 	.unwrap();
+	assert!(
+		!case
+			.reviewer_can_accept(&world, &case.creator.identity)
+			.await
+	);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"ambiguousProof",
@@ -1400,6 +3328,8 @@ async fn missing_ambiguous_and_stale_proof_do_not_consume_the_appeal() {
 		.await
 		.unwrap();
 	}
+	// Nobody can reject this one either.
+	assert!(!case.accept_blocked(&world, &case.creator.identity).await);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"notRejected",
@@ -1410,6 +3340,7 @@ async fn missing_ambiguous_and_stale_proof_do_not_consume_the_appeal() {
 		.delete(&sys)
 		.await
 		.unwrap();
+	assert!(case.accept_blocked(&world, &case.creator.identity).await);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"missingProof",
@@ -1444,6 +3375,11 @@ async fn safety_holds_and_integrity_rejections_cannot_be_overturned() {
 		.insert(&sys)
 		.await
 		.unwrap();
+		assert!(
+			!case
+				.reviewer_can_accept(&world, &case.reviewer.identity)
+				.await
+		);
 		assert_conflict(
 			world
 				.call(&case.reviewer.identity, case.resolve(true))
@@ -1453,6 +3389,7 @@ async fn safety_holds_and_integrity_rejections_cannot_be_overturned() {
 		case.assert_open(&world).await;
 		hold.status = "cleared".into();
 		hold.save(&sys).await.unwrap();
+		assert!(!case.accept_blocked(&world, &case.reviewer.identity).await);
 	}
 	NewEvidenceDecision {
 		evidence_id: Evidence::query().one(&sys).await.unwrap().id,
@@ -1483,6 +3420,7 @@ async fn safety_holds_and_integrity_rejections_cannot_be_overturned() {
 	.insert(&sys)
 	.await
 	.unwrap();
+	assert!(case.accept_blocked(&world, &case.creator.identity).await);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"reviewClosed",

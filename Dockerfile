@@ -9,18 +9,13 @@
 # bundle (`dist/index.html`, `dist/pkg/`, `dist/assets/`), plus the static
 # landing page (`dist/site/`).
 
-# The LeptosKit CLI comes from its release archive, checked against the
-# published SHA-256. Change both lines with the `leptoskit` version in
-# Cargo.toml.
-ARG LEPTOSKIT_VERSION=0.5.1
-ARG LEPTOSKIT_SHA256=436c4c0e5c511fc51cf9bb742703c5672de77754ed1ab204b417b64f3664d36f
+ARG LEPTOSKIT_VERSION=0.5.2
 ARG BINARYEN_VERSION=132
 ARG ESBUILD_VERSION=0.27.2
 ARG ESBUILD_SHA256=4ac0a36a8573ef6b612263661e7c77343a38789485344e1875cf33a498292310
 
-FROM --platform=linux/amd64 rust:1-trixie AS build
+FROM --platform=linux/amd64 rust:1-trixie AS tools
 ARG LEPTOSKIT_VERSION
-ARG LEPTOSKIT_SHA256
 ARG BINARYEN_VERSION
 ARG ESBUILD_VERSION
 ARG ESBUILD_SHA256
@@ -29,16 +24,9 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends curl pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Install the LeptosKit CLI, binaryen (`wasm-opt`) and the `esbuild` that
-# LeptosKit's release web bundler expects.
+# Install binaryen (`wasm-opt`) and checksum-verified `esbuild` matching
+# LeptosKit's release web bundler.
 RUN curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
-      --output /tmp/leptoskit.tar.gz \
-      "https://github.com/leptoskit/leptoskit/releases/download/v${LEPTOSKIT_VERSION}/leptoskit-x86_64-unknown-linux-musl-v${LEPTOSKIT_VERSION}.tar.gz" \
-    && echo "${LEPTOSKIT_SHA256}  /tmp/leptoskit.tar.gz" | sha256sum --check --strict \
-    && tar -xzf /tmp/leptoskit.tar.gz -C /usr/local/bin leptoskit \
-    && rm /tmp/leptoskit.tar.gz \
-    && leptoskit --version \
-    && curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
       --output /tmp/binaryen.tar.gz \
       "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz" \
     && tar -xzf /tmp/binaryen.tar.gz -C /opt \
@@ -55,16 +43,13 @@ RUN curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
 
 WORKDIR /workspace
 COPY rust-toolchain.toml ./rust-toolchain.toml
-RUN rustup target add wasm32-unknown-unknown
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install leptoskit_cli --version "${LEPTOSKIT_VERSION}" --locked
 
+FROM tools AS build
 COPY . .
 
-# The cache mounts keep downloaded crates and compiled dependencies between
-# builds. The binary is copied out, since the target directory is a cache.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/workspace/target \
-    --mount=type=cache,target=/workspace/.leptoskit \
-    leptoskit build --release --platform web \
+RUN leptoskit build --release --platform web \
     && cp target/release/verily-kit /usr/local/bin/verily-kit \
     && cargo run --release --package verily_site --locked -- /workspace/dist/site
 
@@ -77,7 +62,7 @@ RUN apt-get update \
 COPY tool/install_mediapipe.sh /usr/local/bin/install_mediapipe.sh
 RUN install_mediapipe.sh /opt/mediapipe
 
-FROM --platform=linux/amd64 debian:trixie-slim AS runtime
+FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl ffmpeg libstdc++6 \
@@ -85,6 +70,7 @@ RUN apt-get update \
     && groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --no-create-home app
 
+FROM runtime-deps AS runtime
 WORKDIR /app
 
 COPY --from=build /usr/local/bin/verily-kit /app/bin/verily-kit

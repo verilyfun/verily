@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use leptoskit_db::Id;
 use verily_api::ProofMeasurement;
-use verily_api::QuickTask;
 use verily_shared::ActionLocalCheck;
-use verily_shared::LocalCheckTask;
+use verily_verification::cost::BudgetError;
 use verily_verification::local_check;
 use verily_verification::local_check::LocalCheckReplay;
 use verily_verification::local_check::model_pin_for;
@@ -68,10 +67,20 @@ impl Replayed {
 		}
 	}
 
-	/// The recording's length to the nearest second.
+	/// The recording's length to the nearest second. One that passes for the
+	/// leeway reads as inside the rule, because it was not refused.
 	pub(super) fn seconds(&self) -> Option<u32> {
 		let length = self.replay.length()? + Duration::from_millis(500);
-		u32::try_from(length.as_secs()).ok()
+		let seconds = u32::try_from(length.as_secs()).ok()?;
+		if self.has_wrong_length() {
+			return Some(seconds);
+		}
+		let (shortest, longest) = self.allowed;
+		Some(
+			seconds
+				.max(shortest.unwrap_or(0))
+				.min(longest.unwrap_or(u32::MAX)),
+		)
 	}
 
 	fn has_wrong_length(&self) -> bool {
@@ -108,7 +117,10 @@ impl Replayed {
 			None => "failed",
 		};
 		let error_code = match self.replay {
-			LocalCheckReplay::Unavailable(reason) => Some(reason.code().to_owned()),
+			LocalCheckReplay::Unavailable(reason) => Some(reason.code()),
+			LocalCheckReplay::Scored { .. } if verdict == "failed" => {
+				Some(local_check::FRAMES_MISSING)
+			}
 			LocalCheckReplay::Scored { .. } => None,
 		};
 		NewEvidenceVerificationVoteRow {
@@ -118,7 +130,7 @@ impl Replayed {
 			confidence: self.replay.confidence(),
 			prompt_injection_detected: false,
 			latency_ms: i64::try_from(self.took.as_millis()).unwrap_or(i64::MAX),
-			error_code,
+			error_code: error_code.map(str::to_owned),
 			resolved_model_id: Some(pin.sha256),
 			provider_name: Some(local_check::VERIFIER.to_owned()),
 			response_id: None,
@@ -129,19 +141,15 @@ impl Replayed {
 		}
 	}
 
-	/// What a reviewer is told about the recording. `None` when the replay could
-	/// not run, which the reason for the review says already.
+	/// What a reviewer is told about the recording. `None` when the replay has
+	/// no answer, which the reason for the review says already.
 	pub(super) fn measured(&self) -> Option<ProofMeasurement> {
 		let (shortest_seconds, longest_seconds) = self.allowed;
 		Some(ProofMeasurement::Media {
 			seconds: self.seconds(),
 			shortest_seconds,
 			longest_seconds,
-			task: match self.check.task {
-				LocalCheckTask::Gesture => QuickTask::Gesture,
-				LocalCheckTask::Object => QuickTask::Object,
-				LocalCheckTask::Sound => QuickTask::Sound,
-			},
+			task: crate::serve::quick_task(self.check.task),
 			label: self.check.label.clone(),
 			found: self.replay.matched(&self.check)?,
 		})
@@ -150,7 +158,9 @@ impl Replayed {
 	/// Holds the AI policy's decision against the replay. Both have to be
 	/// satisfied, so a person looks when only the models are.
 	pub(super) fn weigh(&self, decision: NewEvidenceDecision) -> NewEvidenceDecision {
-		let undecided = decision.status == "manual_review" && decision.reason_code == NO_VERIFIER;
+		let undecided = decision.status == "manual_review"
+			&& (decision.reason_code == NO_VERIFIER
+				|| BudgetError::from_code(&decision.reason_code).is_some());
 		match self.objection() {
 			// Any other reason for a review comes from the models or the input
 			// policy, and the reviewer has to see it.
@@ -164,6 +174,7 @@ impl Replayed {
 
 #[cfg(test)]
 mod tests {
+	use verily_shared::LocalCheckTask;
 	use verily_verification::local_check::Unavailable;
 
 	use super::*;
@@ -185,6 +196,7 @@ mod tests {
 	fn scored(score: f32, millis: Option<u64>) -> Replayed {
 		thumbs_up(LocalCheckReplay::Scored {
 			scores: vec![score],
+			missing: 0,
 			length: millis.map(Duration::from_millis),
 		})
 	}
@@ -222,8 +234,13 @@ mod tests {
 			let held = replayed.weigh(models("accepted", "media_requirements_met"));
 			assert_eq!(outcome(&held), ("manual_review", reason));
 			// With no model to ask, the reviewer still learns what the replay saw.
-			let held = replayed.weigh(models("manual_review", "media_verifier_unavailable"));
-			assert_eq!(outcome(&held), ("manual_review", reason));
+			for silent in [
+				"media_verifier_unavailable",
+				"verification_budget_exhausted",
+			] {
+				let held = replayed.weigh(models("manual_review", silent));
+				assert_eq!(outcome(&held), ("manual_review", reason));
+			}
 			// Nothing else is replaced, least of all a warning about the input.
 			for (status, reason) in [
 				("rejected", "media_requirements_not_met"),
@@ -275,7 +292,17 @@ mod tests {
 			let decision = scored(0.9, millis).decision(evidence());
 			assert_eq!(outcome(&decision), expected, "{millis:?}");
 		}
-		assert_eq!(scored(0.9, Some(4_900)).seconds(), Some(5));
+		for (millis, seconds) in [
+			(3_900, 4),
+			(4_100, 5),
+			(4_900, 5),
+			(12_400, 12),
+			(20_600, 20),
+			(21_100, 21),
+			(21_600, 22),
+		] {
+			assert_eq!(scored(0.9, Some(millis)).seconds(), Some(seconds));
+		}
 		assert_eq!(scored(0.9, None).seconds(), None);
 		let mut anything = scored(0.9, Some(900_000));
 		anything.allowed = (None, None);

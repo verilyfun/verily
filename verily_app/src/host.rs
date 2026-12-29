@@ -19,6 +19,10 @@ use crate::model::ProofKind;
 #[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
 mod app_attest;
 pub(crate) mod coaching;
+#[cfg(all(feature = "native", any(test, target_arch = "wasm32")))]
+mod leaving;
+pub(crate) mod loudness;
+pub(crate) mod measuring;
 pub(crate) mod recording;
 mod sent;
 
@@ -47,6 +51,13 @@ pub const fn next_capture_step(plugin_ready: bool) -> CaptureStep {
 	} else {
 		CaptureStep::PluginMissing
 	}
+}
+
+/// One of the phone's two cameras.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Camera {
+	Back,
+	Front,
 }
 
 /// What a person can keep the app from using.
@@ -155,33 +166,80 @@ fn ensure_capture_policy(
 	Ok(challenge)
 }
 
-/// Prepares the per-window attested hardware key and captures one live photo.
+/// Captures one live photo. [`prepare_capture`] has to come first.
 ///
 /// Never falls back to a photo library or file picker.
-pub async fn capture_photo(window: &CaptureWindow) -> Result<CapturedMediaInfo, HostFault> {
-	let challenge = ensure_capture_policy(window, &[ProofKind::Photo])?;
+pub async fn capture_photo(
+	window: &CaptureWindow,
+	camera: Camera,
+) -> Result<CapturedMediaInfo, HostFault> {
+	ensure_capture_policy(window, &[ProofKind::Photo])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::capture_photo(window, &challenge).await
+		native_capture::capture_photo(camera).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = challenge;
+		let _ = camera;
 		Err(HostFault::PluginMissing)
 	}
 }
 
-/// Prepares the per-window attested hardware key and starts continuous video or
-/// audio recording. Call [`stop_recording`] when the participant finishes.
-pub async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
-	let challenge = ensure_capture_policy(window, &[ProofKind::Video, ProofKind::Audio])?;
+/// Starts continuous video or audio recording. [`prepare_capture`] has to come
+/// first. Call [`stop_recording`] when the participant finishes.
+pub async fn start_recording(window: &CaptureWindow, camera: Camera) -> Result<(), HostFault> {
+	ensure_capture_policy(window, &[ProofKind::Video, ProofKind::Audio])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::start_recording(window, &challenge).await
+		native_capture::start_recording(window, camera).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = challenge;
+		let _ = camera;
+		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Ends a recording that nobody will look at, and deletes it.
+pub async fn drop_recording(window: &CaptureWindow) {
+	if let Ok(media) = stop_recording(window).await {
+		discard_captured_file(&media.capture_file_id).await;
+	}
+}
+
+/// Presses `stop` once the person is back in the app, when leaving it ended
+/// the recording.
+pub fn stop_when_back(
+	kind: ProofKind,
+	recording: impl Fn() -> bool + 'static,
+	stop: impl FnOnce() + 'static,
+) {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		leptoskit::guest::spawn(leaving::stop_when_back(
+			kind,
+			recording,
+			stop,
+			leptoskit_bridge::guest::app_state_change,
+		));
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = (kind, recording, stop);
+	}
+}
+
+/// How many decibels the sound being recorded is below the loudest one that
+/// the phone can record.
+pub async fn sound_level() -> Result<u32, HostFault> {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		let plugin =
+			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
+		plugin.sound_level().await.map_err(|_| HostFault::Rejected)
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
 		Err(HostFault::PluginMissing)
 	}
 }
@@ -407,20 +465,18 @@ pub async fn attest_captured_digest(
 	}
 }
 
-/// Prepares the per-window attested key (on Android) and scans a rotating venue
-/// QR code through `verily-capture` on native mobile.
+/// Scans a rotating venue QR code through `verily-capture` on native mobile.
+/// [`prepare_capture`] has to come first.
 pub async fn scan_venue_qr(window: &CaptureWindow) -> Result<String, HostFault> {
-	let challenge = ensure_capture_policy(window, &[ProofKind::VenueCode])?;
+	ensure_capture_policy(window, &[ProofKind::VenueCode])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::prepare_capture(window, &challenge).await?;
 		let plugin =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		plugin.scan_qr().await.map_err(|_| HostFault::Rejected)
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = challenge;
 		Err(HostFault::PluginMissing)
 	}
 }
@@ -478,27 +534,50 @@ pub async fn approve_change(
 	}
 }
 
-/// Prepares the per-window attested key (on Android) and captures a bounded
-/// canonical device motion trace JSON via `verily-capture`.
-pub async fn capture_motion_trace(
-	window: &CaptureWindow,
-	duration_ms: u32,
-) -> Result<String, HostFault> {
-	let challenge = ensure_capture_policy(window, &[ProofKind::Movement])?;
+/// Prepares the per-window attested key (on Android) and asks for the access
+/// that the camera, the microphone or a movement needs. It can take a while,
+/// so the screen checks that the person is still there before it goes on.
+pub async fn prepare_capture(window: &CaptureWindow) -> Result<(), HostFault> {
+	let challenge = ensure_capture_policy(
+		window,
+		&[
+			ProofKind::Photo,
+			ProofKind::Video,
+			ProofKind::Audio,
+			ProofKind::VenueCode,
+			ProofKind::Movement,
+		],
+	)?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::prepare_capture(window, &challenge).await?;
-		let plugin =
-			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
-		plugin
-			.capture_motion(duration_ms.clamp(1_000, 30_000))
-			.await
-			.map_err(|_| HostFault::Rejected)
+		native_capture::prepare_capture(window, &challenge).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = (challenge, duration_ms);
+		let _ = challenge;
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Captures a bounded canonical device motion trace JSON via
+/// `verily-capture`. [`prepare_capture`] has to come first.
+pub async fn capture_motion_trace(duration_ms: u32) -> Result<String, measuring::Miss> {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		let plugin =
+			verily_capture::guest::VerilyCapture::new().map_err(|_| measuring::Miss::NoSensors)?;
+		plugin
+			.capture_motion(duration_ms.clamp(1_000, 30_000))
+			.await
+			.map_err(|error| match error {
+				leptoskit_bridge::Error::Unavailable => measuring::Miss::NoSensors,
+				_ => measuring::Miss::Interrupted,
+			})
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = duration_ms;
+		Err(measuring::Miss::NoSensors)
 	}
 }
 
@@ -553,6 +632,10 @@ fn capture_ready() -> bool {
 		false
 	}
 }
+
+/// Whether this device has a page of settings for Verily that the app can open.
+/// A browser keeps its permissions to itself.
+pub const HAS_SETTINGS: bool = cfg!(any(feature = "android", feature = "ios"));
 
 /// Opens Verily's page in the phone's settings. A phone that can't leaves the
 /// person where they are, next to the words that say what to change.
@@ -777,6 +860,7 @@ mod native_capture {
 	use base64::Engine;
 	use base64::engine::general_purpose::STANDARD;
 
+	use super::Camera;
 	use super::CapturedMediaInfo;
 	use super::DeviceAttestationPayload;
 	use super::HostFault;
@@ -820,15 +904,20 @@ mod native_capture {
 		Ok(())
 	}
 
-	pub(super) async fn capture_photo(
-		window: &CaptureWindow,
-		challenge: &[u8; 32],
-	) -> Result<CapturedMediaInfo, HostFault> {
-		prepare_capture(window, challenge).await?;
+	impl From<Camera> for verily_capture::CameraFacing {
+		fn from(camera: Camera) -> Self {
+			match camera {
+				Camera::Back => Self::Back,
+				Camera::Front => Self::Front,
+			}
+		}
+	}
+
+	pub(super) async fn capture_photo(camera: Camera) -> Result<CapturedMediaInfo, HostFault> {
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		let media = capture
-			.capture_photo(verily_capture::CameraFacing::Back)
+			.capture_photo(camera.into())
 			.await
 			.map_err(|_| HostFault::Rejected)?;
 		Ok(media_info(media))
@@ -836,9 +925,8 @@ mod native_capture {
 
 	pub(super) async fn start_recording(
 		window: &CaptureWindow,
-		challenge: &[u8; 32],
+		camera: Camera,
 	) -> Result<(), HostFault> {
-		prepare_capture(window, challenge).await?;
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		// The screen stops the recording. The phone does it when the screen can't.
@@ -846,7 +934,7 @@ mod native_capture {
 		match window.kind {
 			ProofKind::Video => capture
 				.start_video(verily_capture::StartVideoRequest {
-					facing: verily_capture::CameraFacing::Back,
+					facing: camera.into(),
 					max_duration_seconds,
 					camera_session_id: super::coaching::camera_session_id(window),
 					record_audio: super::VIDEO_RECORD_AUDIO,
@@ -1231,6 +1319,7 @@ mod tests {
 			kind: ProofKind::Video,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			movement_kind: None,
 			target_repetitions: Some(10),
 		};
@@ -1264,6 +1353,7 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
@@ -1285,6 +1375,7 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),

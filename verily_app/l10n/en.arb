@@ -25,6 +25,10 @@
   "@errorGeneric": {
     "description": "Fallback message for an unexpected failure. Never shows technical detail."
   },
+  "saving": "Saving…",
+  "@saving": {
+    "description": "In place of a button's own words, such as Accept or Reject, while its decision is being saved."
+  },
   "copied": "Copied",
   "@copied": {
     "description": "Shown for a moment beside a copy button once it copied."
@@ -32,6 +36,15 @@
   "copyFailed": "That didn't copy. Select the text instead.",
   "@copyFailed": {
     "description": "Shown beside a copy button when the clipboard refused the text."
+  },
+  "copyLinkFailed": "That didn't copy. The link is {link}",
+  "@copyLinkFailed": {
+    "description": "Shown beside a button that copies a link when the clipboard refused it. No full stop, because it would look like part of the link.",
+    "placeholders": {
+      "link": {
+        "type": "String"
+      }
+    }
   },
   "errorNotFound": "It may have been removed.",
   "@errorNotFound": {
@@ -83,6 +96,10 @@
   "attemptStatusCollectingEvidence": "In progress",
   "@attemptStatusCollectingEvidence": {
     "description": "Attempt status: proof still being gathered."
+  },
+  "attemptStatusUnfinished": "Not finished",
+  "@attemptStatusUnfinished": {
+    "description": "An attempt whose proof is still missing and can't be sent any more, or not right now."
   },
   "attemptStatusVerifying": "Checking your proof",
   "@attemptStatusVerifying": {
@@ -170,11 +187,11 @@
   "@rewardOutcomePoolEnded": {
     "description": "Shown when the escrow's payout period closed before this completion."
   },
-  "@@x-section-create-editor": "Action editor: authoring, requirements, place picker, venue codes, reward terms, funding.",
-  "editorMapUnavailable": "Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank.",
-  "@editorMapUnavailable": {
-    "description": "Shown instead of the place picker map when it cannot load or the platform has no map."
+  "rewardOutcomeOther": "This attempt didn't win a reward",
+  "@rewardOutcomeOther": {
+    "description": "Shown on a verified attempt that won nothing for a reason this version of the app doesn't know."
   },
+  "@@x-section-create-editor": "Action editor: authoring, requirements, place picker, venue codes, reward terms, funding.",
   "editorVerifierPromptInvalid": "Describe what to check in 10 to 2,000 characters.",
   "@editorVerifierPromptInvalid": {
     "description": "Validation for the verification prompt."
@@ -218,6 +235,16 @@
   "editorEditSubtitle": "Only you can see this until you publish. After that, its details can't change.",
   "@editorEditSubtitle": {
     "description": "Breadcrumb under the edit-action title while the action is still a draft."
+  },
+  "editorCopyOf": "This is a copy of “{title}”, without its dates.",
+  "@editorCopyOf": {
+    "description": "Under New action, when the form started as a copy of one of the creator's actions. The dates are when it opens, when it closes, and when its reward ends.",
+    "placeholders": {
+      "title": {
+        "type": "String",
+        "example": "Photograph the river"
+      }
+    }
   },
   "editorReadOnly": "This action has been published, so its details can't change.",
   "@editorReadOnly": {
@@ -298,6 +325,43 @@
   "editorDraftReady": "Draft ready. Check every field before you save.",
   "@editorDraftReady": {
     "description": "Shown when a template or AI draft fills the editor."
+  },
+  "editorReplaceWithTemplate": "Replace what you've written with “{template}”?",
+  "@editorReplaceWithTemplate": {
+    "description": "Asked under a template that was pressed, when the form holds text the creator wrote.",
+    "placeholders": {
+      "template": {
+        "type": "String"
+      }
+    }
+  },
+  "editorReplaceWithDraft": "Replace what you've written with a new draft?",
+  "@editorReplaceWithDraft": {
+    "description": "Asked under “Draft it for me” before an AI draft is asked for, when the form holds text the creator wrote."
+  },
+  "editorReplaceChanged": "Your draft is ready, but you've changed the form since. Replace what you've written?",
+  "@editorReplaceChanged": {
+    "description": "Asked under “Draft it for me” when an AI draft arrives and the creator changed the form while it was being written."
+  },
+  "editorReplace": "Replace it",
+  "@editorReplace": {
+    "description": "Button that lets a template or an AI draft replace what the creator wrote."
+  },
+  "editorReplaceKeep": "Keep what I wrote",
+  "@editorReplaceKeep": {
+    "description": "Button that leaves the form as the creator wrote it, without the template or the AI draft."
+  },
+  "editorDraftGuesses": "We guessed",
+  "@editorDraftGuesses": {
+    "description": "Heading above what an AI draft assumed, such as which place was meant."
+  },
+  "editorDraftSafety": "Keep people safe",
+  "@editorDraftSafety": {
+    "description": "Heading above an AI draft's safety notes."
+  },
+  "editorDraftNoReward": "A draft never adds a reward. If the text mentions money, add a reward below or take it out.",
+  "@editorDraftNoReward": {
+    "description": "Below an AI draft's notes, because a drafted text could promise money that nobody has set aside."
   },
   "editorSafetyHeading": "Before you publish",
   "@editorSafetyHeading": {
@@ -545,9 +609,29 @@
   "@editorKindAppDefaultInstructions": {
     "description": "Starting instructions of a new 'Confirmed by your App' proof."
   },
-  "editorPlaceTapHint": "Tap the map to move the pin. The hatched circle is where proof counts.",
-  "@editorPlaceTapHint": {
-    "description": "Hint under the place picker map."
+  "editorPinMapLabel": "Map for placing the pin",
+  "@editorPinMapLabel": {
+    "description": "Accessible name of the map a creator places the pin on."
+  },
+  "editorPinMapFind": "Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out.",
+  "@editorPinMapFind": {
+    "description": "Under the pin map while it shows too much of the world to place a pin."
+  },
+  "editorPinMapReady": "Move the map until the pin is on your place.",
+  "@editorPinMapReady": {
+    "description": "Under the pin map once streets show and the pin isn't placed yet."
+  },
+  "editorPinMapPlace": "Place the pin here",
+  "@editorPinMapPlace": {
+    "description": "Button that places the pin in the middle of the map."
+  },
+  "editorPinMapHint": "Move the map to move the pin.",
+  "@editorPinMapHint": {
+    "description": "Under the pin map once the pin is placed, for proof that doesn't check location."
+  },
+  "editorPinMapAreaHint": "Move the map to move the pin. The hatched circle is where proof counts.",
+  "@editorPinMapAreaHint": {
+    "description": "Under the pin map once the pin is placed, for proof that has to come from the place."
   },
   "editorUseMyLocation": "Use my location",
   "@editorUseMyLocation": {
@@ -836,6 +920,10 @@
   "@editorAppPickerLabel": {
     "description": "Label of the App picker for App-confirmed proof."
   },
+  "editorAppUnavailable": "The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.",
+  "@editorAppUnavailable": {
+    "description": "Shown when an action can't go live because of its App, and the action can't be changed any more."
+  },
   "editorAppNone": "You have no active Apps yet. Create one under Apps first.",
   "@editorAppNone": {
     "description": "Shown when the creator has no active Apps."
@@ -885,13 +973,13 @@
   "@editorTimeZoneInvalid": {
     "description": "Validation for the time zone. editorTimeZoneHelp is still shown under it."
   },
-  "editorScheduleDates": "Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.",
-  "@editorScheduleDates": {
-    "description": "How to enter the optional action window in UTC."
-  },
-  "editorDateInvalid": "That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.",
+  "editorDateInvalid": "That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.",
   "@editorDateInvalid": {
-    "description": "Validation for one date field."
+    "description": "Validation for a date with its own day and time fields. It covers both of them."
+  },
+  "editorDateUnfinished": "Fill in the whole date, or choose something else above.",
+  "@editorDateUnfinished": {
+    "description": "Under the day and time fields of a date while the day is blank or only partly filled in. The choices above are editorDateWeek and so on."
   },
   "editorOpensLabel": "Opens",
   "@editorOpensLabel": {
@@ -901,22 +989,75 @@
   "@editorClosesLabel": {
     "description": "Label of the closing date."
   },
-  "editorDateAnyTime": "Any time",
-  "@editorDateAnyTime": {
-    "description": "Shown when no date is set."
+  "editorOpensNow": "Straight away",
+  "@editorOpensNow": {
+    "description": "Choice under editorOpensLabel: no opening date."
   },
-  "editorDateClear": "Clear {label}",
-  "@editorDateClear": {
-    "description": "Accessible label of the button that clears a date.",
+  "editorOpensNowMeans": "It opens as soon as you publish it.",
+  "@editorOpensNowMeans": {
+    "description": "What editorOpensNow means, under the choices."
+  },
+  "editorClosesNever": "No end date",
+  "@editorClosesNever": {
+    "description": "Choice under editorClosesLabel: no closing date."
+  },
+  "editorClosesNeverMeans": "It never closes.",
+  "@editorClosesNeverMeans": {
+    "description": "What editorClosesNever means, under the choices."
+  },
+  "editorEndsAtClose": "When it closes",
+  "@editorEndsAtClose": {
+    "description": "Choice under editorRewardEndsLabel: payouts end when the action closes."
+  },
+  "editorDateWeek": "In a week",
+  "@editorDateWeek": {
+    "description": "Choice for a date: the end of the day a week from today."
+  },
+  "editorDateMonth": "In a month",
+  "@editorDateMonth": {
+    "description": "Choice for a date: the end of this day next month."
+  },
+  "editorDateOwn": "Pick a date",
+  "@editorDateOwn": {
+    "description": "Choice for a date: opens fields for any day and time."
+  },
+  "editorDateDay": "Date",
+  "@editorDateDay": {
+    "description": "Label of the day field of a date. Assistive technology reads the date's name, such as Closes, before it."
+  },
+  "editorDateTime": "Time (optional)",
+  "@editorDateTime": {
+    "description": "Label of the time field of a date, beside editorDateDay."
+  },
+  "editorDateMeans": "{weekday, select, 1{Monday} 2{Tuesday} 3{Wednesday} 4{Thursday} 5{Friday} 6{Saturday} other{Sunday}} {date}, {when, select, past{in the past} other{{days, plural, =0{today} =1{tomorrow} other{in {days} days}}}}",
+  "@editorDateMeans": {
+    "description": "Under a date, what the form understood. weekday is 1 for Monday to 7. date is actionDateTime. when is past or ahead, and days counts calendar days in UTC.",
     "placeholders": {
-      "label": {
-        "type": "String"
+      "weekday": {
+        "type": "String",
+        "example": "7"
+      },
+      "date": {
+        "type": "String",
+        "example": "31 January 2027, 23:59 UTC"
+      },
+      "when": {
+        "type": "String",
+        "example": "ahead"
+      },
+      "days": {
+        "type": "int",
+        "example": "36"
       }
     }
   },
   "editorClosesBeforeOpens": "It has to close after it opens.",
   "@editorClosesBeforeOpens": {
     "description": "Validation for dates."
+  },
+  "editorClosesPassed": "This date has passed, so nobody could earn the reward. Choose a later one.",
+  "@editorClosesPassed": {
+    "description": "Validation under editorClosesLabel, for an action with a reward."
   },
   "editorMaxCompletionsLabel": "Most completions (optional)",
   "@editorMaxCompletionsLabel": {
@@ -950,7 +1091,7 @@
   "@editorRewardMaxWinsLabel": {
     "description": "Label of the per-person limit field."
   },
-  "editorRewardEndsLabel": "Payouts end (UTC)",
+  "editorRewardEndsLabel": "Payouts end",
   "@editorRewardEndsLabel": {
     "description": "Label of the reward end date."
   },
@@ -988,6 +1129,54 @@
   "@editorRewardBudgetIncomplete": {
     "description": "Shown before the budget can be computed."
   },
+  "editorRewardUnpaid": "Once payouts run out or end, people can still do this, but they won't be paid.",
+  "@editorRewardUnpaid": {
+    "description": "Under editorRewardEndsLabel, while both editorRewardUnpaidCount and editorRewardUnpaidDate apply. Don't promise that every payout is made: completions that earn nothing count towards the most completions too."
+  },
+  "editorRewardUnpaidCount": "After the last payout, people can still do this, but they won't be paid.",
+  "@editorRewardUnpaidCount": {
+    "description": "Under editorRewardEndsLabel, while the most completions are unlimited or more than the payouts."
+  },
+  "editorRewardUnpaidDate": "After payouts end, people can still do this, but they won't be paid.",
+  "@editorRewardUnpaidDate": {
+    "description": "Under editorRewardEndsLabel, while the action closes later than that date, or never."
+  },
+  "editorRewardStop": "Stop the action then",
+  "@editorRewardStop": {
+    "description": "Button after editorRewardUnpaid, editorRewardUnpaidCount or editorRewardUnpaidDate, which say when. It fills in editorMaxCompletionsLabel with the number of payouts, sets editorClosesLabel to the date in editorRewardEndsLabel, or both."
+  },
+  "editorCompletionsSet": "Most completions set to {count}.",
+  "@editorCompletionsSet": {
+    "description": "Shown by the save button after editorRewardStop. It names the field editorMaxCompletionsLabel.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "editorClosesSet": "Closing date set to {date}.",
+  "@editorClosesSet": {
+    "description": "Shown by the save button after editorRewardStop. It speaks of the field editorClosesLabel. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "31 January 2027, 23:59 UTC"
+      }
+    }
+  },
+  "editorCompletionsAndClosesSet": "Most completions set to {count}. Closing date set to {date}.",
+  "@editorCompletionsAndClosesSet": {
+    "description": "Shown by the save button after editorRewardStop changed both: editorCompletionsSet and editorClosesSet after each other.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "date": {
+        "type": "String",
+        "example": "31 January 2027, 23:59 UTC"
+      }
+    }
+  },
   "editorRewardAmountInvalid": "Enter an amount above zero, such as 0.5, with at most 6 decimal places.",
   "@editorRewardAmountInvalid": {
     "description": "Validation for the payout amount."
@@ -1017,9 +1206,25 @@
   "@editorRewardEndTooLate": {
     "description": "Validation for a reward ending too late."
   },
+  "editorRewardEndBeforeOpening": "People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.",
+  "@editorRewardEndBeforeOpening": {
+    "description": "Validation under editorRewardEndsLabel, for a reward that ends before the date in editorOpensLabel or less than an hour after it."
+  },
   "editorRewardLocked": "Funding has started, so these terms are fixed.",
   "@editorRewardLocked": {
     "description": "Shown when reward terms can no longer change."
+  },
+  "editorRewardWaiting": "Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again.",
+  "@editorRewardWaiting": {
+    "description": "Under the reward terms while a wallet that was asked to fund them could still do it."
+  },
+  "editorRewardEndPassed": "This reward's end date has passed. Choose a later one and save before you fund it.",
+  "@editorRewardEndPassed": {
+    "description": "Shown when a draft's reward can't be funded or published, because it would be over already."
+  },
+  "editorRewardClosed": "This action's closing date has passed. Choose a later one and save before you fund it.",
+  "@editorRewardClosed": {
+    "description": "Shown when a draft's reward can't be funded, because the date in editorClosesLabel has passed."
   },
   "editorRewardEnded": "This reward has ended, so nobody can earn it any more.",
   "@editorRewardEnded": {
@@ -1028,6 +1233,18 @@
   "editorRewardEndedUnpublished": "The reward ended before this went live, so it wasn't published. You can still publish it without a reward.",
   "@editorRewardEndedUnpublished": {
     "description": "Shown when publishing is refused because the reward ended after the creator confirmed it."
+  },
+  "editorRewardEndBeforeOpeningUnpublished": "This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one.",
+  "@editorRewardEndBeforeOpeningUnpublished": {
+    "description": "Shown when publishing is refused because a funded reward, whose dates can't change any more, ends before the action opens. escrowEndEarly on the action's page ends it."
+  },
+  "editorRewardClosedUnpublished": "This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.",
+  "@editorRewardClosedUnpublished": {
+    "description": "Shown when publishing is refused because the action closed after its reward was funded, and its dates can't change any more. escrowEndEarly on the action's page ends the reward."
+  },
+  "editorClosedUnpublished": "This wasn't published, because its closing date has passed and nobody could do it. Take back any money that's still in escrow, then post a new action with a later date.",
+  "@editorClosedUnpublished": {
+    "description": "Shown when a creator publishes a draft that has closed and whose funded reward has ended, so its dates can't change any more. The money may be back already."
   },
   "editorRewardStatusAwaiting": "Waiting for escrow",
   "@editorRewardStatusAwaiting": {
@@ -1077,9 +1294,9 @@
   "@editorNotPublished": {
     "description": "Shown when pausing or resuming fails because the action is a draft or has finished."
   },
-  "editorSafetyHold": "We're reviewing this action for safety, so it can't go live right now.",
+  "editorSafetyHold": "We've hidden this action for safety, so it can't go live. Its page says why.",
   "@editorSafetyHold": {
-    "description": "Shown when publishing or resuming is refused while a person reviews the action."
+    "description": "Shown when publishing or resuming is refused for safety, during a review or for good. The action's page shows safetyState."
   },
   "editorSave": "Save draft",
   "@editorSave": {
@@ -1118,6 +1335,19 @@
   "@editorPublishWithoutReward": {
     "description": "In the publish confirmation of a draft whose funded reward has ended."
   },
+  "editorUnnamed": "People will see that it's by “{name}”.",
+  "@editorUnnamed": {
+    "description": "Shown before publishing to someone who never chose a public name. Name is the words that stand in for it. It reads like doCreatorBy, which people see on the action.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "editorUnnamedChoose": "Choose your name in Settings",
+  "@editorUnnamedChoose": {
+    "description": "Button before publishing that opens Settings, where someone chooses their public name. Use the same word as settingsTitle."
+  },
   "editorPublishConfirm": "Publish now",
   "@editorPublishConfirm": {
     "description": "Confirms publishing."
@@ -1129,6 +1359,10 @@
   "editorFundFirst": "Fund the reward to publish this action.",
   "@editorFundFirst": {
     "description": "Shown when publishing stops because the reward is not funded."
+  },
+  "editorEscrowMismatch": "This action can't be published yet, because the escrow for its reward doesn't match. Take back what's in it, then fund the reward again.",
+  "@editorEscrowMismatch": {
+    "description": "Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded until that escrow is closed, and the reward's section says how."
   },
   "editorStatusDraft": "Draft",
   "@editorStatusDraft": {
@@ -1180,119 +1414,53 @@
       }
     }
   },
-  "fundingTitle": "Lock the reward in escrow",
-  "@fundingTitle": {
-    "description": "Title of the reward funding sheet."
-  },
-  "fundingIntro": "Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned.",
-  "@fundingIntro": {
-    "description": "Explains escrow funding."
-  },
-  "fundingWalletHeading": "Your payout wallet",
-  "@fundingWalletHeading": {
-    "description": "Heading for the creator's linked wallet."
-  },
-  "fundingWalletNeeded": "Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns.",
-  "@fundingWalletNeeded": {
-    "description": "Shown when no payout wallet is linked."
-  },
-  "fundingLinkWallet": "Link a wallet",
-  "@fundingLinkWallet": {
-    "description": "Button that links a wallet through Mobile Wallet Adapter."
-  },
-  "fundingWalletLinked": "Linked wallet {address}",
-  "@fundingWalletLinked": {
-    "description": "Shows the linked wallet's shortened address.",
-    "placeholders": {
-      "address": {
-        "type": "String"
-      }
-    }
-  },
-  "fundingNeedsAndroid": "Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone.",
+  "fundingNeedsAndroid": "To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.",
   "@fundingNeedsAndroid": {
     "description": "Shown on platforms that cannot sign the funding transaction."
-  },
-  "fundingLoading": "Checking your wallet…",
-  "@fundingLoading": {
-    "description": "Shown while the linked wallet loads."
-  },
-  "fundingPreparing": "Preparing the escrow…",
-  "@fundingPreparing": {
-    "description": "Shown while the server prepares funding."
-  },
-  "fundingPerCompletion": "Per completion",
-  "@fundingPerCompletion": {
-    "description": "Escrow summary row: payout amount."
-  },
-  "fundingPayouts": "Payouts",
-  "@fundingPayouts": {
-    "description": "Escrow summary row: number of payouts."
-  },
-  "fundingTotal": "Total locked",
-  "@fundingTotal": {
-    "description": "Escrow summary row: total budget."
-  },
-  "fundingEnds": "Payouts end",
-  "@fundingEnds": {
-    "description": "Escrow summary row: end of payouts."
-  },
-  "fundingRefundFrom": "Refund available from",
-  "@fundingRefundFrom": {
-    "description": "Escrow summary row: when unused funds can be reclaimed."
   },
   "fundingApprove": "Approve in your wallet",
   "@fundingApprove": {
     "description": "Button that opens the wallet to sign and send the escrow transaction."
   },
-  "fundingConfirming": "Checking the escrow…",
-  "@fundingConfirming": {
-    "description": "Shown while the server verifies the escrow from chain state."
-  },
-  "fundingFunded": "Locked in escrow",
-  "@fundingFunded": {
-    "description": "Shown when the server reports the reward funded."
-  },
-  "fundingFundedBody": "{total} is in escrow. You can publish the action now.",
-  "@fundingFundedBody": {
-    "description": "Shown after funding succeeds.",
-    "placeholders": {
-      "total": {
-        "type": "String"
-      }
-    }
-  },
-  "fundingNotYet": "The escrow isn't confirmed yet. Try again in a moment.",
-  "@fundingNotYet": {
-    "description": "Shown when the server has not verified the escrow."
-  },
-  "fundingSentNotVisible": "Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice.",
+  "fundingSentNotVisible": "We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice.",
   "@fundingSentNotVisible": {
-    "description": "Shown when the wallet sent the funding transaction but the server can't see the escrow on chain yet."
+    "description": "Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes."
+  },
+  "fundingAlmostThere": "Solana has your escrow, and it's almost final. You don't need to approve anything again.",
+  "@fundingAlmostThere": {
+    "description": "Shown while the escrow is on chain but not finalized, so the reward doesn't count as funded yet."
+  },
+  "fundingMismatch": "There's an escrow, but it doesn't match this reward, so we can't use it. Once it's closed, you can change this draft and fund it again.",
+  "@fundingMismatch": {
+    "description": "Shown when the escrow on chain has other terms than the draft. The card with escrowMismatchTitle follows, if its creator can end or close that escrow."
+  },
+  "fundingMismatchGone": "That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again.",
+  "@fundingMismatchGone": {
+    "description": "Replaces fundingMismatch and that card once the escrow is gone, whoever closed it. The draft can be edited and funded like any other."
+  },
+  "fundingLapsed": "No money is locked. You can change this draft, or fund it as it is.",
+  "@fundingLapsed": {
+    "description": "Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. There may have been one that is closed by now, so don't say that no money was ever locked. The draft can be edited again."
+  },
+  "fundingLapsedEnded": "No money is locked, so you can change this draft again.",
+  "@fundingLapsedEnded": {
+    "description": "Replaces fundingLapsed when the reward's end date has passed, so it can't be funded as it is. editorRewardEndPassed is shown next to it."
+  },
+  "fundingDraftChanged": "This draft was changed somewhere else, so no money was sent.",
+  "@fundingDraftChanged": {
+    "description": "Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing."
+  },
+  "fundingOtherWallet": "You started funding this reward with another wallet, so nothing was sent from this one.",
+  "@fundingOtherWallet": {
+    "description": "Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one. What the check for the first one's escrow finds is shown below."
   },
   "fundingCheckAgain": "Check the escrow again",
   "@fundingCheckAgain": {
     "description": "Button that asks the server to look for an escrow the wallet already sent, without signing again."
   },
-  "fundingDevHeading": "Development escrow (developer only)",
-  "@fundingDevHeading": {
-    "description": "Heading of the debug-only local development funding step."
-  },
-  "fundingDevBody": "This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves.",
-  "@fundingDevBody": {
-    "description": "Explains the debug-only development escrow."
-  },
-  "fundingDevConfirm": "Confirm development escrow",
-  "@fundingDevConfirm": {
-    "description": "Debug-only button that confirms a development escrow."
-  },
   "fundingUnavailable": "Rewards aren't available on this server yet.",
   "@fundingUnavailable": {
-    "description": "Shown in release builds when the server has no real escrow."
-  },
-  "fundingWalletUnavailable": "No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again.",
-  "@fundingWalletUnavailable": {
-    "description": "Wallet failure: no wallet available."
+    "description": "Shown when the server has no real escrow."
   },
   "fundingWalletCancelled": "You declined in your wallet. Nothing was sent.",
   "@fundingWalletCancelled": {
@@ -1301,10 +1469,6 @@
   "fundingWalletTimedOut": "Your wallet didn't answer in time. Try again.",
   "@fundingWalletTimedOut": {
     "description": "Wallet failure: timeout."
-  },
-  "fundingWalletWrongAccount": "That's a different wallet account. Approve with the wallet you linked.",
-  "@fundingWalletWrongAccount": {
-    "description": "Wallet failure: wrong account."
   },
   "fundingWalletInvalid": "Your wallet sent back something we couldn't use. Try again.",
   "@fundingWalletInvalid": {
@@ -1359,9 +1523,13 @@
   "@hubStatusPaused": {
     "description": "Action status: no new attempts until published again."
   },
-  "hubStatusCompleted": "Completed",
-  "@hubStatusCompleted": {
-    "description": "Action status: finished."
+  "hubStatusAppUnavailable": "Its App can't confirm it",
+  "@hubStatusAppUnavailable": {
+    "description": "Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do."
+  },
+  "hubStatusHeld": "We've hidden this action for safety. Its page says why.",
+  "@hubStatusHeld": {
+    "description": "Action status: hidden for safety, during a review or for good. safetyState on the action's page says which."
   },
   "hubVerifiedCount": "{count, plural, =0{No verified completions yet} =1{1 verified completion} other{{count} verified completions}}",
   "@hubVerifiedCount": {
@@ -1416,6 +1584,14 @@
   "@hubPause": {
     "description": "Button that stops new attempts on a live action."
   },
+  "hubPublishing": "Publishing…",
+  "@hubPublishing": {
+    "description": "In place of Publish on a paused action, until the server answers."
+  },
+  "hubPausing": "Pausing…",
+  "@hubPausing": {
+    "description": "In place of Pause on a live action, until the server answers."
+  },
   "hubVenueCode": "Show venue code",
   "@hubVenueCode": {
     "description": "Button that shows the QR code people scan at the venue."
@@ -1423,6 +1599,14 @@
   "hubEdit": "Edit",
   "@hubEdit": {
     "description": "Button that opens the action editor."
+  },
+  "hubDetails": "Details",
+  "@hubDetails": {
+    "description": "Button that opens what a published action says, in place of Edit. Nothing in it can change any more."
+  },
+  "hubCopy": "Make a copy",
+  "@hubCopy": {
+    "description": "Button on a published action that opens the form for a new one, filled in from this one. Nothing is saved yet."
   },
   "hubView": "View action",
   "@hubView": {
@@ -1435,15 +1619,6 @@
   "hubPublished": "{title} is live.",
   "@hubPublished": {
     "description": "Confirmation after publishing an action.",
-    "placeholders": {
-      "title": {
-        "type": "String"
-      }
-    }
-  },
-  "hubPaused": "{title} is paused. No one can start it until you publish it again.",
-  "@hubPaused": {
-    "description": "Confirmation after pausing an action.",
     "placeholders": {
       "title": {
         "type": "String"
@@ -1482,6 +1657,19 @@
   "hubAppealsOpen": "Open appeals",
   "@hubAppealsOpen": {
     "description": "Button that opens the appeals page."
+  },
+  "hubAppealsWaiting": "{count, plural, =1{1 appeal is waiting for your answer} other{{count} appeals are waiting for your answer}}",
+  "@hubAppealsWaiting": {
+    "description": "Title of the card on Create and Me that shows only while appeals wait for this person. They can be on the person's own actions, or on anyone's for one of Verily's reviewers. Never zero.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "hubAppealsWaitingBody": "Their proof was rejected, and they asked for another look.",
+  "@hubAppealsWaitingBody": {
+    "description": "Under hubAppealsWaiting. 'They' are the people who sent the appeals, or the one person who did."
   },
   "appsTitle": "Your Apps",
   "@appsTitle": {
@@ -1539,6 +1727,10 @@
   "@appsNameTooLong": {
     "description": "Validation message when the App name is too long."
   },
+  "appsNameTaken": "You already have an App with this name.",
+  "@appsNameTaken": {
+    "description": "Shown when the creator already has an active App with the name they typed."
+  },
   "appsWebsiteLabel": "Website (optional)",
   "@appsWebsiteLabel": {
     "description": "Label of the App website field."
@@ -1555,7 +1747,7 @@
   "@appsRegister": {
     "description": "Button that registers a new App."
   },
-  "appsRegisterFailed": "We couldn't register your app. Check if another active app uses that name and try again.",
+  "appsRegisterFailed": "We couldn't register your app. Check its name and your connection, then try again.",
   "@appsRegisterFailed": {
     "description": "Shown when registering an App fails."
   },
@@ -1566,15 +1758,6 @@
   "appsStatusRevoked": "Revoked",
   "@appsStatusRevoked": {
     "description": "App status: its keys no longer work."
-  },
-  "appsBoundActions": "{count, plural, =0{No actions use it yet} =1{1 action uses it} other{{count} actions use it}}",
-  "@appsBoundActions": {
-    "description": "How many actions an App confirms.",
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
   },
   "appsActiveKeys": "{count, plural, =0{No active keys} =1{1 active key} other{{count} active keys}}",
   "@appsActiveKeys": {
@@ -1678,6 +1861,14 @@
   "@appsKeyLimit": {
     "description": "Explains why a new key cannot be made."
   },
+  "appsIdLabel": "App ID",
+  "@appsIdLabel": {
+    "description": "Label above the App's ID."
+  },
+  "appsIdCopy": "Copy App ID",
+  "@appsIdCopy": {
+    "description": "Button that copies the App's ID."
+  },
   "appsKeyCreated": "Made {date}",
   "@appsKeyCreated": {
     "description": "When an App key was made.",
@@ -1696,9 +1887,9 @@
       }
     }
   },
-  "appsKeyNeverUsed": "Not used yet",
-  "@appsKeyNeverUsed": {
-    "description": "Shown for an App key that has never been used."
+  "appsKeyNoUse": "No use recorded",
+  "@appsKeyNoUse": {
+    "description": "Shown for an App key without a date of its last use. It may be new, or from before Verily kept that date, so this doesn't say that it was never used."
   },
   "appsKeyRevokedOn": "Revoked {date}",
   "@appsKeyRevokedOn": {
@@ -1748,33 +1939,98 @@
       }
     }
   },
-  "appsRevokeAppBody": "Its keys stop working and people can no longer link their accounts to it. This can't be undone.",
+  "appsRevokeAppBody": "Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone.",
   "@appsRevokeAppBody": {
-    "description": "Explains revoking an App."
+    "description": "Explains revoking an App. It counts for its live actions, too, and for people who have started one."
+  },
+  "appsActionsHeading": "Actions this App confirms",
+  "@appsActionsHeading": {
+    "description": "Heading of the list of a creator's own actions that an App confirms."
+  },
+  "appsActionsBody": "The newest ones, each with the key that your server names it by.",
+  "@appsActionsBody": {
+    "description": "Explains the list of actions that an App confirms. The list is limited, so it never claims to be complete."
+  },
+  "appsActionsRevoked": "Nobody can start an action that a revoked App confirms. Pause the live ones in Create.",
+  "@appsActionsRevoked": {
+    "description": "Explains the list of actions that a revoked App confirmed."
+  },
+  "appsActionsEmpty": "None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App.",
+  "@appsActionsEmpty": {
+    "description": "Shown when none of a creator's recent actions names the App. proof is what the editor calls an App's confirmation.",
+    "placeholders": {
+      "proof": {
+        "type": "String"
+      }
+    }
+  },
+  "appsActionsNone": "None of your recent actions uses this App.",
+  "@appsActionsNone": {
+    "description": "Shown when none of a creator's recent actions names a revoked App."
+  },
+  "appsActionKeyLabel": "Key for “{title}”",
+  "@appsActionKeyLabel": {
+    "description": "Accessible label of the key of one action.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "appsActionKeyCopy": "Copy key for “{title}”",
+  "@appsActionKeyCopy": {
+    "description": "Accessible label of the button Copy key of one action. It starts with that button's words.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
   },
   "appsGuideHeading": "Send a confirmation",
   "@appsGuideHeading": {
     "description": "Heading of the example request."
   },
-  "appsGuideBody": "When someone does the action in your App, send this from your server. The subject is the link code the participant copies from the action in Verily.",
+  "appsGuideBody": "When someone does an action set to “{mode}”, your server sends one request.",
   "@appsGuideBody": {
-    "description": "Explains the example confirmation request."
+    "description": "Explains when an App sends a confirmation. mode is what the editor calls an App that tells Verily.",
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
   },
-  "appsGuideResponses": "Verily answers accepted, duplicate, or rejected with a reason. Sending the same eventId again is safe.",
-  "@appsGuideResponses": {
-    "description": "Explains the responses to a confirmation."
+  "appsGuideShow": "Show an example",
+  "@appsGuideShow": {
+    "description": "Button that shows the example request."
+  },
+  "appsGuideValues": "Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you.",
+  "@appsGuideValues": {
+    "description": "Explains the values of the example request. show is the button that shows a participant's code.",
+    "placeholders": {
+      "show": {
+        "type": "String"
+      }
+    }
   },
   "appsGuideCopy": "Copy example",
   "@appsGuideCopy": {
     "description": "Button that copies the example request."
   },
-  "appsGuideCopied": "Example copied",
-  "@appsGuideCopied": {
-    "description": "Shown after the example request was copied."
+  "appsGuideAnswer": "If it worked, Verily answers HTTP 202 with “accepted”. You'll find it under “Confirmations” too.",
+  "@appsGuideAnswer": {
+    "description": "Says what Verily answers to the example request when it worked."
   },
   "appsConfirmationsHeading": "Confirmations",
   "@appsConfirmationsHeading": {
     "description": "Heading of an App's confirmation log."
+  },
+  "appsConfirmationsBody": "Events your App sent and what Verily made of them, newest first.",
+  "@appsConfirmationsBody": {
+    "description": "Explains the confirmation log."
+  },
+  "appsConfirmationsUnlisted": "A request that Verily didn't decide on, for example with a wrong key or a malformed body, isn't listed. Check the answer your server got.",
+  "@appsConfirmationsUnlisted": {
+    "description": "Under the explanation of the confirmation log. Also true for a request over the limit, one held for safety, and an event id sent again with other fields."
   },
   "appsConfirmationsLoading": "Loading confirmations…",
   "@appsConfirmationsLoading": {
@@ -1784,13 +2040,9 @@
   "@appsConfirmationsFailed": {
     "description": "Shown when confirmations fail to load."
   },
-  "appsConfirmationsEmpty": "No confirmations yet. They show up here as your App sends them.",
+  "appsConfirmationsEmpty": "No confirmations yet. They show up here once your App sends them.",
   "@appsConfirmationsEmpty": {
     "description": "Shown when an App has sent no confirmations."
-  },
-  "appsConfirmationsMore": "Load older",
-  "@appsConfirmationsMore": {
-    "description": "Button that loads older confirmations."
   },
   "appsConfirmationAccepted": "Accepted",
   "@appsConfirmationAccepted": {
@@ -1800,78 +2052,74 @@
   "@appsConfirmationRejected": {
     "description": "Confirmation outcome: Verily did not count it."
   },
-  "appsConfirmationEvent": "Event {eventId} for {actionKey}",
+  "appsConfirmationAction": "Action: {title}",
+  "@appsConfirmationAction": {
+    "description": "The title of the action that a confirmation counted for.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "appsConfirmationEvent": "Event ID: {eventId}",
   "@appsConfirmationEvent": {
-    "description": "The confirmation's event id and action key.",
+    "description": "The confirmation's event id, as the App sent it, for matching the App's own logs.",
     "placeholders": {
       "eventId": {
         "type": "String"
-      },
-      "actionKey": {
-        "type": "String"
       }
     }
   },
-  "appsConfirmationReceived": "Received {date}",
-  "@appsConfirmationReceived": {
-    "description": "When Verily received a confirmation.",
-    "placeholders": {
-      "date": {
-        "type": "String"
-      }
-    }
-  },
-  "appsConfirmationAttempt": "Attempt: {status}",
-  "@appsConfirmationAttempt": {
-    "description": "The participant's attempt status after a confirmation.",
-    "placeholders": {
-      "status": {
-        "type": "String"
-      }
-    }
-  },
-  "appsConfirmationCode": "Response code {code}",
+  "appsConfirmationCode": "Code: {code}",
   "@appsConfirmationCode": {
-    "description": "The machine-readable reason the App's server received, for developers matching logs.",
+    "description": "The machine-readable answer the App's server received, for developers matching logs.",
     "placeholders": {
       "code": {
         "type": "String"
       }
     }
   },
-  "appsReasonConfirmed": "Counted toward the attempt",
+  "appsReasonConfirmed": "Verily counted it as proof.",
   "@appsReasonConfirmed": {
     "description": "Reason: the confirmation counted."
   },
-  "appsReasonAlreadyComplete": "Already counted for this period",
-  "@appsReasonAlreadyComplete": {
-    "description": "Reason: the attempt for this period was already finished."
-  },
-  "appsReasonUnknownAction": "No live action has that key",
+  "appsReasonUnknownAction": "None of your actions has that key. Check “action” in the request.",
   "@appsReasonUnknownAction": {
-    "description": "Reason: the action key matched no live action."
+    "description": "Reason: the action key matched none of the owner's actions. “action” is the name of a field."
   },
-  "appsReasonUnknownSubject": "No participant has that link code",
+  "appsReasonUnknownSubject": "Nobody linked to your App has that subject. Someone who unlinks and links again gets a new one.",
   "@appsReasonUnknownSubject": {
     "description": "Reason: the subject matched no linked participant."
   },
-  "appsReasonOutOfRange": "The time was too far from now",
+  "appsReasonUnknownAttempt": "This person has no matching attempt. They have to start the action in Verily first, every day if it's daily.",
+  "@appsReasonUnknownAttempt": {
+    "description": "Reason: the participant hasn't started the action for the event's day, or the event named another attempt."
+  },
+  "appsReasonAttemptMissing": "This action is set to “Verily asks it”, so the event has to name the attempt. Use the one from Verily's call.",
+  "@appsReasonAttemptMissing": {
+    "description": "Reason: the App only answers Verily's calls about this action, and the event didn't say which. “Verily asks it” is the choice in the editor."
+  },
+  "appsReasonNotAsked": "Verily wasn't waiting for an answer about that attempt. Name an attempt only to answer Verily's call, within 24 hours.",
+  "@appsReasonNotAsked": {
+    "description": "Reason: the event named an attempt that Verily hadn't asked about, or whose question was answered or is over."
+  },
+  "appsReasonOutOfRange": "Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock.",
   "@appsReasonOutOfRange": {
     "description": "Reason: occurredAt was outside the accepted range."
   },
-  "appsReasonOutsideWindow": "It happened outside the action's dates",
-  "@appsReasonOutsideWindow": {
-    "description": "Reason: occurredAt was outside the action's open dates."
-  },
-  "appsReasonOutsidePeriod": "It happened outside the current period",
+  "appsReasonOutsidePeriod": "It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends.",
   "@appsReasonOutsidePeriod": {
-    "description": "Reason: occurredAt was outside the current daily period."
+    "description": "Reason: occurredAt was outside the current daily period and its grace."
   },
-  "appsReasonUnavailable": "The action isn't taking proof right now",
+  "appsReasonOutsideWindow": "It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events.",
+  "@appsReasonOutsideWindow": {
+    "description": "Reason: occurredAt was before the link, the start or the action's dates, or after them, or the action is paused, full or ended."
+  },
+  "appsReasonUnavailable": "This person's attempt already has a result or is being checked, or the action wasn't open when Verily got this.",
   "@appsReasonUnavailable": {
-    "description": "Reason: the action is paused, full, or held."
+    "description": "Reason: the attempt is no longer waiting for proof, or the action closed after the event happened."
   },
-  "appsReasonOther": "Not counted",
+  "appsReasonOther": "Not counted.",
   "@appsReasonOther": {
     "description": "Reason fallback for a code the app does not know."
   },
@@ -2087,7 +2335,7 @@
   },
   "doOpenSettings": "Open settings",
   "@doOpenSettings": {
-    "description": "Opens the system settings for Verily."
+    "description": "Opens this app's page in the system settings."
   },
   "doNearbyServicesOffTitle": "Location services are off",
   "@doNearbyServicesOffTitle": {
@@ -2145,14 +2393,6 @@
   "@doMapHint": {
     "description": "Visible instructions for the Do map."
   },
-  "doMapWest": "W",
-  "@doMapWest": {
-    "description": "Abbreviation for west, the left edge of the north-up map."
-  },
-  "doMapEast": "E",
-  "@doMapEast": {
-    "description": "Abbreviation for east, the right edge of the north-up map."
-  },
   "doMapScale": "↑ North · About {km} km across",
   "@doMapScale": {
     "description": "Direction and approximate width of the map at its centre.",
@@ -2161,6 +2401,71 @@
         "type": "int"
       }
     }
+  },
+  "mapZoomIn": "Zoom in",
+  "@mapZoomIn": {
+    "description": "Accessible label of the button that shows a smaller area of a map in more detail."
+  },
+  "mapZoomOut": "Zoom out",
+  "@mapZoomOut": {
+    "description": "Accessible label of the button that shows a larger area of a map."
+  },
+  "mapMoveWest": "Move the map west",
+  "@mapMoveWest": {
+    "description": "Accessible label of the left arrow under a map."
+  },
+  "mapMoveNorth": "Move the map north",
+  "@mapMoveNorth": {
+    "description": "Accessible label of the up arrow under a map."
+  },
+  "mapMoveSouth": "Move the map south",
+  "@mapMoveSouth": {
+    "description": "Accessible label of the down arrow under a map."
+  },
+  "mapMoveEast": "Move the map east",
+  "@mapMoveEast": {
+    "description": "Accessible label of the right arrow under a map."
+  },
+  "mapCreditTiles": "© OpenMapTiles",
+  "@mapCreditTiles": {
+    "description": "Credit in the corner of a map, which links to openmaptiles.org. Its licence asks for these words."
+  },
+  "mapCreditData": "© OpenStreetMap contributors",
+  "@mapCreditData": {
+    "description": "Credit in the corner of a map, which links to OpenStreetMap's copyright page. Its licence asks for these words."
+  },
+  "doMapShowAll": "Show every place",
+  "@doMapShowAll": {
+    "description": "Button under the Do map that brings every pin back into view after moving the map."
+  },
+  "doAreaSearch": "Search this area",
+  "@doAreaSearch": {
+    "description": "Button under the Do map, after moving it, that looks for actions around the middle of the map."
+  },
+  "doAreaTooWide": "Zoom in to search this area.",
+  "@doAreaTooWide": {
+    "description": "Shown instead of the search button while the Do map shows more than one search covers."
+  },
+  "doAreaSearching": "Looking for actions here…",
+  "@doAreaSearching": {
+    "description": "Shown under the Do map while the area on it is searched."
+  },
+  "doAreaEmptyBody": "No live actions around here right now. Move the map to look somewhere else.",
+  "@doAreaEmptyBody": {
+    "description": "Shown when a searched part of the map has no live actions within 25 km."
+  },
+  "doAreaOutside": "No pins on this part of the map. The closest one is about {km} km from its middle.",
+  "@doAreaOutside": {
+    "description": "Shown under the Do map when someone moved it to where none of the shown actions are.",
+    "placeholders": {
+      "km": {
+        "type": "int"
+      }
+    }
+  },
+  "doAreaExplain": "Showing actions around the area you searched on the map.",
+  "@doAreaExplain": {
+    "description": "Replaces the explanation of Nearby after searching a part of the map."
   },
   "doMapPin": "Show {title}",
   "@doMapPin": {
@@ -2251,6 +2556,10 @@
   "@actionProofStateWorking": {
     "description": "Accessible state of a step being captured or sent."
   },
+  "actionProofStateSent": "Sent",
+  "@actionProofStateSent": {
+    "description": "Accessible state of a step whose proof the server has."
+  },
   "actionProofStateAccepted": "Done",
   "@actionProofStateAccepted": {
     "description": "Accessible state of a step whose proof was accepted."
@@ -2332,9 +2641,22 @@
   "@actionLinkCodeShow": {
     "description": "Opens the participant's link code for an App."
   },
+  "actionLinkCodeAsk": "If {appName} asks for a code, get it here.",
+  "@actionLinkCodeAsk": {
+    "description": "Says when a link code is needed, above the button that shows it.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "actionLinkCodeFailed": "We couldn't get your code. Try again.",
+  "@actionLinkCodeFailed": {
+    "description": "The link code didn't load."
+  },
   "actionLinkCodeTitle": "Your code for {appName}",
   "@actionLinkCodeTitle": {
-    "description": "Title of the link code dialog.",
+    "description": "Title above the link code.",
     "placeholders": {
       "appName": {
         "type": "String"
@@ -2358,9 +2680,9 @@
   "@actionLinkCodeCopied": {
     "description": "Confirms the link code was copied."
   },
-  "actionLinkCodePrivacy": "When {appName} uses this code, it gets your Verily account ID.",
+  "actionLinkCodePrivacy": "This code is only for {appName}. It doesn't show your Verily account, email, proof or payouts.",
   "@actionLinkCodePrivacy": {
-    "description": "Explains that exchanging the link code gives the app the participant's Verily account ID.",
+    "description": "Explains that each App gets a code of its own that says nothing else about the participant.",
     "placeholders": {
       "appName": {
         "type": "String"
@@ -2463,7 +2785,7 @@
   "@actionRewardCountUnknown": {
     "description": "The escrow is funded but the number of rewards left is unknown."
   },
-  "actionFundedProofCheck": "Spots go to approved proofs. See Me for wallet setup.",
+  "actionFundedProofCheck": "Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me.",
   "@actionFundedProofCheck": {
     "description": "Explains when a funded reward can be paid without implying a wallet is required to start."
   },
@@ -2520,6 +2842,16 @@
   "actionOpensAt": "Opens {date}",
   "@actionOpensAt": {
     "description": "When an action that isn't open yet opens. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "actionAgainAt": "You can do it again from {date}",
+  "@actionAgainAt": {
+    "description": "Instead of Start, once someone finished today's attempt at a daily action. date is actionDateTime.",
     "placeholders": {
       "date": {
         "type": "String",
@@ -2652,6 +2984,10 @@
   "@actionCreatorLive": {
     "description": "Creator panel: live status."
   },
+  "actionCreatorAppUnavailable": "Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.",
+  "@actionCreatorAppUnavailable": {
+    "description": "Creator panel: why nobody can start a published action whose App can't confirm it, and what to do. An App that was revoked can't be turned on again. The button hubCopy is right below."
+  },
   "actionCreatorPaused": "It's paused, so nobody can start it.",
   "@actionCreatorPaused": {
     "description": "Why nobody can start a paused action, shown to everyone beside Start."
@@ -2660,9 +2996,9 @@
   "@actionCreatorCompleted": {
     "description": "Why nobody can start a finished action, shown to everyone beside Start."
   },
-  "actionCreatorHeld": "We're reviewing this action for safety, so people can't see it right now.",
+  "actionCreatorHeld": "We've hidden this action for safety, so nobody can start it.",
   "@actionCreatorHeld": {
-    "description": "Tells the creator beside Start that a safety review hides their action. Never says who reported it or why."
+    "description": "Tells the creator beside Start that their action is hidden for safety, during a review or for good. safetyState on the same page says which."
   },
   "actionUptakeNobody": "Nobody else has started this yet. When someone does, you'll see it here.",
   "@actionUptakeNobody": {
@@ -2884,9 +3220,86 @@
   "@escrowUnavailable": {
     "description": "Creator's reward card: the server couldn't read the network or prepare the transaction."
   },
+  "escrowChanged": "Something has changed, so we stopped. Nothing was signed this time.",
+  "@escrowChanged": {
+    "description": "Said when a step on an escrow that doesn't match stops before the wallet signs, because the reward was funded, or the escrow ended or closed, since the page showed it. What is true now follows. An earlier try can have been signed."
+  },
+  "escrowMismatchTitle": "Get your money back",
+  "@escrowMismatchTitle": {
+    "description": "Heading of the card on a draft whose wallet opened an escrow with other terms than the reward's. It comes after fundingMismatch, which says what is wrong."
+  },
+  "escrowMismatchRunning": "Nobody can earn what's in this escrow. You can take the money back from {date}, or sooner if you end the escrow early. It doesn't come back by itself.",
+  "@escrowMismatchRunning": {
+    "description": "Card for an escrow that doesn't match: it hasn't ended. The date is formatted by actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "escrowMismatchEnded": "This escrow has ended. You can take the money back from {date}. It doesn't come back by itself.",
+  "@escrowMismatchEnded": {
+    "description": "Card for an escrow that doesn't match: it has ended, and the money can't be taken back yet. The date is formatted by actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "escrowMismatchReturnable": "You can take the money back now. It doesn't come back by itself.",
+  "@escrowMismatchReturnable": {
+    "description": "Card for an escrow that doesn't match: the creator can take the money back."
+  },
+  "escrowMismatchEmpty": "This escrow is empty. Closing it returns the small SOL deposit your wallet paid to open it.",
+  "@escrowMismatchEmpty": {
+    "description": "Card for an escrow that doesn't match: it holds nothing, and can still be closed for its deposit."
+  },
+  "escrowMismatchOtherToken": "There's money in this escrow, in another token than this reward pays, so we can't show how much.",
+  "@escrowMismatchOtherToken": {
+    "description": "Card for an escrow that doesn't match: replaces the amount when it holds a token Verily doesn't know."
+  },
+  "escrowMismatchTakeBack": "Take back the money",
+  "@escrowMismatchTakeBack": {
+    "description": "Card for an escrow that doesn't match: replaces escrowTakeBack when the amount can't be shown."
+  },
+  "escrowMismatchEnd": "End this escrow early",
+  "@escrowMismatchEnd": {
+    "description": "Card for an escrow that doesn't match: button that asks before it ends the escrow."
+  },
+  "escrowMismatchEndQuestion": "End this escrow early?",
+  "@escrowMismatchEndQuestion": {
+    "description": "Heading of the question before an escrow that doesn't match ends early."
+  },
+  "escrowMismatchEndNobody": "Nobody can earn from it, so nobody loses anything.",
+  "@escrowMismatchEndNobody": {
+    "description": "Question before an escrow that doesn't match ends early: the first of three consequences."
+  },
+  "escrowMismatchEndRest": "{days, plural, =1{You can take the money back 1 day after it ends.} other{You can take the money back {days} days after it ends.}}",
+  "@escrowMismatchEndRest": {
+    "description": "Question before an escrow that doesn't match ends early: the second of three consequences. The days come from the escrow, not from the draft.",
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "escrowMismatchEndFinal": "You can't undo this once you've approved it in your wallet.",
+  "@escrowMismatchEndFinal": {
+    "description": "Question before an escrow that doesn't match ends early: the last of three consequences. Unlike escrowEndFinal, nothing happens if the wallet declines."
+  },
+  "escrowMismatchEndConfirm": "End the escrow",
+  "@escrowMismatchEndConfirm": {
+    "description": "Question before an escrow that doesn't match ends early: button that opens the wallet. escrowEndKeep is next to it."
+  },
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {
     "description": "Opens the action editor."
+  },
+  "actionCreatorCopyLink": "Copy link",
+  "@actionCreatorCopyLink": {
+    "description": "Creator panel: copies the address of the action's page, to send to people."
   },
   "actionCreatorShowVenueCode": "Show venue code",
   "@actionCreatorShowVenueCode": {
@@ -3277,7 +3690,8 @@
     "description": "How many repetitions are left of the target.",
     "placeholders": {
       "count": {
-        "type": "int"
+        "type": "int",
+        "format": "decimalPattern"
       },
       "target": {
         "type": "int",
@@ -3628,10 +4042,6 @@
   "@captureClose": {
     "description": "Tooltip of the button that leaves a capture without sending anything."
   },
-  "captureFlipCamera": "Switch camera",
-  "@captureFlipCamera": {
-    "description": "Tooltip of the button that switches between front and back cameras."
-  },
   "captureLive": "Live",
   "@captureLive": {
     "description": "Label on the camera viewfinder: proof is captured live, never uploaded."
@@ -3728,6 +4138,14 @@
       }
     }
   },
+  "captureCameraBack": "Back camera",
+  "@captureCameraBack": {
+    "description": "A choice before taking a photo or filming: the camera on the back of the phone."
+  },
+  "captureCameraFront": "Front camera",
+  "@captureCameraFront": {
+    "description": "A choice before taking a photo or filming: the camera beside the screen."
+  },
   "captureCameraPermissionTitle": "Camera access is off",
   "@captureCameraPermissionTitle": {
     "description": "Title when camera access is off."
@@ -3743,10 +4161,6 @@
   "captureMicrophonePermissionBody": "Allow microphone access for Verily in your phone's settings. Your recording needs sound for this action.",
   "@captureMicrophonePermissionBody": {
     "description": "Explains how to turn microphone access back on."
-  },
-  "captureOpenSettings": "Open settings",
-  "@captureOpenSettings": {
-    "description": "Button that opens this app's system settings."
   },
   "captureAudioTitle": "Record audio",
   "@captureAudioTitle": {
@@ -3849,11 +4263,35 @@
   },
   "captureSendLimitTitle": "That's too many tries",
   "@captureSendLimitTitle": {
-    "description": "Title when one proof was uploaded as often as Verily allows."
+    "description": "Title when one proof was uploaded, started or given another word as often as Verily allows."
   },
   "captureSendLimitBody": "Verily can't take any more uploads for this proof.",
   "@captureSendLimitBody": {
     "description": "Explains that neither this capture nor another one can be sent."
+  },
+  "captureWordLimitBody": "Verily can't give you another word for this proof.",
+  "@captureWordLimitBody": {
+    "description": "Under 'That's too many tries', when someone started a proof with a spoken word so often that there is no new word for it. Nothing was recorded or sent yet."
+  },
+  "captureStartLimitBody": "Wait up to an hour, then try again.",
+  "@captureStartLimitBody": {
+    "description": "Under 'That's too many tries', when someone started the same proof too often within an hour."
+  },
+  "captureActionClosedTitle": "This action isn't taking proof right now",
+  "@captureActionClosedTitle": {
+    "description": "Title when the action was paused, filled up or ended after someone started it."
+  },
+  "captureActionClosedBody": "It may be paused, full or over. You can check again later.",
+  "@captureActionClosedBody": {
+    "description": "Under 'This action isn't taking proof right now'. Verily doesn't know here which of them it is."
+  },
+  "captureCodeWrong": "That code isn't for this action. Scan the one that's shown at the venue.",
+  "@captureCodeWrong": {
+    "description": "Shown when someone scanned or typed a code that isn't a venue code of this action."
+  },
+  "captureCodeOver": "That code can't be used any more. Ask for a new one at the venue, then scan it.",
+  "@captureCodeOver": {
+    "description": "Shown when a venue code ran out or somebody already used it. Each one works once."
   },
   "captureDailyLimitTitle": "You've reached today's limit",
   "@captureDailyLimitTitle": {
@@ -3862,6 +4300,14 @@
   "captureDailyLimitBody": "You've sent as much as you can in one day. This one is still on this phone, so send it again later.",
   "@captureDailyLimitBody": {
     "description": "Reassures that the capture was kept and can be sent once there is room."
+  },
+  "liveProofInApp": "You take the proof live, in the Verily app on your phone.",
+  "@liveProofInApp": {
+    "description": "Takes the place of the button that starts a capture, in a browser or on a computer. Only the phone app can capture proof."
+  },
+  "liveProofCode": "Code that opens this on your phone",
+  "@liveProofCode": {
+    "description": "Read out for the QR code under liveProofInApp."
   },
   "captureIntegrityTitle": "This phone couldn't vouch for the capture",
   "@captureIntegrityTitle": {
@@ -3988,6 +4434,10 @@
   "signInEmailPrompt": "We'll email you a code to sign in or create an account.",
   "@signInEmailPrompt": {
     "description": "Explains that the same email code works for a first visit and a return visit."
+  },
+  "signInHaveApp": "Have the Verily app on this phone? Open this page there.",
+  "@signInHaveApp": {
+    "description": "Above the sign-in form in a phone's browser, when the page is an action or a request. The button approveOpenApp is under it."
   },
   "signInEmailSignUpTitle": "Sign up with email",
   "@signInEmailSignUpTitle": {
@@ -4127,6 +4577,14 @@
   "@signInChecking": {
     "description": "Shown while the app reads whether someone is signed in."
   },
+  "signInUnreachableTitle": "We couldn't reach Verily",
+  "@signInUnreachableTitle": {
+    "description": "Shown while the app opens, when the server doesn't say who is signed in."
+  },
+  "signInUnreachableBody": "Check your connection and try again. This doesn't sign you out.",
+  "@signInUnreachableBody": {
+    "description": "Below signInUnreachableTitle, above a button that tries again."
+  },
   "signInIntentKept": "Your place is saved. Sign in when you're ready and we'll bring you back.",
   "@signInIntentKept": {
     "description": "Shown above the button that leaves sign-in without an account."
@@ -4257,6 +4715,10 @@
   "@meAttemptUnknownAction": {
     "description": "Stands in for an attempt's action title when the action is no longer listed."
   },
+  "meAttemptContinue": "Carry on",
+  "@meAttemptContinue": {
+    "description": "Opens the action of an attempt that isn't finished."
+  },
   "meAttemptStarted": "Started {date}",
   "@meAttemptStarted": {
     "description": "When an attempt began.",
@@ -4277,6 +4739,10 @@
   "meAppealBody": "Tell the action's creator what your proof shows. You can appeal once.",
   "@meAppealBody": {
     "description": "Explains the appeal form."
+  },
+  "meAppealProofShared": "Whoever decides your appeal can open your proof until it's decided.",
+  "@meAppealProofShared": {
+    "description": "Above the button that sends an appeal: the action's creator or a Verily reviewer then sees the rejected photo or recording."
   },
   "meAppealReasonLabel": "What should they know?",
   "@meAppealReasonLabel": {
@@ -4309,6 +4775,28 @@
   "meAppealPending": "Appeal sent · waiting for the creator",
   "@meAppealPending": {
     "description": "An appeal waiting for a decision."
+  },
+  "meAppealUntil": "You can appeal until {date}.",
+  "@meAppealUntil": {
+    "description": "Under a refused proof: the last moment to appeal.",
+    "placeholders": {
+      "date": {}
+    }
+  },
+  "meAppealEnded": "You could appeal this until {date}.",
+  "@meAppealEnded": {
+    "description": "Under a refused proof that can't be appealed any more.",
+    "placeholders": {
+      "date": {}
+    }
+  },
+  "meAppealClosed": "The time to appeal this has passed.",
+  "@meAppealClosed": {
+    "description": "An appeal was sent after the last moment for it."
+  },
+  "meAppealProofGone": "Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more.",
+  "@meAppealProofGone": {
+    "description": "Under an open appeal whose recording is deleted by now."
   },
   "meAppealAccepted": "Appeal accepted",
   "@meAppealAccepted": {
@@ -4345,6 +4833,55 @@
   "settingsAccountTitle": "Your account",
   "@settingsAccountTitle": {
     "description": "Heading of the account section."
+  },
+  "settingsNameShown": "On actions you post, people see “{name}”.",
+  "@settingsNameShown": {
+    "description": "Says where a creator's public name shows, and what it is now. Name is the name itself, or the words that stand in for it until they choose one.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsNameLabel": "Your public name",
+  "@settingsNameLabel": {
+    "description": "Label of the field with the name that people see on the actions someone posts."
+  },
+  "settingsNameSave": "Save name",
+  "@settingsNameSave": {
+    "description": "Button that saves the public name."
+  },
+  "settingsNameSaved": "Saved. Actions you've already posted show it too.",
+  "@settingsNameSaved": {
+    "description": "Shown beside the button once the public name was saved."
+  },
+  "settingsNameRequired": "Type the name you want people to see.",
+  "@settingsNameRequired": {
+    "description": "Shown when someone saves an empty public name."
+  },
+  "settingsNameUnsafe": "Part of that name can't be shown. Type it yourself instead of pasting it.",
+  "@settingsNameUnsafe": {
+    "description": "Shown when a public name holds a line break or an invisible character that changes how text is read."
+  },
+  "settingsNameReserved": "People could think that name is Verily's own. Choose one without the word “Verily”.",
+  "@settingsNameReserved": {
+    "description": "Shown when a public name could be taken for the people who run Verily."
+  },
+  "settingsNameTooOften": "That's a lot of changes in a short time. Wait a few minutes, then save it again.",
+  "@settingsNameTooOften": {
+    "description": "Shown when someone changed their public name too often."
+  },
+  "settingsNameFailed": "We couldn't save your name. Try again.",
+  "@settingsNameFailed": {
+    "description": "Shown when saving the public name fails."
+  },
+  "settingsNameLoading": "Loading your name…",
+  "@settingsNameLoading": {
+    "description": "Shown while the public name loads."
+  },
+  "settingsNameUnavailable": "We couldn't load your public name.",
+  "@settingsNameUnavailable": {
+    "description": "Shown with a button that tries again when the public name couldn't be read."
   },
   "settingsSignOut": "Sign out",
   "@settingsSignOut": {
@@ -4482,26 +5019,11 @@
   "@reviewKindExternalApp": {
     "description": "Kind of proof."
   },
-  "reviewKindWithDuration": "{kind} · {seconds, plural, =1{1 second} other{{seconds} seconds}}",
-  "@reviewKindWithDuration": {
-    "description": "A kind of proof with its length.",
+  "reviewSent": "Sent {date}",
+  "@reviewSent": {
+    "description": "When a proof reached Verily, for its reviewer.",
     "placeholders": {
-      "kind": {
-        "type": "String"
-      },
-      "seconds": {
-        "type": "int"
-      }
-    }
-  },
-  "reviewTimes": "Captured {captured} · sent {submitted}",
-  "@reviewTimes": {
-    "description": "When the proof was captured and sent.",
-    "placeholders": {
-      "captured": {
-        "type": "String"
-      },
-      "submitted": {
+      "date": {
         "type": "String"
       }
     }
@@ -4515,14 +5037,11 @@
       }
     }
   },
-  "reviewPayout": "Pays {amount}, above the {threshold} review threshold",
+  "reviewPayout": "Pays {amount}",
   "@reviewPayout": {
-    "description": "Why a valuable payout waits for a person.",
+    "description": "What someone gets when a reviewer accepts their proof.",
     "placeholders": {
       "amount": {
-        "type": "String"
-      },
-      "threshold": {
         "type": "String"
       }
     }
@@ -4559,6 +5078,10 @@
   "reviewMeasuredApp": "The App confirmed this.",
   "@reviewMeasuredApp": {
     "description": "Shown to a reviewer for proof that a connected App confirmed."
+  },
+  "reviewMeasuredAppRefused": "The App said that this wasn't done.",
+  "@reviewMeasuredAppRefused": {
+    "description": "Shown to a reviewer for proof that a connected App turned down."
   },
   "reviewMeasuredRepetitions": "Verily counted {counted} of {wanted} movements in {seconds, plural, =1{1 second} other{{seconds} seconds}}.",
   "@reviewMeasuredRepetitions": {
@@ -4688,6 +5211,10 @@
   "@reviewReject": {
     "description": "Rejects the proof."
   },
+  "reviewAcceptOnly": "This attempt is already verified. Accept the proof to send its large reward. If something looks wrong, leave it here, and nothing is sent.",
+  "@reviewAcceptOnly": {
+    "description": "Shown in place of the reject button when only a large reward waits for a reviewer."
+  },
   "reviewAcceptTitle": "Accept this proof?",
   "@reviewAcceptTitle": {
     "description": "Title of the accept confirmation."
@@ -4712,6 +5239,18 @@
   "@reviewSaveFailed": {
     "description": "Shown when a review decision fails."
   },
+  "reviewNoteTooLong": "That's too long. Use up to 500 characters.",
+  "@reviewNoteTooLong": {
+    "description": "Shown when the words someone wrote with a decision on proof, an appeal or a report are too long to save."
+  },
+  "reviewVerifiedFirst": "This attempt was verified in the meantime, so your decision wasn't saved.",
+  "@reviewVerifiedFirst": {
+    "description": "Shown with proof that a reviewer tried to reject after its attempt was verified. The proof then only offers to be accepted, because a large reward still waits for that."
+  },
+  "reviewDecidedFirst": "That proof no longer needs a decision, so yours wasn't saved.",
+  "@reviewDecidedFirst": {
+    "description": "Shown above the proof to review when a reviewer's decision came too late, usually after someone else's. The proof itself has left the list."
+  },
   "moderationCaseStatus": "{status, select, open{Open} under_review{Under review} appealed{Appealed} other{Status unavailable}}",
   "@moderationCaseStatus": {
     "description": "Status shown on a reported case in the moderation queue.",
@@ -4720,6 +5259,72 @@
         "type": "String"
       }
     }
+  },
+  "moderationTarget": "{kind, select, action{Reported action} attempt{Reported attempt} account{Reported account} app{Reported App} other{Reported item}}",
+  "@moderationTarget": {
+    "description": "What kind of thing a report is about, above its reason.",
+    "placeholders": {
+      "kind": {
+        "type": "String"
+      }
+    }
+  },
+  "moderationOpen": "See the report",
+  "@moderationOpen": {
+    "description": "Opens the reported item, the steps so far and the decision buttons."
+  },
+  "moderationLoading": "Loading the report…",
+  "@moderationLoading": {
+    "description": "Shown while one report loads."
+  },
+  "moderationLoadFailed": "We couldn't load this report",
+  "@moderationLoadFailed": {
+    "description": "Shown when one report fails to load."
+  },
+  "moderationReportedTitle": "What was reported",
+  "@moderationReportedTitle": {
+    "description": "Heading above the reported item in its owner's words."
+  },
+  "moderationGone": "What was reported no longer exists.",
+  "@moderationGone": {
+    "description": "Shown when the reported item was deleted."
+  },
+  "moderationStep": "{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} other{Changed}}",
+  "@moderationStep": {
+    "description": "Heading of one step in a report, above the note written with it.",
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
+  },
+  "moderationAnotherReviewer": "You made this decision, so another reviewer has to answer the appeal.",
+  "@moderationAnotherReviewer": {
+    "description": "Shown instead of the buttons to the reviewer whose decision is appealed."
+  },
+  "moderationChanged": "This report changed while you had it open. Read it again before you decide.",
+  "@moderationChanged": {
+    "description": "Shown when a reviewer's decision wasn't saved, because someone else decided the report or its owner appealed in the meantime."
+  },
+  "moderationDecidedFirst": "That report was already decided, so your decision wasn't saved.",
+  "@moderationDecidedFirst": {
+    "description": "Shown above the reports when a reviewer's decision came after someone else's. The report itself has left the list."
+  },
+  "moderationHold": "Put on hold",
+  "@moderationHold": {
+    "description": "Takes the reported item out of use."
+  },
+  "moderationKeepHold": "Keep on hold",
+  "@moderationKeepHold": {
+    "description": "Confirms the hold that the report itself caused."
+  },
+  "moderationLift": "Lift the decision",
+  "@moderationLift": {
+    "description": "Grants the owner's appeal and puts the item back in use."
+  },
+  "moderationUphold": "Keep the decision",
+  "@moderationUphold": {
+    "description": "Turns the owner's appeal down."
   },
   "moderationClearCase": "Clear case",
   "@moderationClearCase": {
@@ -4742,9 +5347,135 @@
       }
     }
   },
+  "reportOpen": "Report this action",
+  "@reportOpen": {
+    "description": "Opens the form to report an action, at the end of its page."
+  },
+  "reportTitle": "What's wrong with this action?",
+  "@reportTitle": {
+    "description": "Heading of the report form, above the reasons to choose from."
+  },
+  "reportBody": "A person reads it. We never tell the creator who sent it.",
+  "@reportBody": {
+    "description": "Explains what happens to a report."
+  },
+  "reportEmergency": "If someone is in danger right now, contact your local emergency services first.",
+  "@reportEmergency": {
+    "description": "Shown in the report form, because nobody at Verily can answer an emergency."
+  },
+  "reportDetailsLabel": "What did you see?",
+  "@reportDetailsLabel": {
+    "description": "Label of the field for the report's own words."
+  },
+  "reportDetailsHelper": "10 to 1,000 characters.",
+  "@reportDetailsHelper": {
+    "description": "How long the words of a report may be."
+  },
+  "reportSend": "Send report",
+  "@reportSend": {
+    "description": "Sends the report."
+  },
+  "reportSent": "Thanks for telling us. A person will look at it.",
+  "@reportSent": {
+    "description": "Confirms that a report arrived."
+  },
+  "reportLimited": "You've reported this creator many times today. Please try again tomorrow.",
+  "@reportLimited": {
+    "description": "Shown when someone reached the daily limit of reports about one other person."
+  },
+  "reportFailed": "We couldn't send your report. Please try again.",
+  "@reportFailed": {
+    "description": "A report could not be sent."
+  },
+  "safetyHeading": "Safety decisions",
+  "@safetyHeading": {
+    "description": "Heading above what was reported and is out of use, for its owner."
+  },
+  "safetyLoadFailed": "We couldn't load safety decisions",
+  "@safetyLoadFailed": {
+    "description": "Shown to an owner when the safety decisions about their things fail to load."
+  },
+  "safetyTarget": "{kind, select, action{Your action} attempt{Your attempt} account{Your account} app{Your App} other{Something of yours}}",
+  "@safetyTarget": {
+    "description": "What kind of thing a safety decision is about, for its owner.",
+    "placeholders": {
+      "kind": {
+        "type": "String"
+      }
+    }
+  },
+  "safetyState": "{status, select, held{We put this on hold for safety.} removed{We removed this for safety.} appealed{Your appeal is in. It stays on hold until someone else has looked at it.} other{Someone reported this. It's on hold until a person has looked at it.}}",
+  "@safetyState": {
+    "description": "What happened to something that was reported, for its owner.",
+    "placeholders": {
+      "status": {
+        "type": "String"
+      }
+    }
+  },
+  "safetyReason": "Reported for: {reason}",
+  "@safetyReason": {
+    "description": "Why something was reported, for its owner. The reason is a translated label.",
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "safetyAppealInvite": "Think this was a mistake? You can appeal once, within seven days of the decision. Someone else decides.",
+  "@safetyAppealInvite": {
+    "description": "Tells an owner that they can appeal a safety decision."
+  },
+  "safetyAppealLabel": "Why should we look again?",
+  "@safetyAppealLabel": {
+    "description": "Label of the field for an owner's appeal of a safety decision."
+  },
+  "safetyAppealHelper": "10 to 500 characters.",
+  "@safetyAppealHelper": {
+    "description": "How long an appeal of a safety decision may be."
+  },
+  "safetyAppealClosed": "This decision can't be appealed any more.",
+  "@safetyAppealClosed": {
+    "description": "Shown to an owner who already appealed, or whose week to appeal has passed."
+  },
   "appealsTitle": "Appeals on your actions",
   "@appealsTitle": {
     "description": "Title of the creator's appeals list."
+  },
+  "appealsSent": "Sent {date}",
+  "@appealsSent": {
+    "description": "When an appeal was sent, under the action's name.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "appealsProofUntil": "The proof stays until {date}. After that, nobody can accept this appeal.",
+  "@appealsProofUntil": {
+    "description": "On an appeal that still waits for an answer, in the last two weeks before its photo or recording is deleted.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "appealsMoreFollow": "{count, plural, =1{There are more than this one. Whoever has waited longest comes first.} other{There are more than these {count}. Whoever has waited longest comes first.}}",
+  "@appealsMoreFollow": {
+    "description": "Above a list of appeals that doesn't hold all of them.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appealsShowNext": "Show the next ones",
+  "@appealsShowNext": {
+    "description": "Button under appealsMoreFollow. Replaces the list with the appeals that came after it."
+  },
+  "appealsShowFirst": "Back to the first ones",
+  "@appealsShowFirst": {
+    "description": "Button above a list that appealsShowNext opened. Goes back to the appeals that have waited longest."
   },
   "appealsYoursHeading": "Your appeals",
   "@appealsYoursHeading": {
@@ -4770,17 +5501,31 @@
   "@appealsReasonHeading": {
     "description": "Heading above the participant's appeal reason."
   },
+  "appealAnswerHeading": "The answer",
+  "@appealAnswerHeading": {
+    "description": "Heading above what the person who decided an appeal wrote to the one who sent it, on the action's page, in Me and on the appeals page. Never say who that was."
+  },
   "appealsStatusPending": "Waiting for you",
   "@appealsStatusPending": {
     "description": "An appeal waiting for the creator."
   },
-  "appealsStatusAccepted": "You accepted this appeal",
-  "@appealsStatusAccepted": {
-    "description": "An appeal the creator accepted."
+  "appealsAccepted": "You accepted the appeal about “{action}”.",
+  "@appealsAccepted": {
+    "description": "Above the list of appeals after one was accepted, because its card is gone by then. The proof can still wait for one of Verily's reviewers, so don't say that it's verified or paid.",
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
   },
-  "appealsStatusRejected": "You turned this appeal down",
-  "@appealsStatusRejected": {
-    "description": "An appeal the creator turned down."
+  "appealsRejected": "You rejected the appeal about “{action}”.",
+  "@appealsRejected": {
+    "description": "Above the list of appeals after one was rejected, because its card is gone by then.",
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
   },
   "appealsAccept": "Accept",
   "@appealsAccept": {
@@ -4796,7 +5541,16 @@
   },
   "appealsAcceptBody": "Accepting counts the proof as verified.",
   "@appealsAcceptBody": {
-    "description": "Explains accepting an appeal."
+    "description": "Explains accepting an appeal when nobody earns a reward by it, or when that isn't sure."
+  },
+  "appealsAcceptReward": "Accepting counts the proof as verified, and they earn {amount} from the action's reward.",
+  "@appealsAcceptReward": {
+    "description": "Shown instead of appealsAcceptBody when accepting an appeal would earn its sender a payout. It's sent once they've linked a wallet, so don't say that it's paid at once.",
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
   },
   "appealsRejectTitle": "Reject this appeal?",
   "@appealsRejectTitle": {
@@ -4810,17 +5564,33 @@
   "@appealsNoteLabel": {
     "description": "Label of the appeal resolution note."
   },
-  "appealsNoteHint": "Why, in a sentence. They'll see this.",
+  "appealsNoteHint": "You can decide once you've said why, in a sentence. They'll read it.",
   "@appealsNoteHint": {
-    "description": "Hint for the resolution note, which the participant sees."
-  },
-  "appealsSaved": "Appeal decided.",
-  "@appealsSaved": {
-    "description": "Confirms an appeal decision."
+    "description": "Under the answer to an appeal. Accept and Reject are off until something is written, and the person who appealed reads it."
   },
   "appealsSaveFailed": "We couldn't save that. Try again.",
   "@appealsSaveFailed": {
     "description": "Shown when an appeal decision fails."
+  },
+  "appealsAlreadyDecided": "That appeal was already decided, so your answer wasn't saved.",
+  "@appealsAlreadyDecided": {
+    "description": "Shown when an appeal was decided or withdrawn before this decision arrived. The appeal itself may have left the list."
+  },
+  "appealsProofFailedTitle": "We couldn't load the proof",
+  "@appealsProofFailedTitle": {
+    "description": "Title of the error on an appeal card whose proof did not load."
+  },
+  "appealsCannotAccept": "You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.",
+  "@appealsCannotAccept": {
+    "description": "Shown on an appeal the reader isn't allowed to accept, before or after they try. Someone else may be allowed to, and a rejection is final."
+  },
+  "appealsRecordingUnavailable": "We can't open the recording right now, so your answer isn't saved. Try again in a few minutes.",
+  "@appealsRecordingUnavailable": {
+    "description": "Shown on an appeal after pressing Accept, when the server couldn't check the recording. If it turns out to be deleted, appealsCannotAccept takes its place."
+  },
+  "appealsReviewerCanAccept": "Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.",
+  "@appealsReviewerCanAccept": {
+    "description": "Shown instead of appealsCannotAccept to an action's creator when one of Verily's reviewers can still accept the appeal. Don't promise that a reviewer will look at it or that the reward is safe. A rejection is final."
   },
   "appTitle": "Verily",
   "@appTitle": {
@@ -5272,7 +6042,7 @@
   },
   "approveOpenApp": "Open the Verily app",
   "@approveOpenApp": {
-    "description": "Button that opens this request in the app on the same phone."
+    "description": "Button that opens this request or action in the app on the same phone."
   },
   "approveSignIn": "Sign in here instead",
   "@approveSignIn": {
@@ -5355,6 +6125,28 @@
   "approveOutdated": "The action changed since your agent prepared this",
   "@approveOutdated": {
     "description": "The action was edited after the agent read it."
+  },
+  "approveLookAgain": "This request did nothing. Ask your agent to look at the action again.",
+  "@approveLookAgain": {
+    "description": "Below approveOutdated. The agent may not be able to repeat the request, so it doesn't say that it can."
+  },
+  "approveRewardEnded": "The reward has ended",
+  "@approveRewardEnded": {
+    "description": "The request was to publish a draft with its reward."
+  },
+  "approveWithoutReward": "Nothing was published. Open the draft to publish it yourself without the reward, or to post a new action if it has closed.",
+  "@approveWithoutReward": {
+    "description": "Below approveRewardEnded. An agent can't do it."
+  },
+  "approveLockedAlready": "{total} is already locked in escrow",
+  "@approveLockedAlready": {
+    "description": "In the reward part of a change that publishes a draft whose reward was funded before. Confirming takes no more money.",
+    "placeholders": {
+      "total": {
+        "type": "String",
+        "example": "50 USDC"
+      }
+    }
   },
   "approveExpired": "This request has expired",
   "@approveExpired": {
@@ -6289,6 +7081,22 @@
   "@appLinkLoadFailedTitle": {
     "description": "A generic failure while loading a link request; can be retried."
   },
+  "appLinkUnavailableBody": "It can't link accounts at the moment. Nothing was shared.",
+  "@appLinkUnavailableBody": {
+    "description": "Under 'Slopper isn't available': the App was switched off after the page opened."
+  },
+  "appLinkUnavailableTitle": "This app isn't available",
+  "@appLinkUnavailableTitle": {
+    "description": "Title over appLinkUnavailableBody when the App was switched off before the page opened, so its name isn't known."
+  },
+  "appLinkChanged": "This app has a new name. Check it, then choose again.",
+  "@appLinkChanged": {
+    "description": "Shown above the choice to link an App when the App was renamed while the page was open. The new name is on screen."
+  },
+  "appLinkRateLimitedTitle": "Too many tries for now",
+  "@appLinkRateLimitedTitle": {
+    "description": "The person asked the same App for a link many times in an hour."
+  },
   "appLinkRateLimitedBody": "You've tried to link with {app} many times. Try again later.",
   "@appLinkRateLimitedBody": {
     "description": "Too many link attempts.",
@@ -6504,13 +7312,17 @@
   "@editorQuickCheckPhotoFrames": {
     "description": "Shown instead of the matching-moments slider for a photo."
   },
-  "editorQuickCheckNote": "People see live guidance while they capture. Verily checks the proof again itself before it counts.",
+  "editorQuickCheckNote": "Verily checks the proof once it's sent, so nothing guides people while they capture.",
   "@editorQuickCheckNote": {
-    "description": "Note in the quick-check settings: the phone's result never decides."
+    "description": "Note in the quick-check settings: the check runs on the server, after capture."
   },
   "editorQuickCheckPromptHelp": "Optional with a quick check. Add details if the proof needs to show more than the selected match.",
   "@editorQuickCheckPromptHelp": {
     "description": "Helper under the verification prompt when a quick check is set."
+  },
+  "editorQuickCheckSeen": "People see what this checks for, so don't pick the answer to a riddle.",
+  "@editorQuickCheckSeen": {
+    "description": "Help under the quick check's choices in the action editor. The step names the gesture, thing or sound to everyone who opens the action."
   },
   "editorQuickCheckSpokenHelp": "A quick check can't hear words, so with the word on, Verily's other checks or a person decide.",
   "@editorQuickCheckSpokenHelp": {
@@ -7026,9 +7838,9 @@
   "@appsSecretWarning": {
     "description": "Warning that a signing secret is shown once."
   },
-  "appsSecretOverlap": "Calls are signed with both this secret and the previous one until {date}, so you can switch over without missing any.",
+  "appsSecretOverlap": "The previous one also signs until {date}.",
   "@appsSecretOverlap": {
-    "description": "After a rotation, until when the previous secret keeps signing.",
+    "description": "Under appsSecretVersion after a rotation, until when the previous secret keeps signing.",
     "placeholders": {
       "date": {
         "type": "String"
@@ -7088,6 +7900,48 @@
   "@appsWebhooksUnavailable": {
     "description": "The server has no webhook signing configured."
   },
+  "appsTestSend": "Send a test",
+  "@appsTestSend": {
+    "description": "Button that sends one test event to an App's saved webhook address."
+  },
+  "appsTestWaiting": "Waiting for your server's answer…",
+  "@appsTestWaiting": {
+    "description": "A test event was sent, and its result isn't known yet."
+  },
+  "appsTestDelivered": "It works. Your server answered HTTP {code}.",
+  "@appsTestDelivered": {
+    "description": "The App's server accepted a test event.",
+    "placeholders": {
+      "code": {
+        "type": "int"
+      }
+    }
+  },
+  "appsTestRefused": "Your server answered HTTP {code}. Verily needs an answer from 200 to 299.",
+  "@appsTestRefused": {
+    "description": "The App's server answered a test event with a status that doesn't count as received.",
+    "placeholders": {
+      "code": {
+        "type": "int"
+      }
+    }
+  },
+  "appsTestLate": "This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”.",
+  "@appsTestLate": {
+    "description": "No result of a test event after about 30 seconds."
+  },
+  "appsTestUnsaved": "Save your changes first. A test goes to the saved address.",
+  "@appsTestUnsaved": {
+    "description": "Why the test button is off while the webhook address has an unsaved change."
+  },
+  "appsTestLimit": "You've sent 10 tests in 10 minutes. Try again in a few minutes.",
+  "@appsTestLimit": {
+    "description": "An App gets no more test events for now."
+  },
+  "appsTestHeld": "We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.",
+  "@appsTestHeld": {
+    "description": "An App that is stopped for safety, during a review or for good, can't get a test event. The page behind hubAppealsOpen shows safetyState."
+  },
   "appsWebhookOptional": "Optional. You can add it later.",
   "@appsWebhookOptional": {
     "description": "Under the webhook address when registering an App."
@@ -7116,6 +7970,10 @@
   "appsSecretRotate": "Rotate secret",
   "@appsSecretRotate": {
     "description": "Issues a new signing secret, replacing the current one."
+  },
+  "appsSecretChanged": "This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it.",
+  "@appsSecretChanged": {
+    "description": "The owner asked for a new signing secret on a page that showed an older one, or none."
   },
   "appsSecretIssue": "Issue secret",
   "@appsSecretIssue": {
@@ -7208,6 +8066,31 @@
         "type": "String"
       }
     }
+  },
+  "appsLinkBody": "People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return.",
+  "@appsLinkBody": {
+    "description": "Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is."
+  },
+  "appsLinkLabel": "Link address",
+  "@appsLinkLabel": {
+    "description": "Label above the finished address that people open to link the App."
+  },
+  "appsLinkCopy": "Copy link address",
+  "@appsLinkCopy": {
+    "description": "Button that copies the finished address that people open to link the App."
+  },
+  "appsLinkCopyFor": "Copy link address for {uri}",
+  "@appsLinkCopyFor": {
+    "description": "Accessible label of the button Copy link address. uri is the redirect URI that people return to. It starts with that button's words.",
+    "placeholders": {
+      "uri": {
+        "type": "String"
+      }
+    }
+  },
+  "appsLinkUnusable": "People can't link with this address. Use one like https://example.com/verily or com.example.app://verily.",
+  "@appsLinkUnusable": {
+    "description": "Shown under a redirect URI that Verily keeps but never sends people back to after linking, for example because phones don't open it."
   },
   "appsRateLimited": "That's a lot of requests in a short time. Wait a little, then try again.",
   "@appsRateLimited": {
@@ -7319,6 +8202,10 @@
   "@appsEventRequestCompleted": {
     "description": "Webhook event: a Verify with Verily request finished."
   },
+  "appsEventTest": "Test call",
+  "@appsEventTest": {
+    "description": "Name of a webhook event that the App's owner sent as a test."
+  },
   "appsEventOther": "Webhook event",
   "@appsEventOther": {
     "description": "A webhook event of a type this version does not name."
@@ -7358,6 +8245,14 @@
   "appsDeliveryNoSecret": "There was no signing secret to sign the call with.",
   "@appsDeliveryNoSecret": {
     "description": "A call was due but the App had no signing secret."
+  },
+  "appsDeliveryUnavailable": "Webhooks aren't available right now. This isn't a problem with your server.",
+  "@appsDeliveryUnavailable": {
+    "description": "A webhook call wasn't sent because of a problem at Verily."
+  },
+  "appsDeliveryWithheld": "Verily held this event back. This isn't a problem with your server.",
+  "@appsDeliveryWithheld": {
+    "description": "Verily chose not to send a webhook event, for example because the App may no longer receive it. It never says why."
   },
   "appsDeliveryRefused": "Your server answered HTTP {code}.",
   "@appsDeliveryRefused": {
@@ -7539,6 +8434,18 @@
   "@proofReasonPhoneClock": {
     "description": "Public reason phone_clock."
   },
+  "proofReasonWrongPlace": "Your phone put you outside this action's area.",
+  "@proofReasonWrongPlace": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
+  "proofReasonLocationUnclear": "Your location wasn't clear enough to check.",
+  "@proofReasonLocationUnclear": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
+  "proofReasonClockWrong": "Your phone's clock didn't match the time.",
+  "@proofReasonClockWrong": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
   "proofReasonRecordingLength": "The recording was too short or too long for this action.",
   "@proofReasonRecordingLength": {
     "description": "Public reason recording_length."
@@ -7551,19 +8458,19 @@
   "@proofReasonChallengeWordTooEarly": {
     "description": "Public reason challenge_word_too_early."
   },
-  "proofReasonChallengeWordNotHeard": "We couldn't hear your word. Say it clearly and record again.",
+  "proofReasonChallengeWordNotHeard": "We couldn't hear the word you were asked to say.",
   "@proofReasonChallengeWordNotHeard": {
     "description": "Public reason challenge_word_not_heard."
   },
-  "proofReasonCodeNotMatched": "That code isn't this place's code. Scan the one shown here.",
+  "proofReasonCodeNotMatched": "That code wasn't this place's code.",
   "@proofReasonCodeNotMatched": {
     "description": "Public reason code_not_matched."
   },
-  "proofReasonMotionNotMatched": "The movement didn't match what this action asks for. Try again.",
+  "proofReasonMotionNotMatched": "The movement didn't match what this action asks for.",
   "@proofReasonMotionNotMatched": {
     "description": "Public reason motion_not_matched."
   },
-  "proofReasonCaptureNotVerified": "Your phone couldn't vouch for this capture. Record it again in Verily.",
+  "proofReasonCaptureNotVerified": "Your phone couldn't vouch for this capture.",
   "@proofReasonCaptureNotVerified": {
     "description": "Public reason capture_not_verified."
   },

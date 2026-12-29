@@ -10,6 +10,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+pub use verily_shared::motion::MotionRule;
 
 /// Which catalogue a person is browsing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -30,6 +31,11 @@ impl ActionFilter {
 		Self::All
 	}
 }
+
+/// The most actions one catalogue read answers with.
+pub const CATALOGUE_PAGE: usize = 50;
+/// How far a Nearby search looks from the middle of its cell.
+pub const NEARBY_METERS: f64 = 25_000.0;
 
 /// A fixed 0.005° grid, about 560 m north to south. The same grid is used
 /// before sending a Nearby search and before publishing a place on the map.
@@ -80,7 +86,25 @@ pub struct ActionCard {
 	/// Radius in metres. Zero means the action is not tied to a circle on a map.
 	pub radius_meters: i64,
 	pub proof_count: i64,
+	/// What one completion pays, or empty while nobody can earn it, or the
+	/// signed-in person can't because they already won the most they can.
 	pub reward_label: String,
+	/// Each kind of proof it asks for, once, in capture order. Older answers
+	/// have only the count.
+	#[serde(default)]
+	pub proofs: Vec<CardProof>,
+	/// How far the signed-in person's own attempt in this period got.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mine: Option<AttemptStatus>,
+}
+
+/// One kind of proof on a catalogue card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardProof {
+	pub kind: ProofKind,
+	/// A video whose repetitions are counted.
+	#[serde(default)]
+	pub counts_reps: bool,
 }
 
 /// A live action opened from the catalogue.
@@ -121,6 +145,24 @@ pub struct ActionDetail {
 	/// How it's going. Only its creator gets this, once it's published.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub uptake: Option<ActionUptake>,
+	/// How often one person can win the reward on offer, and how often this one
+	/// has.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub win_limit: Option<WinLimit>,
+	/// The signed-in person's own attempt in this period, once they started.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mine: Option<AttemptRow>,
+	/// RFC 3339 instant from which they can do it again, after today's attempt
+	/// at a daily action.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub again_at: Option<String>,
+}
+
+/// How often one person can win a reward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WinLimit {
+	pub won: i64,
+	pub most: i64,
 }
 
 /// How an action is going, for its creator and nobody else. Counts only: never
@@ -167,8 +209,8 @@ pub enum ActionAvailability {
 	Full,
 	Paused,
 	Completed,
-	/// Verily is reviewing it for safety. Only its creator is told: for
-	/// everyone else it isn't found.
+	/// Verily has hidden it for safety, during a review or for good. Only its
+	/// creator is told: for everyone else it isn't found.
 	Held,
 	/// The App that confirms it is turned off, or can't be asked.
 	AppUnavailable,
@@ -183,9 +225,31 @@ pub struct ProofNeed {
 	/// Fresh capture. The screen opens the shell plugin and never a library.
 	pub live: bool,
 	/// What the creator asks people to do for it, in the creator's words.
-	/// Never what the proof is checked against.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub instructions: Option<String>,
+	/// The server has this proof for the person's current attempt.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub sent: bool,
+	/// The movement a video counts, by its camelCase name. Older clients skip
+	/// a movement they don't know.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub movement_kind: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub target_repetitions: Option<u32>,
+	/// How the phone itself has to move.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub motion: Option<PhoneMotion>,
+	/// What a quick check looks or listens for. People have to know, because
+	/// proof without it is refused.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub quick_check: Option<QuickCheckFor>,
+}
+
+/// What a quick check looks or listens for, without how it decides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QuickCheckFor {
+	pub task: QuickTask,
+	pub label: String,
 }
 
 /// Kinds of proof an action can ask for.
@@ -228,6 +292,76 @@ pub struct AttemptRow {
 	/// Server-owned eligibility and the outcome of any existing appeal.
 	#[serde(default)]
 	pub appeal: AppealStatus,
+	/// When a refusal without an appeal stops being open to one, as an RFC 3339
+	/// instant. It may have passed.
+	#[serde(default)]
+	pub appeal_until: Option<String>,
+	/// Whether the recording that an open appeal is about is deleted by now, so
+	/// that nobody can accept the appeal any more.
+	#[serde(default)]
+	pub appeal_proof_gone: bool,
+	/// What the person who decided the appeal wrote. It's someone else's text for
+	/// this one participant, so it never goes to an agent or a partner App.
+	#[serde(default)]
+	pub appeal_answer: Option<String>,
+	/// The action, unless it has no page, as one that a partner App asked for.
+	#[serde(default)]
+	pub action_id: Option<String>,
+	/// When it began, as an RFC 3339 instant.
+	#[serde(default)]
+	pub started_at: Option<String>,
+	/// Why the proof wasn't accepted, or waits for a person.
+	#[serde(default)]
+	pub reason: Option<ProofReason>,
+	/// Why a verified attempt at a rewarded action won nothing.
+	#[serde(default)]
+	pub no_reward: Option<NoReward>,
+	/// Whether more proof can still be sent. Start on the action's page then
+	/// leads back to this attempt, unless an App asked for it.
+	#[serde(default)]
+	pub can_continue: bool,
+}
+
+/// Why an attempt's proof wasn't accepted, or waits for a person. What a
+/// verifier found stays on the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofReason {
+	/// The proof doesn't show what the action asks for.
+	NotShown,
+	RecordingLength,
+	/// The word to say while recording was missing, early, or not heard.
+	WordNotHeard,
+	OutsideArea,
+	/// The phone's location was too rough or too old.
+	LocationUnclear,
+	PhoneClock,
+	WrongCode,
+	MovementNotMatched,
+	/// The phone couldn't vouch for the capture.
+	CaptureNotVerified,
+	AppNotConfirmed,
+	AppNoAnswer,
+	/// It passed, and the reward is large enough for a person to look first.
+	PayoutReview,
+	/// A reason that this build of the app doesn't know.
+	#[serde(other)]
+	Other,
+}
+
+/// Why verified proof won no payout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NoReward {
+	/// Others took every payout.
+	AllTaken,
+	/// This account has won as often as the action allows.
+	AccountLimit,
+	/// The reward ended before the proof arrived.
+	Ended,
+	/// A reason that this build of the app doesn't know.
+	#[serde(other)]
+	Other,
 }
 
 /// An attempt's appeal, as the server permits it. Missing data fails closed.
@@ -297,6 +431,13 @@ pub struct PayoutRow {
 	pub action_title: String,
 	pub amount_label: String,
 	pub status: PayoutStatus,
+	/// The attempt that won it.
+	#[serde(default)]
+	pub attempt_id: Option<String>,
+	/// Until when a payout that waits for a wallet can still be sent, as an RFC
+	/// 3339 instant. Nothing for any other payout.
+	#[serde(default)]
+	pub link_wallet_by: Option<String>,
 }
 
 /// Payout state. The screen never invents a successful release.
@@ -309,6 +450,14 @@ pub enum PayoutStatus {
 	HeldForReview,
 	Failed,
 	Expired,
+}
+
+/// The name other people see on the actions someone posts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreatorName {
+	pub name: String,
+	/// It's the one an account starts with, so they never chose it.
+	pub placeholder: bool,
 }
 
 /// Whether a payout destination is linked. No address, key, or signature.
@@ -340,6 +489,17 @@ pub struct ReviewRow {
 	pub kind: ProofKind,
 	/// Server-owned reason key, shown with a translated sentence.
 	pub reason: String,
+	/// The attempt is verified already, and its large payout waits for a
+	/// reviewer. The proof can be accepted, which sends it, but not rejected.
+	#[serde(default)]
+	pub accept_only: bool,
+	/// When the server got this proof, as an RFC 3339 instant.
+	#[serde(default)]
+	pub submitted_at: Option<String>,
+	/// What the attempt is paid, or would win when it verifies now, such as
+	/// `2.5 USDC`.
+	#[serde(default)]
+	pub pays: Option<String>,
 	/// What Verily measured. Without a recording to open, this is all a
 	/// reviewer has to decide by.
 	#[serde(default)]
@@ -372,6 +532,12 @@ pub enum ProofMeasurement {
 		radius_meters: u32,
 		/// How exact the phone said its position was.
 		accuracy_meters: u32,
+	},
+	/// The code at the place was right, and can't be used again.
+	VenueCode,
+	/// What the App answered.
+	App {
+		confirmed: bool,
 	},
 	/// Turns, shakes or tosses that Verily counted in the sensor trace.
 	Repetitions {
@@ -414,6 +580,17 @@ pub struct DraftRow {
 	pub live: bool,
 	#[serde(default)]
 	pub paused: bool,
+	/// Where the action stands by itself, whatever became of an App that
+	/// confirms it. Older answers don't have it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub availability: Option<ActionAvailability>,
+	/// A draft that has closed and can't get a later date, because its reward was
+	/// funded. Only a new action can take its place. Older answers don't have it.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub closed_for_good: bool,
+	/// When it opens or opened, if it has a date for that.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub opens_at_unix: Option<i64>,
 	/// How it's going, in the creator's list. A draft has nothing to say.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub uptake: Option<ActionUptake>,
@@ -597,13 +774,18 @@ pub struct DraftSchedule {
 	pub recurrence: DraftRecurrence,
 	pub time_zone: String,
 	pub opens_at: Option<String>,
+	/// With a reward, use the date in `expires_at`. The action goes on unpaid
+	/// after the reward ends if this is later or missing.
 	pub closes_at: Option<String>,
+	/// With a reward, use `max_payouts`. The action goes on unpaid after the
+	/// last payout if this is higher or missing.
 	pub max_verified_completions: Option<i64>,
 	pub max_payouts: i64,
 	pub max_wins_per_account: i64,
 	/// Required when the creator specifies a reward.
 	pub expires_at: Option<String>,
 	pub refund_delay_days: i64,
+	/// Verily reports this. Leave it out: funding the reward is what sets it.
 	#[serde(default)]
 	pub funding: DraftFunding,
 }
@@ -742,6 +924,15 @@ impl DraftInput {
 		// A status or a revision would be signed without being shown. The first
 		// does nothing, and an edit names the second beside its draft.
 		self.status.is_draft() && self.revision.is_none() && scheduled && proved && judged && aimed
+	}
+
+	/// Whether it says that its reward is funded or being funded. Only the
+	/// server knows that, so nobody can propose it.
+	#[must_use]
+	pub fn claims_funding(&self) -> bool {
+		self.schedule
+			.as_ref()
+			.is_some_and(|schedule| schedule.funding != DraftFunding::Editable)
 	}
 
 	/// The App that confirms the proof, when one does.
@@ -895,9 +1086,24 @@ impl AgentChange {
 			_ => true,
 		};
 		says_what_it_replaces
-			&& self.draft().is_none_or(|draft| {
-				draft.is_complete() && (draft.app_id().is_none() || named(self.app_name()))
-			})
+			&& self.has_every_term()
+			&& self
+				.draft()
+				.is_none_or(|draft| draft.app_id().is_none() || named(self.app_name()))
+	}
+
+	/// The part of [`is_complete`](Self::is_complete) that is up to the agent.
+	/// The names are the server's to fill in.
+	#[must_use]
+	pub fn has_every_term(&self) -> bool {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } => {
+				draft.is_complete() && !draft.claims_funding()
+			}
+			// The server read this one, and says how far its funding is.
+			Self::Publish { draft, .. } => draft.is_complete(),
+			Self::Pause { .. } | Self::Resume { .. } => true,
+		}
 	}
 
 	/// Whether confirming it can put the action in front of other people.
@@ -961,6 +1167,11 @@ pub struct AgentRequestView {
 	/// What confirming it did, with the same exception.
 	#[serde(default, deserialize_with = "if_known")]
 	pub outcome: Option<AgentRequestOutcome>,
+	/// Whether it is outdated because the draft's reward has ended, and the
+	/// person can still publish the draft without one, unless it has closed. A
+	/// list leaves it out.
+	#[serde(default)]
+	pub reward_ended: bool,
 	pub created_at_unix: i64,
 	pub expires_at_unix: i64,
 }
@@ -1064,7 +1275,7 @@ impl PhoneMotion {
 
 /// The capture window `beginCapture` returns. `challenge` binds the signature.
 /// The screen shows `spoken_word` and does not show `challenge`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureWindow {
 	pub attempt_id: String,
 	pub requirement_id: String,
@@ -1077,6 +1288,12 @@ pub struct CaptureWindow {
 	/// Recording time including sampling margin, bounded by the stored rule.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub motion_duration_ms: Option<u32>,
+	/// What the movement is measured against, so that the phone can tell
+	/// someone to try again before it sends one that can't count. The server
+	/// measures it again.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(with = "Option<serde_json::Value>")]
+	pub motion_rule: Option<MotionRule>,
 	/// Stored movement's camelCase name for live video coaching. Older
 	/// clients can still record when they don't recognize the movement.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1157,6 +1374,12 @@ pub struct AttemptOutcome {
 	/// The first missing required proof while collecting. Capture still needs a new window.
 	#[serde(default)]
 	pub next_requirement_id: Option<String>,
+	/// As in [`AttemptRow`].
+	#[serde(default)]
+	pub reason: Option<ProofReason>,
+	/// As in [`AttemptRow`].
+	#[serde(default)]
+	pub no_reward: Option<NoReward>,
 }
 
 /// A review decision the server stored.
@@ -1265,7 +1488,8 @@ pub enum RewardEscrowStage {
 	/// Nothing is locked: the action has no reward, or one that still waits for
 	/// its funding.
 	NotFunded,
-	/// People can still earn it. `end_reward_early` is possible.
+	/// It hasn't ended, so people can still earn it, and `end_reward_early` is
+	/// possible. For a mismatch, `end_mismatched_escrow` is.
 	Running,
 	/// The reward ended here, and the escrow has not: the creator's wallet has
 	/// not signed that. `end_reward_early` returns the transaction again.
@@ -1301,6 +1525,20 @@ pub struct RewardEscrowView {
 	pub returnable_from_unix: Option<i64>,
 	/// The wallet that funded the escrow. Only it can end or close it.
 	pub creator_wallet: Option<String>,
+	/// Set when the escrow can't fund the reward, so nobody earns anything from
+	/// it. The draft waits until the money is out of it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mismatch: Option<RewardEscrowMismatch>,
+}
+
+/// What the draft can't say about an escrow that doesn't match it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardEscrowMismatch {
+	/// It holds another token than the reward pays, which Verily can't name. The
+	/// amounts then have no label.
+	pub other_token: bool,
+	/// Days from the escrow's end until the money can be taken back.
+	pub refund_delay_days: i64,
 }
 
 /// Chain funding parameters returned for wallet signing.
@@ -1329,6 +1567,96 @@ pub struct AppealItem {
 	pub reason: String,
 	pub status: AppealStatus,
 	pub resolution_note: Option<String>,
+	/// Whether accepting it is known to be refused, so that all the caller can do
+	/// is reject it. Only said of an appeal that waits for their answer, where
+	/// accepting can still be refused for a reason found later.
+	#[serde(default)]
+	pub accept_blocked: bool,
+	/// Whether one of Verily's reviewers could still accept it, so that a
+	/// rejection would end more than the caller's own part. Only said beside
+	/// `accept_blocked`. An older server says nothing, which reads as no.
+	#[serde(default)]
+	pub reviewer_can_accept: bool,
+	/// When it was sent. Only said of an appeal that waits for the caller's
+	/// answer, like everything below, and never by an older server.
+	#[serde(default)]
+	pub sent_at_unix: Option<i64>,
+	/// Until when the refused photo or recording is kept for whoever decides.
+	/// Nothing when there is none, or when it's deleted already.
+	#[serde(default)]
+	pub proof_until_unix: Option<i64>,
+	/// What accepting it would pay from the action's reward, such as `2 USDC`.
+	/// Nothing when it wouldn't pay now, or when the server can't be sure.
+	#[serde(default)]
+	pub reward_label: Option<String>,
+	/// Whether there are more after this one than the answer holds. Only said
+	/// of the last one in it, whose id asks for the rest.
+	#[serde(default)]
+	pub more_follow: bool,
+}
+
+/// A rejected proof that an appeal is about, for whoever decides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppealProof {
+	pub id: String,
+	pub kind: ProofKind,
+	pub requirement: String,
+	/// What the proof had to show.
+	pub instructions: String,
+	/// The word the person was asked to say in this recording.
+	#[serde(default)]
+	pub spoken_word: Option<String>,
+	/// What Verily measured. A creator gets it for a recording only.
+	#[serde(default)]
+	pub measured: Option<ProofMeasurement>,
+	/// Short-lived version-pinned URL, minted for this one request.
+	#[serde(default)]
+	pub media_review_url: Option<String>,
+	/// Absolute expiry of the link in Unix milliseconds.
+	#[serde(default)]
+	pub media_expires_at_ms: Option<i64>,
+}
+
+impl std::fmt::Debug for AppealProof {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("AppealProof")
+			.field("id", &self.id)
+			.field("kind", &self.kind)
+			.finish_non_exhaustive()
+	}
+}
+
+/// Whether what the server says about a failure means that it can be over a
+/// moment later, so that reading again may help. The words are Verily's own for
+/// a part that is missing, and LeptosKit's for a database that didn't answer or
+/// that was too busy. LeptosKit sends its two without a code, so a test in
+/// `verily_backend` compares them with what the server really says.
+#[must_use]
+pub fn can_pass(said: &str) -> bool {
+	matches!(
+		said,
+		"backendUnavailable"
+			| "something went wrong; try again"
+			| "the server was too busy to finish this; try again"
+	)
+}
+
+/// The fewest characters a report or an appeal of a safety decision needs, so
+/// that there is something to act on.
+pub const MIN_SAFETY_TEXT_CHARS: usize = 10;
+/// The most characters a report may have.
+pub const MAX_REPORT_CHARS: usize = 1_000;
+/// The most characters an appeal of a safety decision may have.
+pub const MAX_SAFETY_APPEAL_CHARS: usize = 500;
+
+/// `text` without the space around it, when it has at most `most` characters
+/// and enough to act on.
+#[must_use]
+pub fn safety_text(text: &str, most: usize) -> Option<&str> {
+	let text = text.trim();
+	(MIN_SAFETY_TEXT_CHARS..=most)
+		.contains(&text.chars().count())
+		.then_some(text)
 }
 
 /// Why someone reported something. These are labels for a person to triage,
@@ -1406,13 +1734,35 @@ pub struct ModerationCaseRow {
 	/// Whether the caller may appeal this decision now.
 	#[serde(default)]
 	pub can_appeal: bool,
+	/// Whether the case is about the caller, or something of theirs. False for
+	/// a case they only reported, and always false for staff.
+	#[serde(default)]
+	pub owned: bool,
+	/// The name of what the case is about, for its owner only. Nothing when it
+	/// no longer exists.
+	#[serde(default)]
+	pub title: Option<String>,
 }
 
 /// One case as staff see it, with every step taken so far.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ModerationCaseDetail {
 	pub case: ModerationCaseRow,
+	/// What was reported, or nothing when it no longer exists.
+	#[serde(default)]
+	pub reported: Option<ReportedContent>,
+	/// Whether the caller made the decision that is being appealed, so that
+	/// someone else has to answer the appeal.
+	#[serde(default)]
+	pub decided_by_viewer: bool,
 	pub audit: Vec<ModerationAuditItem>,
+}
+
+/// What a report is about, in the words other people see. Untrusted text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReportedContent {
+	pub title: String,
+	pub text: Vec<String>,
 }
 
 /// One recorded step in a moderation case.
@@ -1424,6 +1774,20 @@ pub struct ModerationAuditItem {
 	pub created_at_unix: i64,
 }
 
+/// What an App's signing secret can do now, and so what its owner can do about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningSecretState {
+	/// It signs calls, and its owner can rotate it.
+	Signs,
+	/// The App never had one, and its owner can issue the first.
+	NotIssued,
+	/// Nothing can sign for the App now, and its owner can't change that. A
+	/// state that this build of the app doesn't know offers nothing either.
+	#[serde(other)]
+	Unavailable,
+}
+
 /// Partner integration app owned by a creator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerilyAppRow {
@@ -1431,6 +1795,21 @@ pub struct VerilyAppRow {
 	pub name: String,
 	pub slug: String,
 	pub webhook_url: Option<String>,
+	/// Whether it has a secret, even one that can't sign now. Only an app from
+	/// before [`Self::signing_secret_state`] goes by this. An older server
+	/// doesn't say, and can't test a webhook.
+	#[serde(default)]
+	pub webhook_signed: bool,
+	/// What that secret can do. An older server doesn't say.
+	#[serde(default)]
+	pub signing_secret_state: Option<SigningSecretState>,
+	/// The version of that secret. Each rotation adds one, and a secret from
+	/// before there were versions is zero. An older server doesn't say.
+	#[serde(default)]
+	pub signing_secret_version: Option<i64>,
+	/// Until when the secret before it signs too, while it does.
+	#[serde(default)]
+	pub previous_secret_until_unix: Option<i64>,
 	pub active: bool,
 	pub key_prefix: String,
 	#[serde(default)]
@@ -1444,6 +1823,17 @@ pub struct VerilyAppKey {
 	pub id: String,
 	pub prefix: String,
 	pub revoked: bool,
+	/// When it was made. An older server doesn't say, and then it doesn't know
+	/// of a last use either.
+	#[serde(default)]
+	pub created_at_unix: Option<i64>,
+	/// When it last authenticated a request, to about a minute. `None` if no
+	/// use is recorded, which says nothing about the time before Verily kept it.
+	#[serde(default)]
+	pub last_used_at_unix: Option<i64>,
+	/// When it was revoked by itself. Revoking its App leaves this empty.
+	#[serde(default)]
+	pub revoked_at_unix: Option<i64>,
 }
 
 /// Created partner app with one-time API key and webhook HMAC secret.
@@ -1499,6 +1889,44 @@ pub struct VerilyAppDeliveryRow {
 	pub status: String,
 	pub attempts: i64,
 	pub last_status_code: Option<i64>,
+	/// A code for why the last call got no answer, or why Verily made none. The
+	/// status code speaks for an answer. An older server doesn't say.
+	#[serde(default)]
+	pub failure: Option<String>,
+	/// When it was first due. An older server doesn't say.
+	#[serde(default)]
+	pub created_at_unix: Option<i64>,
+}
+
+/// What became of one event that an App sent to confirm someone. It never says
+/// whom the event was about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerilyAppConfirmation {
+	pub id: String,
+	/// The event's id, as the App sent it.
+	pub event_id: String,
+	pub accepted: bool,
+	/// The code that the App's server got. A newer server may send one that this
+	/// build doesn't know. `None` for a refusal from before there were codes.
+	pub code: Option<String>,
+	/// The action that an accepted event counted for. A refused event doesn't
+	/// keep its action.
+	pub action_title: Option<String>,
+	pub received_at_unix: i64,
+}
+
+/// One of a creator's own actions that their App confirms.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerilyAppAction {
+	pub id: String,
+	/// The App's server and Verily name the action by this.
+	pub action_key: String,
+	pub title: String,
+	/// Where the action stands by itself, whatever became of the App.
+	pub availability: ActionAvailability,
+	/// When it opens or opened, if it has a date for that.
+	pub opens_at_unix: Option<i64>,
+	pub mode: ConfirmationMode,
 }
 
 /// What a partner's request asks for.
@@ -1550,6 +1978,10 @@ pub struct VerificationRequestCapture {
 	/// The optional check-in, until it is sent. It comes first, because the
 	/// attempt can settle as soon as the proof is in.
 	pub place: Option<String>,
+	/// The check-in was sent from outside the place. The App will see that,
+	/// and the proof itself still counts.
+	#[serde(default)]
+	pub outside_place: bool,
 	pub proof: String,
 }
 
@@ -1608,6 +2040,9 @@ pub struct AppLinkView {
 	pub redirect_uri: String,
 	pub state: Option<String>,
 	pub session_id: String,
+	/// The App already knows this person, from an earlier link.
+	#[serde(default)]
+	pub already_linked: bool,
 }
 
 /// A single navigation. The address may contain a one-time code.
@@ -1625,6 +2060,63 @@ impl std::fmt::Debug for AppLinkRedirect {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_app_and_its_calls_are_read_from_an_older_server() {
+		let app: VerilyAppRow = serde_json::from_value(serde_json::json!({
+			"id":"one", "name":"Hiker", "slug":"hiker", "active":true, "key_prefix":"vly_",
+			"webhook_url":"https://hiker.example/verily", "keys":[], "redirect_uris":[]
+		}))
+		.unwrap();
+		// That server can't send a test, so nothing offers one.
+		assert!(!app.webhook_signed);
+		assert_eq!(app.signing_secret_state, None);
+		let call: VerilyAppDeliveryRow = serde_json::from_value(serde_json::json!({
+			"id":"one", "event_type":"attempt.verified", "status":"failed", "attempts":12,
+			"last_status_code":null
+		}))
+		.unwrap();
+		assert_eq!(call.failure, None);
+	}
+
+	#[test]
+	fn a_secret_in_a_newer_state_offers_nothing() {
+		for (sent, read) in [
+			("signs", SigningSecretState::Signs),
+			("not_issued", SigningSecretState::NotIssued),
+			("unavailable", SigningSecretState::Unavailable),
+			("a_state_of_tomorrow", SigningSecretState::Unavailable),
+		] {
+			let state: SigningSecretState = serde_json::from_value(sent.into()).unwrap();
+			assert_eq!(state, read, "{sent}");
+		}
+		let sent = serde_json::to_value(SigningSecretState::Unavailable).unwrap();
+		assert_eq!(sent, "unavailable");
+	}
+
+	#[test]
+	fn an_appeal_from_an_older_server_promises_no_reviewer() {
+		let mut appeal = serde_json::json!({
+			"id":"one", "attempt_id":"two", "action_title":"River", "reason":"Look again.",
+			"status":"pending", "resolution_note":null, "accept_blocked":true
+		});
+		let old: AppealItem = serde_json::from_value(appeal.clone()).unwrap();
+		assert!(old.accept_blocked && !old.reviewer_can_accept);
+		// It doesn't say when it was sent, what accepting it pays, or whether more
+		// follow either.
+		assert_eq!((old.sent_at_unix, old.proof_until_unix), (None, None));
+		assert_eq!(old.reward_label, None);
+		assert!(!old.more_follow);
+		appeal["reviewer_can_accept"] = serde_json::json!(true);
+		appeal["sent_at_unix"] = serde_json::json!(1);
+		appeal["proof_until_unix"] = serde_json::json!(2);
+		appeal["reward_label"] = serde_json::json!("2 USDC");
+		appeal["more_follow"] = serde_json::json!(true);
+		let new: AppealItem = serde_json::from_value(appeal.clone()).unwrap();
+		assert!(new.accept_blocked && new.reviewer_can_accept);
+		// An older app still reads the field it knows, and it stays true.
+		assert_eq!(serde_json::to_value(&new).unwrap(), appeal);
+	}
 
 	#[test]
 	fn an_older_build_still_reads_a_request_of_a_newer_kind() {
@@ -1689,17 +2181,30 @@ mod tests {
 	}
 
 	#[test]
-	fn an_older_row_has_no_uptake_or_escrow_and_a_missing_count_is_zero() {
+	fn an_older_row_says_nothing_it_does_not_know_and_a_missing_count_is_zero() {
 		let mut row = serde_json::json!({
 			"id": "river", "title": "River", "rewarded": false, "funded": false, "live": true
 		});
 		let old: DraftRow = serde_json::from_value(row.clone()).unwrap();
 		assert_eq!(old.uptake, None);
 		assert!(!old.has_escrow);
-		assert!(serde_json::to_value(&old).unwrap().get("uptake").is_none());
+		assert_eq!((old.availability, old.opens_at_unix), (None, None));
+		assert!(!old.closed_for_good);
+		let sent = serde_json::to_value(&old).unwrap();
+		for field in ["uptake", "availability", "closed_for_good", "opens_at_unix"] {
+			assert!(sent.get(field).is_none(), "{field}");
+		}
 
+		row["closed_for_good"] = serde_json::json!(true);
+		row["availability"] = serde_json::json!("not_yet_open");
+		row["opens_at_unix"] = serde_json::json!(1_798_318_800);
 		row["uptake"] = serde_json::json!({"people_started": 2, "later": true});
 		let new: DraftRow = serde_json::from_value(row).unwrap();
+		assert_eq!(
+			(new.availability, new.opens_at_unix),
+			(Some(ActionAvailability::NotYetOpen), Some(1_798_318_800))
+		);
+		assert!(new.closed_for_good);
 		assert_eq!(
 			new.uptake,
 			Some(ActionUptake {
@@ -1787,6 +2292,18 @@ mod tests {
 		}))
 		.unwrap();
 		assert_eq!(row.appeal, AppealStatus::Unavailable);
+	}
+
+	#[test]
+	fn a_report_or_an_appeal_needs_enough_words_and_not_too_many() {
+		assert_eq!(safety_text("  0123456789\n", 500), Some("0123456789"));
+		assert_eq!(safety_text("  012345678  ", 500), None);
+		let most = "é".repeat(MAX_SAFETY_APPEAL_CHARS);
+		assert_eq!(safety_text(&most, MAX_SAFETY_APPEAL_CHARS), Some(&*most));
+		assert_eq!(
+			safety_text(&format!("{most}é"), MAX_SAFETY_APPEAL_CHARS),
+			None
+		);
 	}
 
 	#[test]

@@ -202,6 +202,7 @@ fn as_is(_: &mut Value) {}
 fn scored(scores: &[f32]) -> LocalCheckReplay {
 	LocalCheckReplay::Scored {
 		scores: scores.to_vec(),
+		missing: 0,
 		length: Some(Duration::from_secs(10)),
 	}
 }
@@ -356,6 +357,29 @@ async fn a_match_alone_never_covers_what_the_creator_described() {
 	}
 }
 
+/// The rule asks for two. The one that is missing could have been the second.
+#[tokio::test]
+async fn a_video_with_too_few_frames_to_tell_waits_for_a_person() {
+	let replay = LocalCheckReplay::Scored {
+		scores: vec![0.9, 0.1],
+		missing: 1,
+		length: Some(Duration::from_secs(10)),
+	};
+	let scene = Scene::checked(replay, as_is).await;
+	assert_eq!(
+		scene.decision().await,
+		decided(
+			"mediapipe-local-check",
+			"mp_replay_unavailable",
+			"manual_review"
+		)
+	);
+	assert_eq!(scene.status().await, AttemptStatus::PendingReview);
+	let votes = scene.votes().await;
+	assert_eq!(votes[0].verdict, "failed");
+	assert_eq!(votes[0].error_code.as_deref(), Some("mp_frames_missing"));
+}
+
 #[tokio::test]
 async fn a_match_in_a_recording_of_the_wrong_length_waits_for_a_person() {
 	for (millis, reason, status) in [
@@ -365,6 +389,7 @@ async fn a_match_in_a_recording_of_the_wrong_length_waits_for_a_person() {
 	] {
 		let replay = LocalCheckReplay::Scored {
 			scores: vec![0.9, 0.9],
+			missing: 0,
 			length: Some(Duration::from_millis(millis)),
 		};
 		let scene = Scene::checked(replay, |rule| {

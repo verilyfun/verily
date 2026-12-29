@@ -10,6 +10,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -17,14 +18,26 @@ use std::sync::PoisonError;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationHandle;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryData;
 use leptoskit::query::QueryError;
+use leptoskit::query::QueryHandle;
+use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::QueryOptions;
+use leptoskit::query::QueryScope;
+use leptoskit::query::RefetchOn;
+use leptoskit::query::ScopeLike;
 use leptoskit::query::use_mutation_in;
+use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Owner;
 use leptoskit::reactive::use_context;
+use leptoskit::rpc::FnError;
+use leptoskit::rpc::Operation;
+use leptoskit::rpc::client::Args;
 
 /// Values that live as long as the app, by key.
 #[derive(Clone, Default)]
@@ -71,41 +84,78 @@ impl Store {
 		*value
 	}
 
-	/// The keys of every signal that holds exactly `wanted` right now.
-	fn keys_holding<T>(&self, wanted: &T) -> Vec<String>
+	/// What the signal under `key` holds, if there is one.
+	pub(crate) fn held<T>(&self, key: &str) -> Option<T>
 	where
-		T: Clone + PartialEq + Send + Sync + 'static,
+		T: Clone + Send + Sync + 'static,
+	{
+		let values = self.0.values.lock().unwrap_or_else(PoisonError::into_inner);
+		values
+			.get(key)?
+			.downcast_ref::<RwSignal<T>>()?
+			.try_get_untracked()
+	}
+
+	/// The keys of the forms whose signal under `name` holds what's `wanted` right
+	/// now.
+	fn forms_where<T>(&self, name: &str, wanted: impl Fn(T) -> bool) -> Vec<String>
+	where
+		T: Clone + Send + Sync + 'static,
 	{
 		let values = self.0.values.lock().unwrap_or_else(PoisonError::into_inner);
 		values
 			.iter()
-			.filter(|(_, value)| {
-				value
-					.downcast_ref::<RwSignal<T>>()
-					.and_then(GetUntracked::try_get_untracked)
-					.is_some_and(|held| held == *wanted)
+			.filter_map(|(key, value)| {
+				let form = key.strip_suffix(name)?.strip_suffix('.')?;
+				let held = value.downcast_ref::<RwSignal<T>>()?.try_get_untracked()?;
+				(form.starts_with("editor.") && wanted(held)).then(|| form.to_owned())
 			})
-			.map(|(key, _)| key.clone())
 			.collect()
+	}
+
+	/// The keys of the forms that hold the draft `action_id`.
+	///
+	/// Each form keeps the id of its draft under `editor.….saved`. A form that
+	/// began as a new action has one too, once it was saved.
+	fn forms_holding(&self, action_id: &str) -> Vec<String> {
+		self.forms_where("saved", |id: Option<String>| {
+			id.as_deref() == Some(action_id)
+		})
+	}
+
+	/// The key of the new form that chose the id `action_id` for its draft.
+	pub(crate) fn form_making(&self, action_id: &str) -> Option<String> {
+		self.forms_where("new_id", |id: RwSignal<Option<String>>| {
+			id.try_get_untracked().flatten().as_deref() == Some(action_id)
+		})
+		.pop()
+	}
+
+	/// The key of the form that holds the draft `action_id`, if there is one.
+	///
+	/// There can be two: the draft was opened from the list before the form it
+	/// was made in heard that it's saved. Then `editor.<id>` stays the one, so
+	/// an open page never changes forms.
+	pub(crate) fn form_holding(&self, action_id: &str) -> Option<String> {
+		let own = format!("editor.{action_id}");
+		self.forms_holding(action_id)
+			.into_iter()
+			.max_by_key(|form| *form == own)
 	}
 
 	/// Forgets the forms that hold the draft `action_id`, so the next editor
 	/// starts from the server's copy instead of saving old text over it.
-	///
-	/// Each form keeps the id of its draft under `editor.….saved`. A form that
-	/// began as a new action has one too, once it was saved.
 	pub(crate) fn forget_draft(&self, action_id: &str) {
-		let forms: Vec<String> = self
-			.keys_holding(&Some(action_id.to_owned()))
-			.into_iter()
-			.filter(|key| key.starts_with("editor."))
-			.filter_map(|key| key.strip_suffix("saved").map(str::to_owned))
-			.collect();
+		let forms = self.forms_holding(action_id);
 		self.0
 			.values
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.retain(|key, _| !forms.iter().any(|form| key.starts_with(form)));
+			.retain(|key, _| {
+				!forms
+					.iter()
+					.any(|form| key.starts_with(&format!("{form}.")))
+			});
 	}
 }
 
@@ -144,14 +194,130 @@ where
 	remember(key, || use_mutation_in(client, scope)).get()
 }
 
+/// Whether asking again can't change what the server says. A question that isn't
+/// built with [`query_scope`] takes this as its `with_final_errors`.
+pub(crate) fn is_final(error: &FnError) -> bool {
+	match error {
+		FnError::Server(said) => !verily_api::can_pass(said),
+		FnError::Refused { .. } | FnError::Invalid(_) => true,
+		FnError::Network(_) | FnError::Decode(_) | FnError::Other(_) => false,
+	}
+}
+
+/// How the app asks the server for `Q`. Use this one and not LeptosKit's, which
+/// takes every error the server names for its last word. Nobody should have to
+/// press "Try again" because the database was away for a second, so this asks
+/// three more times about a failure that can pass. "Not found" still shows at
+/// once.
+///
+/// That is only safe for reading. A change may have been saved before the server
+/// failed, so a change is never sent again by itself.
+pub(crate) fn query_scope<Q>() -> QueryScope<Args<Q>, Q::Output, FnError>
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	leptoskit::rpc::client::query_scope::<Q>().with_final_errors(is_final)
+}
+
+/// Reads what `args` asks for, as [`query_scope`] does.
+#[track_caller]
+pub(crate) fn use_rpc_query<Q>(
+	args: impl Fn() -> Q + Send + Sync + 'static,
+) -> QueryHandle<Q::Output, FnError>
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	use_query(query_scope::<Q>(), move || Args::new(args()))
+}
+
+/// How a page reads `key` from the server.
+///
+/// Every answer draws the page again, and a page that is drawn asks for what is
+/// out of date. A failure doesn't change that, so the page would ask without
+/// end. It keeps the failure it got on this visit instead, and asks again when
+/// something changes. The next visit always asks after a failure, also when what
+/// is known is still fresh.
+///
+/// The screen has to remember what it knew on arrival. A row of a list can't, so
+/// that one uses [`row_options`].
+#[track_caller]
+pub(crate) fn visit_options<S>(scope: &S, key: &S::Key) -> QueryObserverOptions<S::Data, S::Error>
+where
+	S: ScopeLike,
+	S::Key: Hash,
+{
+	let known = use_query_client().get_query_state(scope, key);
+	// Counted, because someone can set their clock back during a visit.
+	let failures = known
+		.as_ref()
+		.map_or(0, |known| known.meta.error_update_count);
+	let before = remember_keyed(key, || failures).get_untracked();
+	asking(if known.is_none_or(|known| known.error.is_none()) {
+		RefetchOn::Stale
+	} else if failures == before {
+		RefetchOn::Always
+	} else {
+		RefetchOn::Never
+	})
+}
+
+/// Reads `request` from the server for a page, with [`visit_options`].
+#[track_caller]
+pub(crate) fn use_visit_query<Q>(request: Q) -> QueryHandle<Q::Output, FnError>
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	let scope = query_scope::<Q>();
+	let args = Args::new(request);
+	let options = visit_options(&scope, &args);
+	use_query_with(scope, move || args.clone(), options)
+}
+
+/// How a row of a list reads `key`, when it offers to try again after a failure.
+/// It leaves that to the person, for the reason in [`visit_options`].
+pub(crate) fn row_options<S>(scope: &S, key: &S::Key) -> QueryObserverOptions<S::Data, S::Error>
+where
+	S: ScopeLike,
+{
+	let known = use_query_client().get_query_state(scope, key);
+	asking(if known.is_none_or(|known| known.error.is_none()) {
+		RefetchOn::Stale
+	} else {
+		RefetchOn::Never
+	})
+}
+
+/// When to ask as the page or row is drawn.
+fn asking<T: QueryData, E: QueryError>(when: RefetchOn) -> QueryObserverOptions<T, E> {
+	// Each covers one case: nothing was ever read, and something was.
+	QueryObserverOptions::new()
+		.with_options(QueryOptions::new().with_retry_on_mount(when != RefetchOn::Never))
+		.with_refetch_on_mount(when)
+}
+
 #[cfg(test)]
 mod tests {
 	use leptoskit::prelude::Get;
 	use leptoskit::prelude::Set;
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
 	use leptoskit::reactive::provide_context;
 
 	use super::*;
+	use crate::handoff;
+	use crate::handoff::Device;
+	use crate::ops::AppProofStatus;
+	use crate::ops::CountWaitingAppeals;
+	use crate::ops::ListMyActions;
+	use crate::ops::ListMyApps;
+	use crate::ops::ListMyAttempts;
+	use crate::partner_test::assert_asks_once;
+	use crate::routes::AppDetail;
+	use crate::routes::Capture;
+	use crate::routes::Route;
 
 	#[test]
 	fn a_session_started_during_render_owns_its_signals_until_the_last_store_drops() {
@@ -197,6 +363,27 @@ mod tests {
 	}
 
 	#[test]
+	fn a_draft_stays_in_the_form_it_was_made_in_unless_it_has_one_of_its_own() {
+		let store = Store::default();
+		let hold = |form: &str, id: &str| {
+			store.signal(&format!("{form}.saved"), || Some(id.to_owned()));
+		};
+		hold("editor.new.0", "lake");
+		hold("editor.copy.river.1", "pond");
+		// The same id elsewhere is not a form.
+		hold("do", "oak");
+		let form = |id| store.form_holding(id);
+		assert_eq!(form("lake").as_deref(), Some("editor.new.0"));
+		assert_eq!(form("pond").as_deref(), Some("editor.copy.river.1"));
+		assert_eq!(form("oak"), None);
+
+		hold("editor.lake", "lake");
+		assert_eq!(form("lake").as_deref(), Some("editor.lake"));
+		store.forget_draft("lake");
+		assert_eq!(form("lake"), None);
+	}
+
+	#[test]
 	fn a_remembered_signal_survives_a_rebuild() {
 		let store = Store::default();
 		let first = Owner::new();
@@ -238,7 +425,7 @@ mod tests {
 	fn a_pending_mutation_stays_pending_after_render_cleanup() {
 		crate::test_runtime::install();
 		let store = Store::default();
-		let client = leptoskit::query::QueryClient::new();
+		let client = QueryClient::new();
 		let scope = MutationScope::new(|()| std::future::pending::<Result<(), ()>>());
 		let render = Owner::new();
 		let start = render.with(|| {
@@ -271,5 +458,172 @@ mod tests {
 			let _ = store.signal("shared", || 0_u8);
 			let _ = store.signal("shared", String::new);
 		});
+	}
+
+	/// A refusal calls these out of date, and then the connection is gone.
+	#[test]
+	fn a_page_asks_once_for_a_list_that_it_cannot_read() {
+		let app = AppDetail {
+			app: "first".into(),
+		};
+		assert_asks_once(Route::Create, |_| {}, ListMyActions {}, Vec::new());
+		assert_asks_once(Route::Me, |_| {}, ListMyAttempts {}, Vec::new());
+		assert_asks_once(Route::Create, |_| {}, CountWaitingAppeals {}, 1);
+		assert_asks_once(Route::Me, |_| {}, CountWaitingAppeals {}, 1);
+		assert_asks_once(Route::Apps, |_| {}, ListMyApps {}, Vec::new());
+		assert_asks_once(app.into(), |_| {}, ListMyApps {}, Vec::new());
+
+		// A browser can't capture, and says how the attempt goes on instead.
+		let _browser = handoff::on(Device::Browser);
+		let no_app = |client: &QueryClient| {
+			let proof = AppProofStatus {
+				attempt_id: "attempt".into(),
+				requirement_id: "photo".into(),
+			};
+			client.set_query_data(&query_scope::<AppProofStatus>(), proof.into(), None);
+		};
+		let capture = Capture {
+			attempt: "attempt".into(),
+			requirement: "photo".into(),
+		};
+		assert_asks_once(capture.into(), no_app, ListMyAttempts {}, Vec::new());
+	}
+
+	#[test]
+	fn only_a_failure_that_can_pass_is_asked_about_again() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::time::Duration;
+
+		let said = |words: &str| FnError::Server(words.into());
+		for (error, asks) in [
+			(said("backendUnavailable"), 4),
+			(said("something went wrong; try again"), 4),
+			(said("the server was too busy to finish this; try again"), 4),
+			(FnError::Network("offline".into()), 4),
+			(said("notFound"), 1),
+			(said("actionUnavailable"), 1),
+			(FnError::Invalid("invalidRequest".into()), 1),
+		] {
+			crate::test_runtime::set_clock(5_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let (count, answer) = (asked.clone(), error.clone());
+			let server = QueryScope::new(move |_: Args<ListMyAttempts>| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<<ListMyAttempts as Operation>::Output, _>(
+					answer.clone(),
+				))
+			})
+			.with_name("failing")
+			.with_options(query_scope::<ListMyAttempts>().options().clone());
+			let page = Owner::new();
+			let list = page.with(|| {
+				QueryClient::new().provide();
+				use_query(server, || Args::new(ListMyAttempts {}))
+			});
+			crate::test_runtime::advance(Duration::from_secs(60));
+			assert_eq!(asked.load(Ordering::SeqCst), asks, "{error}");
+			assert_eq!(list.error(), Some(error));
+		}
+	}
+
+	#[test]
+	fn a_failure_is_kept_for_the_visit_that_got_it() {
+		use leptoskit::query::QueryScope;
+		use leptoskit::remember::ScreenState;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		for loaded in [true, false] {
+			crate::test_runtime::set_clock(5_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = asked.clone();
+			let scope = QueryScope::new(move |_: u8| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<u8, _>("offline".to_owned()))
+			})
+			.with_name("failing")
+			.with_retry(false);
+			let client = QueryClient::new();
+			if loaded {
+				client.set_query_data(&scope, 1, 1);
+			}
+			// Draws the page once what it knows is out of date, and counts what it
+			// asks. A visit remembers what it knew on arrival.
+			let draw = |visit: &ScreenState| {
+				drop(client.invalidate_query(&scope, &1));
+				let page = Owner::new();
+				page.with(|| {
+					client.provide();
+					visit.provide();
+					visit.build(|| {
+						let options = visit_options(&scope, &1);
+						use_query_with(scope.clone(), || 1, options);
+					});
+				});
+				crate::test_runtime::settle();
+				page.cleanup();
+				asked.swap(0, Ordering::SeqCst)
+			};
+			let visit = ScreenState::new();
+			assert_eq!(draw(&visit), 1, "loaded: {loaded}");
+			assert_eq!(draw(&visit), 0, "loaded: {loaded}");
+			crate::test_runtime::set_clock(1_000_000);
+			assert_eq!(draw(&visit), 0, "loaded: {loaded}");
+			assert_eq!(draw(&ScreenState::new()), 1, "loaded: {loaded}");
+		}
+	}
+
+	/// Someone asked again, that failed, and they left. What was known before is
+	/// new enough to show, but the page would say that it couldn't be read.
+	#[test]
+	fn a_failure_is_not_kept_for_the_next_visit_because_older_data_is_fresh() {
+		use leptoskit::query::{QueryDefaults, QueryScope};
+		use leptoskit::remember::ScreenState;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::time::Duration;
+
+		crate::test_runtime::set_clock(5_000_000);
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		// Only the first question fails.
+		let scope = QueryScope::new(move |_: u8| {
+			let failed = count.fetch_add(1, Ordering::SeqCst) == 0;
+			std::future::ready(if failed {
+				Err("offline".to_owned())
+			} else {
+				Ok(2)
+			})
+		})
+		.with_name("failing")
+		.with_retry(false);
+		let client = QueryClient::new()
+			.with_defaults(QueryDefaults::new().with_stale_time(Duration::from_secs(30)));
+		client.set_query_data(&scope, 1, 1);
+		let draw = |visit: &ScreenState, again: bool| {
+			let page = Owner::new();
+			page.with(|| {
+				client.provide();
+				visit.provide();
+				visit.build(|| {
+					let options = visit_options(&scope, &1);
+					let known = use_query_with(scope.clone(), || 1, options);
+					if again {
+						known.refetch();
+					}
+				});
+			});
+			crate::test_runtime::settle();
+			page.cleanup();
+			asked.load(Ordering::SeqCst)
+		};
+		let visit = ScreenState::new();
+		assert_eq!(draw(&visit, false), 0);
+		assert_eq!(draw(&visit, true), 1);
+		// LeptosKit asks nothing twice within two seconds.
+		crate::test_runtime::advance(Duration::from_secs(3));
+		assert_eq!(draw(&visit, false), 1);
+		let next = ScreenState::new();
+		assert_eq!(draw(&next, false), 2);
+		crate::test_runtime::advance(Duration::from_secs(3));
+		assert_eq!(draw(&next, false), 2, "it was answered");
 	}
 }

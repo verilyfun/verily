@@ -28,6 +28,7 @@ use leptoskit::reactive::Executor;
 use verily_ink::sketches;
 
 use crate::l10n::use_l10n;
+use crate::scroll;
 use crate::theme;
 use crate::theme::Role;
 
@@ -35,14 +36,17 @@ use crate::theme::Role;
 /// groups. The paper itself is the root layout's.
 #[component]
 pub fn Page(children: Children) -> Element {
-	ScrollView()
-		.role(AccessibilityRole::Main)
-		.class(format!("{} {}", theme::PANE, theme::TYPE))
-		.child(
-			View()
-				.class(format!("{} {}", theme::COLUMN, theme::SHEET))
-				.children(children),
-		)
+	scroll::keep(
+		ScrollView()
+			.role(AccessibilityRole::Main)
+			.test_id("page")
+			.class(format!("{} {}", theme::PANE, theme::TYPE))
+			.child(
+				View()
+					.class(format!("{} {}", theme::COLUMN, theme::SHEET))
+					.children(children),
+			),
+	)
 }
 
 /// The display line at the top of a page, with its explanation under it.
@@ -153,24 +157,86 @@ pub fn Quiet(
 	button(label.into(), on_press, disabled, false)
 }
 
+/// The way to Verily's page in the phone's settings.
+#[component]
+pub fn OpenSettings(seed: i64) -> Element {
+	Quiet::builder()
+		.label(use_l10n().do_open_settings())
+		.on_press(|| Executor::spawn_local(crate::host::open_settings()))
+		.seed(seed)
+		.build()
+}
+
+/// A [`Quiet`] or [`Primary`] button while the request it sent is running: it
+/// looks disabled, says that it's unavailable, and ignores every press.
+///
+/// A browser takes the keyboard focus from a disabled button, so there this
+/// one only says so. A button that is off for another reason is `disabled`.
+#[component]
+pub fn Waiting(label: impl Into<String>, #[prop(optional)] primary: bool) -> Element {
+	let button = if primary {
+		Primary(label, || {}, true, 0)
+	} else {
+		Quiet(label, || {}, true, 0)
+	};
+	if cfg!(feature = "native") {
+		button
+	} else {
+		button.enabled(true).aria_attr("aria-disabled", "true")
+	}
+}
+
 /// How long a copy button says it copied.
 const COPIED_FOR: Duration = Duration::from_secs(2);
 
 /// A secondary action that copies `value` and says beside itself how that
 /// went.
 ///
-/// `label` names what is copied, such as "Copy key". `seed` tells this
+/// `label` names what is copied, such as "Copy key". In a list, `name` says to
+/// a screen reader which one, and starts with `label`. `seed` tells this
 /// button's outcome from another's, so copy buttons on one screen each need
 /// their own. The value goes to the clipboard and nowhere else: the screen
 /// remembers only the outcome.
 #[component]
-pub fn CopyButton(value: impl Into<String>, label: impl Into<String>, seed: i64) -> Element {
-	copy_button(value.into(), label.into(), seed, write_clipboard)
+pub fn CopyButton(
+	value: impl Into<String>,
+	label: impl Into<String>,
+	name: Option<String>,
+	seed: i64,
+) -> Element {
+	copy_button(value.into(), label.into(), name, seed, write_clipboard)
+}
+
+/// A [`CopyButton`] for a link that isn't secret. When the clipboard refuses
+/// it, the link is written out beside the button, because the screen doesn't
+/// show it anywhere else.
+#[component]
+pub fn CopyLink(link: impl Into<String>, label: impl Into<String>, seed: i64) -> Element {
+	let link = link.into();
+	let refused = use_l10n().copy_link_failed(&link);
+	copy_or_say(link, label.into(), None, refused, seed, write_clipboard)
 }
 
 fn copy_button<F>(
 	value: String,
 	label: String,
+	name: Option<String>,
+	seed: i64,
+	write: impl Fn(String) -> F + Send + Sync + 'static,
+) -> Element
+where
+	F: Future<Output = bool> + 'static,
+{
+	let refused = use_l10n().copy_failed().to_owned();
+	copy_or_say(value, label, name, refused, seed, write)
+}
+
+/// The button, and `refused` beside it once the clipboard didn't take `value`.
+fn copy_or_say<F>(
+	value: String,
+	label: String,
+	name: Option<String>,
+	refused: String,
 	seed: i64,
 	write: impl Fn(String) -> F + Send + Sync + 'static,
 ) -> Element
@@ -205,16 +271,20 @@ where
 	let outcome = Element::text_from(move || {
 		match latest.get().1 {
 			Some(true) => l10n.copied(),
-			Some(false) => l10n.copy_failed(),
+			Some(false) => &refused,
 			None => "",
 		}
 		.to_owned()
 	})
 	.class(format!("{} {}", theme::LABEL, theme::ink()))
 	.aria_live(Live::Polite);
+	let button = Quiet(label, copy, false, seed);
 	View()
 		.class(theme::ROW)
-		.child(Quiet(label, copy, false, seed))
+		.child(match name {
+			Some(name) => button.aria_label(name),
+			None => button,
+		})
 		.child(outcome)
 }
 
@@ -236,8 +306,14 @@ async fn write_clipboard(text: String) -> bool {
 		.is_ok()
 }
 
+#[cfg(test)]
+use crate::partner_test::write_clipboard;
+
 /// Only a browser or a device has a clipboard.
-#[cfg(not(all(target_arch = "wasm32", any(feature = "native", feature = "web"))))]
+#[cfg(not(any(
+	test,
+	all(target_arch = "wasm32", any(feature = "native", feature = "web"))
+)))]
 async fn write_clipboard(_text: String) -> bool {
 	false
 }
@@ -313,6 +389,9 @@ pub fn Field(
 pub struct FieldError {
 	pub id: String,
 	pub text: String,
+	/// Whether a screen reader says it as soon as it's there. Without that,
+	/// something else on the page has to.
+	pub alert: bool,
 }
 
 impl FieldError {
@@ -324,14 +403,15 @@ impl FieldError {
 			.class("w-full min-w-0 gap-1")
 			.child(field)
 			.children(error.map(|error| {
+				let words = Label(error.text).id(error.id);
 				View()
 					.class("flex flex-row items-start gap-1.5 pb-3")
 					.child(sketches::arrow_hook(25))
-					.child(
-						View()
-							.class("flex-1 min-w-0")
-							.child(Label(error.text).id(error.id)),
-					)
+					.child(View().class("flex-1 min-w-0").child(if error.alert {
+						words.role(AccessibilityRole::Alert)
+					} else {
+						words
+					}))
 			}))
 	}
 }
@@ -456,6 +536,7 @@ mod tests {
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
+	use crate::partner_test::ButtonState;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
 	use crate::test_runtime::advance;
@@ -482,12 +563,14 @@ mod tests {
 				.child(copy_button(
 					"made-up-key".into(),
 					"Copy key".into(),
+					None,
 					1,
 					write.clone(),
 				))
 				.child(copy_button(
 					"made-up-secret".into(),
 					"Copy secret".into(),
+					None,
 					2,
 					write,
 				))
@@ -503,6 +586,39 @@ mod tests {
 
 	fn shown(ui: &WidgetTester, text: &str) -> usize {
 		ui.find_all(&Finder::text(text)).len()
+	}
+
+	#[test]
+	fn round_corners_leave_a_browser_its_focus_ring() {
+		let ours = include_str!("../../assets/app.css");
+		for focused in [":focus-visible", ":has(> :focus-visible)"] {
+			let start = format!("\n[data-lk-root] {focused} {{\n");
+			let (_, rule) = ours.split_once(&start).expect(&start);
+			let (rule, _) = rule.split_once('}').unwrap();
+			assert!(rule.contains("\tclip-path: none;\n"), "{start}{rule}");
+		}
+	}
+
+	#[test]
+	fn a_waiting_button_looks_disabled_and_ignores_presses() {
+		let mut ui = tester(|| {
+			View()
+				.child(Quiet("Off", || panic!("pressed"), true, 1))
+				.child(Waiting("Sending", false))
+				.child(Primary("Shut", || panic!("pressed"), true, 1))
+				.child(Waiting("Starting", true))
+		});
+		for (off, busy) in [("Off", "Sending"), ("Shut", "Starting")] {
+			let off = ui.find(&button(off)).unwrap();
+			let waiting = ui.find(&button(busy)).unwrap();
+			assert_eq!(ButtonState::of(&off), ButtonState::Disabled);
+			assert_eq!(ButtonState::of(&waiting), ButtonState::BUSY);
+			assert_eq!(waiting.props.opacity, off.props.opacity);
+			assert_eq!(waiting.frame.height, off.frame.height);
+			// A phone doesn't deliver a press to it at all.
+			let pressed = ui.tap(&button(busy));
+			assert_eq!(pressed.is_err(), cfg!(feature = "native"));
+		}
 	}
 
 	#[test]

@@ -18,6 +18,7 @@ use leptoskit_axum::axum::http::header;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Table as _;
 use serde_json::Value;
 use serde_json::json;
 use support::*;
@@ -37,13 +38,17 @@ use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
+use verily_app::ops::CountWaitingAppeals;
 use verily_app::ops::CreateApp;
 use verily_app::ops::DeclineVerificationRequest;
 use verily_app::ops::FinishVerificationRequest;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetVerificationRequest;
+use verily_app::ops::ListAppActions;
+use verily_app::ops::ListAppDeliveries;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
+use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListReviewAppeals;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
@@ -338,6 +343,12 @@ impl Scene {
 		let mut row = self.row(id).await;
 		row.expires_at = Utc::now() - Duration::seconds(1);
 		row.save(&self.db()).await.unwrap();
+		// Its private action closes at the same moment.
+		if let Some(action) = row.action_id {
+			let mut action = ActionRow::get(&self.db(), action).await.unwrap();
+			action.closes_at = Some(row.expires_at);
+			action.save(&self.db()).await.unwrap();
+		}
 	}
 
 	async fn sweep(&self) -> usize {
@@ -737,6 +748,13 @@ async fn accepting_opens_one_private_action_for_one_person() {
 	}
 	let mine = scene.world.call(&scene.owner.identity, ListMyActions {});
 	assert_eq!(mine.await.unwrap().len(), 0);
+	let app_id = scene.app.app.id.clone();
+	let bound = scene
+		.world
+		.call(&scene.owner.identity, ListAppActions { app_id });
+	assert_eq!(bound.await.unwrap(), []);
+	let mine = scene.world.call(&scene.ada.identity, ListMyAttempts {});
+	assert_eq!(mine.await.unwrap()[0].action_id, None);
 }
 
 #[tokio::test]
@@ -811,6 +829,21 @@ async fn a_reviewed_recording_reaches_the_app_through_its_one_time_code() {
 	assert_eq!(
 		(&events[0]["request"], &events[0]["status"]),
 		(&json!(id), &json!("verified"))
+	);
+	let app_id = scene.app.app.id.clone();
+	let calls = scene
+		.world
+		.call(&scene.owner.identity, ListAppDeliveries { app_id })
+		.await
+		.unwrap();
+	let queued = VerilyAppWebhookDeliveryRow::query()
+		.one(&scene.db())
+		.await
+		.unwrap();
+	assert_eq!(calls.len(), 1);
+	assert_eq!(
+		calls[0].created_at_unix,
+		Some(queued.created_at.timestamp())
 	);
 	let (answer, claims) = scene.claims(&id).await;
 	assert_eq!(
@@ -1046,6 +1079,7 @@ async fn an_optional_check_in_is_reported_and_never_decides_the_proof() {
 			})
 			.await;
 		let capture = scene.accept(&scene.ada, &id).await;
+		assert!(!capture.outside_place);
 		if let Some(latitude) = latitude {
 			let step = capture.place.as_deref().unwrap();
 			scene
@@ -1053,6 +1087,7 @@ async fn an_optional_check_in_is_reported_and_never_decides_the_proof() {
 				.await;
 			let left = scene.get(&scene.ada, &id).await.capture.unwrap();
 			assert_eq!(left.place, None, "the check-in is done");
+			assert_eq!(left.outside_place, inside == "outside");
 			assert_eq!(left.proof, capture.proof);
 		}
 		scene.film(&scene.ada, &capture, "image/jpeg").await;
@@ -1200,6 +1235,32 @@ async fn an_accepted_request_can_be_declined_until_its_proof_is_sent() {
 	assert_eq!(scene.get(&scene.ada, &id).await.state, State::Checking);
 }
 
+/// Whether Me calls the attempt behind a request unfinished for good.
+async fn is_over(scene: &Scene, attempt_id: &str) -> bool {
+	let mine = scene.world.call(&scene.ada.identity, ListMyAttempts {});
+	let mine = mine.await.unwrap();
+	let row = mine.iter().find(|row| row.id == attempt_id).unwrap();
+	assert_eq!(row.status, AttemptStatus::CollectingEvidence);
+	assert_eq!(row.action_id, None);
+	!row.can_continue
+}
+
+#[tokio::test]
+async fn a_request_is_unfinished_only_once_nobody_waits_for_its_proof() {
+	let scene = Scene::new().await;
+	let declined = scene.open(|_| {}).await;
+	let late = scene.open(|_| {}).await;
+	let first = scene.accept(&scene.ada, &declined).await.attempt_id;
+	let second = scene.accept(&scene.ada, &late).await.attempt_id;
+	assert!(!is_over(&scene, &first).await);
+	scene.decline(&scene.ada, &declined).await.unwrap();
+	assert!(is_over(&scene, &first).await);
+
+	assert!(!is_over(&scene, &second).await);
+	scene.run_out(&late).await;
+	assert!(is_over(&scene, &second).await);
+}
+
 #[tokio::test]
 async fn a_late_request_expires_once_and_the_app_hears_it() {
 	let scene = Scene::new().await;
@@ -1274,6 +1335,45 @@ async fn proof_sent_in_time_waits_out_a_safety_hold() {
 	assert_eq!(scene.sweep().await, 1);
 	assert_eq!(scene.claims(&id).await.1["status"], "verified");
 	assert_eq!(scene.events().await[0]["status"], "verified");
+}
+
+#[tokio::test]
+async fn requests_on_a_safety_hold_never_hide_the_ones_behind_them() {
+	let scene = Scene::new().await;
+	let id = scene
+		.open(|body| {
+			body["kind"] = "location".into();
+			place(body);
+		})
+		.await;
+	let capture = scene.accept(&scene.ada, &id).await;
+	scene
+		.check_in(&scene.ada, &capture.attempt_id, &capture.proof, 51.5008)
+		.await;
+	scene.hold("account", scene.ada.account().to_string()).await;
+	let late = scene.open(|_| {}).await;
+	scene.run_out(&id).await;
+	// More than one page of held requests, all due at the same moment.
+	let copied = VerificationRequestRow::COLUMNS
+		.iter()
+		.filter(|column| **column != "id")
+		.copied()
+		.collect::<Vec<_>>()
+		.join(", ");
+	scene
+		.db()
+		.run_script(&format!(
+			"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 205)
+			 INSERT INTO verification_requests (id, {copied})
+				SELECT randomblob(16), {copied} FROM verification_requests, n
+				WHERE status = 'accepted'"
+		))
+		.await
+		.unwrap();
+	scene.run_out(&late).await;
+	assert_eq!(scene.sweep().await, 1);
+	assert_eq!(scene.row(&late).await.status, "expired");
+	assert_eq!(scene.row(&id).await.status, "accepted");
 }
 
 #[tokio::test]
@@ -1414,6 +1514,63 @@ async fn a_revoked_app_or_a_disabled_account_ends_every_answer() {
 }
 
 #[tokio::test]
+async fn nobody_records_proof_for_an_app_that_can_no_longer_ask() {
+	let scene = Scene::new().await;
+	let id = scene.open(|_| {}).await;
+	let capture = scene.accept(&scene.ada, &id).await;
+	let begin = || {
+		scene.world.call(
+			&scene.ada.identity,
+			BeginCapture {
+				attempt_id: capture.attempt_id.clone(),
+				requirement_id: capture.proof.clone(),
+			},
+		)
+	};
+	begin().await.unwrap();
+	let mut app = VerilyAppRow::query().one(&scene.db()).await.unwrap();
+	app.active = false;
+	app.save(&scene.db()).await.unwrap();
+	assert_invalid(begin().await, "actionUnavailable");
+}
+
+#[tokio::test]
+async fn a_key_revoked_while_the_body_arrives_opens_nothing() {
+	let scene = Scene::new().await;
+	let db = scene.db();
+	let text = Scene::body(|_| {}).to_string();
+	// The key still works when the headers arrive, and not once the body has.
+	let arriving = Body::from_stream(futures_util::stream::once(async move {
+		let mut app = VerilyAppRow::query().one(&db).await.unwrap();
+		app.active = false;
+		app.save(&db).await.unwrap();
+		Ok::<_, std::io::Error>(text)
+	}));
+	let response = router(scene.world.db.clone(), scene.world.backend.clone())
+		.oneshot(
+			Request::post(CREATE)
+				.header(
+					header::AUTHORIZATION,
+					format!("Bearer {}", scene.app.api_key_once),
+				)
+				.header(header::CONTENT_TYPE, "application/json")
+				.header("verily-timestamp", Utc::now().timestamp())
+				.body(arriving)
+				.unwrap(),
+		)
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(
+		VerificationRequestRow::query()
+			.count(&scene.db())
+			.await
+			.unwrap(),
+		0
+	);
+}
+
+#[tokio::test]
 async fn a_server_without_a_receipt_key_never_uses_up_a_code() {
 	let scene = Scene::new().await;
 	let id = scene.open(|body| body["kind"] = "photo".into()).await;
@@ -1471,9 +1628,15 @@ async fn only_verily_hears_an_appeal_and_the_app_hears_its_new_outcome() {
 	let rex = scene.world.person("rex@example.com").await;
 	let owned = scene
 		.world
-		.call(&scene.owner.identity, ListReviewAppeals {});
+		.call(&scene.owner.identity, ListReviewAppeals { after: None });
 	assert_eq!(owned.await.unwrap().len(), 0);
-	let waiting = scene.world.call(&rex.identity, ListReviewAppeals {});
+	for (who, count) in [(&scene.owner, 0), (&rex, 1)] {
+		let waiting = scene.world.call(&who.identity, CountWaitingAppeals {});
+		assert_eq!(waiting.await.unwrap(), count);
+	}
+	let waiting = scene
+		.world
+		.call(&rex.identity, ListReviewAppeals { after: None });
 	let waiting = waiting.await.unwrap();
 	assert_eq!(waiting.len(), 1);
 	let resolve = || ResolveAppeal {
@@ -1484,15 +1647,23 @@ async fn only_verily_hears_an_appeal_and_the_app_hears_its_new_outcome() {
 	assert_not_found(scene.world.call(&scene.owner.identity, resolve()).await);
 	scene.world.call(&rex.identity, resolve()).await.unwrap();
 
-	assert_eq!(scene.claims(&id).await.1["status"], "verified");
-	let mut told: Vec<_> = scene
-		.events()
-		.await
+	let (receipt, claims) = scene.claims(&id).await;
+	assert_eq!(claims["status"], "verified");
+	let events = scene.events().await;
+	let mut told: Vec<_> = events
 		.iter()
 		.map(|event| event["status"].as_str().unwrap().to_owned())
 		.collect();
 	told.sort();
 	assert_eq!(told, ["rejected", "verified"]);
+
+	// What was answered is for the one who appealed.
+	let mine = scene.world.call(&scene.ada.identity, ListMyAttempts {});
+	let answer = mine.await.unwrap().remove(0).appeal_answer.unwrap();
+	assert_eq!(answer, "The sign is there.");
+	for heard in events.iter().chain([&receipt, &claims]) {
+		assert!(!heard.to_string().contains(&answer), "{heard}");
+	}
 }
 
 #[tokio::test]

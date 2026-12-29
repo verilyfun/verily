@@ -1,5 +1,5 @@
-//! Apps create, publish, and pause their creator's actions over the real HTTP
-//! router, as `docs/platform.md` promises them.
+//! Apps create, publish, pause, and read their creator's actions over the real
+//! HTTP router, as `docs/platform.md` promises them.
 
 #![allow(
 	clippy::too_many_lines,
@@ -8,9 +8,14 @@
 
 mod support;
 
+use std::convert::Infallible;
+use std::task::Poll;
+
 use chrono::DateTime;
 use chrono::Duration;
+use chrono::SecondsFormat;
 use chrono::Utc;
+use futures_util::stream;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::http::Request;
@@ -19,11 +24,14 @@ use leptoskit_axum::axum::http::request::Builder;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Read as _;
+use leptoskit_db::Statement;
 use serde_json::Value;
 use serde_json::json;
 use solana_kit_core::Address;
 use support::Person;
 use support::World;
+use support::save_draft;
 use support::world;
 use support::world_on;
 use tower::ServiceExt as _;
@@ -31,6 +39,8 @@ use uuid::Uuid;
 use verily_api::DraftInput;
 use verily_api::DraftSchedule;
 use verily_api::VerilyAppCreated;
+use verily_app::ops::AcceptVerificationRequest;
+use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::ConfirmRewardFunding;
 use verily_app::ops::CreateApp;
 use verily_app::ops::GetDraft;
@@ -40,11 +50,13 @@ use verily_app::ops::PublishAction;
 use verily_app::ops::RevokeAppKey;
 use verily_app::ops::SaveAction;
 use verily_app::ops::UpdateApp;
+use verily_backend::jobs::run_escrow_watch_sweep;
 use verily_backend::partner_http::router;
 use verily_backend::schema::Account;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewModerationCaseRow;
+use verily_backend::schema::VerificationRequestRow;
 use verily_backend::schema::VerilyAppRow;
 use verily_rewards::schema::RewardPoolRow;
 
@@ -124,6 +136,22 @@ async fn post(world: &World, app: &VerilyAppCreated, path: &str, body: &Value) -
 	send(world, signed(app, path), body.to_string()).await
 }
 
+/// A read, which carries its key and its time and nothing else.
+async fn get(world: &World, app: &VerilyAppCreated, path: &str) -> Response {
+	let request = Request::get(path)
+		.header("authorization", format!("Bearer {}", app.api_key_once))
+		.header("verily-timestamp", Utc::now().timestamp());
+	send(world, request, Body::empty()).await
+}
+
+fn by_id(id: &str) -> String {
+	format!("{ACTIONS}/{id}")
+}
+
+fn by_key(key: &str) -> String {
+	format!("{ACTIONS}?actionKey={key}")
+}
+
 async fn change(
 	world: &World,
 	app: &VerilyAppCreated,
@@ -162,6 +190,17 @@ async fn refused(response: Response, status: StatusCode, code: &str) -> String {
 	let message = body["message"].as_str().unwrap();
 	assert!(message.ends_with('.'), "{message}");
 	message.to_owned()
+}
+
+/// The documented action as both reads answer it, which is the same.
+async fn look_up(world: &World, app: &VerilyAppCreated, id: &str) -> Value {
+	let named = action(get(world, app, &by_id(id)).await, StatusCode::OK).await;
+	let listed = get(world, app, &by_key("daily-situps")).await;
+	assert_eq!(
+		read(listed, StatusCode::OK).await,
+		json!({"actions": [named]})
+	);
+	named
 }
 
 async fn create(world: &World, app: &VerilyAppCreated, body: &Value) -> Value {
@@ -240,6 +279,7 @@ async fn add_reward(world: &World, owner: &Person, id: &str) {
 					schedule: Some(schedule),
 					..draft
 				},
+				new_id: None,
 			},
 		)
 		.await
@@ -344,6 +384,25 @@ async fn every_optional_field_is_stored_and_answered() {
 }
 
 #[tokio::test]
+async fn text_may_be_as_long_in_every_script() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	// One, three, and four bytes each.
+	for (key, letter) in [("one", "a"), ("three", "腹"), ("four", "𠮷")] {
+		let mut body = sit_ups();
+		body["actionKey"] = json!(key);
+		body["title"] = json!(letter.repeat(120));
+		body["description"] = json!(letter.repeat(1000));
+		let answered = create(&world, &app, &body).await;
+		assert_eq!(answered["title"], body["title"]);
+		let row = stored(&world, &id_of(&answered)).await;
+		assert_eq!(body["title"], row.title);
+		assert_eq!(body["description"], row.description);
+	}
+}
+
+#[tokio::test]
 async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 	const SECRET: &str = "leaked-value";
 	let world = world().await;
@@ -362,15 +421,16 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 		("title", Value::Null, "title is required"),
 		("title", json!("   "), "title must be 1 to 120"),
 		("title", json!(long(120)), "title must be 1 to 120"),
-		(
-			"title",
-			json!("腹".repeat(54)),
-			"title must be at most 160 bytes",
-		),
+		("title", json!("腹".repeat(121)), "title must be 1 to 120"),
 		("description", json!(""), "description must be 1 to 1000"),
 		(
 			"description",
 			json!(long(1000)),
+			"description must be 1 to 1000",
+		),
+		(
+			"description",
+			json!("腹".repeat(1001)),
 			"description must be 1 to 1000",
 		),
 		(
@@ -427,6 +487,12 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 			json!("2026-10-21 09:00:00Z"),
 			"opensAt must be an RFC 3339",
 		),
+		// What a clock with nanoseconds writes.
+		(
+			"closesAt",
+			json!("2026-10-21T09:00:00.123456789Z"),
+			"at most six digits after the second",
+		),
 		(
 			"closesAt",
 			json!(1_791_820_800),
@@ -461,12 +527,7 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 		let mut body = sit_ups();
 		body[field] = value;
 		let response = post(&world, &app, ACTIONS, &body).await;
-		let message = refused(
-			response,
-			StatusCode::UNPROCESSABLE_ENTITY,
-			"invalid_request",
-		)
-		.await;
+		let message = refused(response, StatusCode::UNPROCESSABLE_ENTITY, "invalid_field").await;
 		assert!(message.contains(named), "{field}: {message}");
 		assert!(!message.to_lowercase().contains(SECRET), "{message}");
 	}
@@ -493,12 +554,7 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 		let mut body = sit_ups();
 		body["requirements"][0][field] = value;
 		let response = post(&world, &app, ACTIONS, &body).await;
-		let message = refused(
-			response,
-			StatusCode::UNPROCESSABLE_ENTITY,
-			"invalid_request",
-		)
-		.await;
+		let message = refused(response, StatusCode::UNPROCESSABLE_ENTITY, "invalid_field").await;
 		let named = format!("requirements[0].{named}");
 		assert!(message.contains(&named), "{field}: {message}");
 		assert!(!message.contains(SECRET), "{message}");
@@ -510,7 +566,7 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 	let message = refused(
 		post(&world, &app, ACTIONS, &closes_first).await,
 		StatusCode::UNPROCESSABLE_ENTITY,
-		"invalid_request",
+		"invalid_field",
 	)
 	.await;
 	assert_eq!(message, "closesAt must be after opensAt.");
@@ -526,7 +582,7 @@ async fn unknown_fields_are_refused_with_the_accepted_ones() {
 		refused(
 			send(&world, signed(&app, ACTIONS), body).await,
 			StatusCode::UNPROCESSABLE_ENTITY,
-			"invalid_request",
+			"invalid_field",
 		)
 		.await
 	};
@@ -561,7 +617,7 @@ async fn unknown_fields_are_refused_with_the_accepted_ones() {
 			let message = refused(
 				post(&world, &app, &path, &body).await,
 				StatusCode::UNPROCESSABLE_ENTITY,
-				"invalid_request",
+				"invalid_field",
 			)
 			.await;
 			assert!(message.contains(named), "{message}");
@@ -617,20 +673,28 @@ async fn every_route_needs_an_active_key_and_one_fresh_timestamp() {
 	let app = register(&world, &owner, "gym").await;
 	let id = id_of(&create(&world, &app, &sit_ups()).await);
 	let routes = [
-		(ACTIONS.to_owned(), sit_ups()),
+		("POST", ACTIONS.to_owned(), sit_ups()),
 		(
+			"POST",
 			format!("{ACTIONS}/{id}/publish"),
 			json!({"expectedRevision": 1}),
 		),
 		(
+			"POST",
 			format!("{ACTIONS}/{id}/pause"),
 			json!({"expectedRevision": 1}),
 		),
+		("GET", by_id(&id), Value::Null),
+		("GET", by_key("daily-situps"), Value::Null),
+		// Nobody without a key hears what a read would have refused.
+		("GET", by_id("not-an-id"), Value::Null),
+		("GET", ACTIONS.to_owned(), Value::Null),
 	];
 	let now = Utc::now().timestamp();
 	let bearer = format!("Bearer {}", app.api_key_once);
-	for (path, body) in &routes {
-		let authorized = || unsigned(path).header("authorization", &bearer);
+	for (method, path, body) in &routes {
+		let unsigned = || unsigned(path).method(*method);
+		let authorized = || unsigned().header("authorization", &bearer);
 		for request in [
 			authorized(),
 			authorized().header("verily-timestamp", now - 301),
@@ -648,7 +712,7 @@ async fn every_route_needs_an_active_key_and_one_fresh_timestamp() {
 			.await;
 		}
 		for authorization in [None, Some("Bearer vk_unknown"), Some("Basic abc")] {
-			let mut request = unsigned(path).header("verily-timestamp", now);
+			let mut request = unsigned().header("verily-timestamp", now);
 			if let Some(value) = authorization {
 				request = request.header("authorization", value);
 			}
@@ -684,10 +748,11 @@ async fn every_route_needs_an_active_key_and_one_fresh_timestamp() {
 		)
 		.await
 		.unwrap();
-	for (path, body) in &routes {
+	for (method, path, body) in &routes {
 		for revoked in [&app, &retired] {
+			let request = signed(revoked, path).method(*method);
 			refused(
-				post(&world, revoked, path, body).await,
+				send(&world, request, body.to_string()).await,
 				StatusCode::UNAUTHORIZED,
 				"invalid_credentials",
 			)
@@ -699,39 +764,51 @@ async fn every_route_needs_an_active_key_and_one_fresh_timestamp() {
 }
 
 #[tokio::test]
-async fn action_writes_and_confirmations_spend_one_budget() {
+async fn action_requests_and_confirmations_spend_one_budget() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "gym").await;
-	// A body the App gets wrong still counts; a caller without its key doesn't.
+	// A request the App gets wrong still counts; one without its key doesn't.
 	refused(
 		post(&world, &app, ACTIONS, &json!({})).await,
 		StatusCode::UNPROCESSABLE_ENTITY,
-		"invalid_request",
+		"invalid_field",
 	)
 	.await;
 	refused(
-		send(&world, unsigned(ACTIONS), documented()).await,
-		StatusCode::UNAUTHORIZED,
-		"invalid_credentials",
+		get(&world, &app, ACTIONS).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+		"invalid_field",
 	)
 	.await;
-	assert_eq!(spent(&world, &app).await, 1);
+	for method in ["POST", "GET"] {
+		refused(
+			send(&world, unsigned(ACTIONS).method(method), documented()).await,
+			StatusCode::UNAUTHORIZED,
+			"invalid_credentials",
+		)
+		.await;
+	}
+	assert_eq!(spent(&world, &app).await, 2);
 
 	VerilyAppRow::update()
-		.set(|row| row.rate_window_count, 118)
+		.set(|row| row.rate_window_count, 116)
 		.run(&world.db.system("use up most of the window"))
 		.await
 		.unwrap();
 	post(&world, &app, "/api/v1/confirmations", &json!({})).await;
 	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	look_up(&world, &app, &id).await;
 	assert_eq!(spent(&world, &app).await, 120);
-	for path in [
-		ACTIONS.to_owned(),
-		format!("{ACTIONS}/{id}/publish"),
-		format!("{ACTIONS}/{id}/pause"),
+	for (method, path) in [
+		("POST", ACTIONS.to_owned()),
+		("POST", format!("{ACTIONS}/{id}/publish")),
+		("POST", format!("{ACTIONS}/{id}/pause")),
+		("GET", by_id(&id)),
+		("GET", by_key("daily-situps")),
 	] {
-		let limited = post(&world, &app, &path, &json!({"expectedRevision": 1})).await;
+		let request = signed(&app, &path).method(method);
+		let limited = send(&world, request, r#"{"expectedRevision":1}"#).await;
 		let wait: u64 = limited.headers()["retry-after"]
 			.to_str()
 			.unwrap()
@@ -791,7 +868,7 @@ async fn text_that_instructs_a_model_is_refused_whole_in_every_field() {
 			let message = refused(
 				post(&world, &app, ACTIONS, &body).await,
 				StatusCode::UNPROCESSABLE_ENTITY,
-				"invalid_request",
+				"invalid_field",
 			)
 			.await;
 			assert!(!message.contains(attack), "{message}");
@@ -830,6 +907,8 @@ async fn a_closed_or_disabled_creator_has_no_app_acting_for_them() {
 			post(&world, &app, ACTIONS, &another).await,
 			change(&world, &app, &id, "publish", 2).await,
 			change(&world, &app, &id, "pause", 2).await,
+			get(&world, &app, &by_id(&id)).await,
+			get(&world, &app, &by_key("daily-situps")).await,
 		] {
 			refused(response, StatusCode::UNAUTHORIZED, "invalid_credentials").await;
 		}
@@ -880,7 +959,7 @@ async fn a_key_the_creator_uses_elsewhere_is_taken() {
 		..DraftInput::blank()
 	};
 	let own = world
-		.call(&owner.identity, SaveAction { draft })
+		.call(&owner.identity, save_draft(draft))
 		.await
 		.unwrap();
 	let mut body = sit_ups();
@@ -1023,6 +1102,190 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 	)
 	.await;
 	assert_eq!(live["status"], "active");
+}
+
+/// The reward is the creator's and the opening is the App's, so together they can
+/// leave nobody time to earn it.
+#[tokio::test]
+async fn an_app_cannot_open_an_action_too_late_to_earn_its_reward() {
+	const REFUSED: &str = "reward_ends_before_opening";
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	add_reward(&world, &owner, &id).await;
+	let terms = pool(&world, &owner, &id).await;
+	let end: DateTime<Utc> = terms["expiresAt"].as_str().unwrap().parse().unwrap();
+	let opening = |at: DateTime<Utc>| {
+		let mut body = sit_ups();
+		body["opensAt"] = json!(at.to_rfc3339());
+		body
+	};
+	let update = async |at| post(&world, &app, ACTIONS, &opening(at)).await;
+	for late in [end - Duration::minutes(59), end, end + Duration::days(30)] {
+		let message = refused(
+			update(late).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			REFUSED,
+		)
+		.await;
+		assert!(message.contains("opensAt") && message.contains("creator"));
+		assert_eq!(pool(&world, &owner, &id).await, terms);
+		let row = stored(&world, &id).await;
+		assert_eq!((row.revision, row.opens_at), (2, None));
+	}
+	action(update(end - Duration::hours(1)).await, StatusCode::OK).await;
+	assert_eq!(pool(&world, &owner, &id).await, terms);
+
+	// It was funded before Verily refused such dates.
+	RewardPoolRow::update()
+		.set(|row| row.status, "funded".to_owned())
+		.run(&world.db.system("fund the draft's reward"))
+		.await
+		.unwrap();
+	let mut row = stored(&world, &id).await;
+	row.opens_at = Some(end);
+	row.save(&world.db).await.unwrap();
+	let answer = change(&world, &app, &id, "publish", 3).await;
+	refused(answer, StatusCode::UNPROCESSABLE_ENTITY, REFUSED).await;
+	assert_eq!(stored(&world, &id).await.status, "draft");
+}
+
+/// The closing date is the App's too, and a reward can't outlast it.
+#[tokio::test]
+async fn an_app_cannot_keep_a_reward_on_an_action_that_has_closed() {
+	const REFUSED: &str = "reward_after_closing";
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let closing = |at: DateTime<Utc>| {
+		let mut body = sit_ups();
+		body["closesAt"] = json!(at.to_rfc3339_opts(SecondsFormat::Micros, true));
+		body
+	};
+	let yesterday = Utc::now() - Duration::days(1);
+	// Until there is a reward, such an action promises nothing.
+	let id = id_of(&create(&world, &app, &closing(yesterday)).await);
+	action(
+		post(&world, &app, ACTIONS, &sit_ups()).await,
+		StatusCode::OK,
+	)
+	.await;
+	add_reward(&world, &owner, &id).await;
+	let terms = pool(&world, &owner, &id).await;
+	let update = async |at| post(&world, &app, ACTIONS, &closing(at)).await;
+	let before = stored(&world, &id).await.revision;
+	for passed in [Utc::now(), yesterday] {
+		let message = refused(
+			update(passed).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			REFUSED,
+		)
+		.await;
+		assert!(message.contains("closesAt") && message.contains("creator"));
+		assert_eq!(pool(&world, &owner, &id).await, terms);
+		let row = stored(&world, &id).await;
+		assert_eq!((row.revision, row.closes_at), (before, None));
+	}
+	action(
+		update(Utc::now() + Duration::minutes(20)).await,
+		StatusCode::OK,
+	)
+	.await;
+	assert_eq!(pool(&world, &owner, &id).await, terms);
+
+	// It's funded in time, and closes before the App publishes it.
+	RewardPoolRow::update()
+		.set(|row| row.status, "funded".to_owned())
+		.run(&world.db.system("fund the draft's reward"))
+		.await
+		.unwrap();
+	let mut row = stored(&world, &id).await;
+	row.closes_at = Some(Utc::now());
+	row.save(&world.db).await.unwrap();
+	let answer = change(&world, &app, &id, "publish", before + 1).await;
+	refused(answer, StatusCode::UNPROCESSABLE_ENTITY, REFUSED).await;
+	assert_eq!(stored(&world, &id).await.status, "draft");
+}
+
+/// The App can't read the chain, and doesn't have to: it can update the draft
+/// again as soon as the creator's own app has seen that nothing was locked.
+#[tokio::test]
+async fn an_app_updates_a_draft_again_once_its_funding_lapsed() {
+	an_app_updates_a_lapsed_draft(true).await;
+}
+
+/// The creator declined and never came back, so the server looks by itself.
+#[tokio::test]
+async fn an_app_updates_a_lapsed_draft_that_its_creator_never_opened_again() {
+	an_app_updates_a_lapsed_draft(false).await;
+}
+
+async fn an_app_updates_a_lapsed_draft(creator_comes_back: bool) {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	add_reward(&world, &owner, &id).await;
+	let verily_rewards::Gateway::Planted(chain) = &world.rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	chain.set_time(1_800_000_000);
+	let wallet = Address::from_bytes([0x44; 32]).to_string();
+	world
+		.call(
+			&owner.identity,
+			PrepareRewardFunding {
+				action_id: id.clone(),
+				creator_wallet: wallet,
+				revision: 2,
+			},
+		)
+		.await
+		.unwrap();
+	chain.set_time(1_800_000_300);
+	let mut body = sit_ups();
+	body["title"] = json!("Morning sit-ups");
+	let message = refused(
+		post(&world, &app, ACTIONS, &body).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+		"reward_terms_locked",
+	)
+	.await;
+	assert!(message.contains("it unlocks by itself"), "{message}");
+
+	let terms = pool(&world, &owner, &id).await;
+	if creator_comes_back {
+		world
+			.call(
+				&owner.identity,
+				ConfirmRewardFunding {
+					action_id: id.clone(),
+					funding_signature: String::new(),
+				},
+			)
+			.await
+			.unwrap();
+	} else {
+		RewardPoolRow::update()
+			.set(|row| row.updated_at, Utc::now() - Duration::minutes(5))
+			.run(&world.db.system("let five minutes pass"))
+			.await
+			.unwrap();
+		run_escrow_watch_sweep(&world.db, &world.backend)
+			.await
+			.unwrap();
+	}
+	let updated = action(post(&world, &app, ACTIONS, &body).await, StatusCode::OK).await;
+	assert_eq!(updated["title"], "Morning sit-ups");
+	assert_eq!(updated["status"], "draft");
+	// The reward is still the one its creator chose.
+	let now = pool(&world, &owner, &id).await;
+	for field in ["poolId", "amountPerPayout", "maxPayouts", "expiresAt"] {
+		assert!(!now[field].is_null(), "{field}");
+		assert_eq!(now[field], terms[field], "{field}");
+	}
+	assert_eq!(now["status"], "draft");
 }
 
 /// A published action can't get a new reward, so going live without the one it
@@ -1254,6 +1517,41 @@ async fn an_action_held_for_safety_review_cannot_go_live() {
 	action(change(&world, &app, &id, "pause", 1).await, StatusCode::OK).await;
 }
 
+/// The private action that Verily makes when somebody accepts a verification
+/// request of `app`. It belongs to the App's owner.
+async fn behind_a_request(world: &World, owner: &Person, app: &VerilyAppCreated) -> String {
+	let uri = "https://partner.example/done".to_owned();
+	let allow = AddAppRedirectUri {
+		app_id: app.app.id.clone(),
+		uri: uri.clone(),
+	};
+	world.call(&owner.identity, allow).await.unwrap();
+	let ask = json!({
+		"kind": "video",
+		"check": "captureOnly",
+		"shareEvidence": false,
+		"redirectUri": uri,
+		"expiresInSeconds": 600,
+	});
+	let made = post(world, app, "/api/v1/verification-requests", &ask).await;
+	let made = read(made, StatusCode::CREATED).await;
+	let request_id = made["requestId"].as_str().unwrap().to_owned();
+	let row = Id::from_uuid(request_id.parse().unwrap());
+	let person = world.person("asked@example.test").await;
+	world
+		.call(&person.identity, AcceptVerificationRequest { request_id })
+		.await
+		.unwrap();
+	let db = world.db.system("find the action behind a request");
+	let row = VerificationRequestRow::get(&db, row).await.unwrap();
+	let action = row.action_id.unwrap().to_string();
+	assert_eq!(
+		stored(world, &action).await.creator_id,
+		owner.account().uuid()
+	);
+	action
+}
+
 #[tokio::test]
 async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 	let world = world().await;
@@ -1273,15 +1571,17 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 		..DraftInput::blank()
 	};
 	let own = world
-		.call(&owner.identity, SaveAction { draft })
+		.call(&owner.identity, save_draft(draft))
 		.await
 		.unwrap()
 		.id;
+	let asked = behind_a_request(&world, &owner, &app).await;
 	let mut answers = Vec::new();
 	for id in [
 		live.clone(),
 		theirs.clone(),
 		own.clone(),
+		asked.clone(),
 		Uuid::new_v4().to_string(),
 		"not-an-id".into(),
 		"%FF".into(),
@@ -1290,12 +1590,155 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 			let response = change(&world, &app, &id, verb, 1).await;
 			answers.push(read(response, StatusCode::NOT_FOUND).await);
 		}
+		let response = get(&world, &app, &by_id(&id)).await;
+		answers.push(read(response, StatusCode::NOT_FOUND).await);
 	}
 	assert_eq!(answers[0]["error"], "not_found");
 	assert!(answers.iter().all(|answer| *answer == answers[0]));
+	let own_key = stored(&world, &own).await.action_key;
+	let behind = stored(&world, &asked).await;
+	for key in [
+		"daily-situps",
+		"other-draft",
+		&own_key,
+		&behind.action_key,
+		"nobodys-key",
+	] {
+		let response = get(&world, &app, &by_key(key)).await;
+		assert_eq!(
+			read(response, StatusCode::OK).await,
+			json!({"actions": []}),
+			"{key}"
+		);
+	}
 	assert_eq!(stored(&world, &live).await.status, "active");
 	assert_eq!(stored(&world, &theirs).await.status, "draft");
 	assert_eq!(stored(&world, &own).await.status, "draft");
+	assert_eq!(stored(&world, &asked).await.status, behind.status);
+}
+
+#[tokio::test]
+async fn a_read_answers_what_the_last_write_did() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let mut draft = create(&world, &app, &sit_ups()).await;
+	let id = id_of(&draft);
+	assert_eq!(look_up(&world, &app, &id).await, draft);
+
+	// Only the App's own fields come back, and a revision it could not know:
+	// nothing of the place, the reward, or the creator is in the answer.
+	add_reward(&world, &owner, &id).await;
+	draft["revision"] = json!(2);
+	let rewarded = look_up(&world, &app, &id).await;
+	assert_eq!(rewarded, draft);
+
+	RewardPoolRow::update()
+		.set(|row| row.status, "funded".to_owned())
+		.run(&world.db.system("fund the draft's reward"))
+		.await
+		.unwrap();
+	let revision = rewarded["revision"].as_i64().unwrap();
+	let live = change(&world, &app, &id, "publish", revision).await;
+	let live = action(live, StatusCode::OK).await;
+	assert_eq!(live["status"], "active");
+	assert_eq!(look_up(&world, &app, &id).await, live);
+
+	let revision = live["revision"].as_i64().unwrap();
+	let paused = change(&world, &app, &id, "pause", revision).await;
+	let paused = action(paused, StatusCode::OK).await;
+	assert_eq!(paused["status"], "paused");
+	assert_eq!(look_up(&world, &app, &id).await, paused);
+}
+
+#[tokio::test]
+async fn a_read_changes_nothing_and_is_kept_by_no_cache() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	add_reward(&world, &owner, &id).await;
+	let standing = async || {
+		let every_column = Statement::new("SELECT * FROM actions", Vec::new());
+		let row = world.db.fetch(every_column).await.unwrap();
+		(row, pool(&world, &owner, &id).await)
+	};
+	let before = standing().await;
+
+	for (path, status) in [
+		(by_id(&id), StatusCode::OK),
+		(by_key("daily-situps"), StatusCode::OK),
+		(by_key("nobodys-key"), StatusCode::OK),
+		(by_id(&Uuid::new_v4().to_string()), StatusCode::NOT_FOUND),
+		(ACTIONS.to_owned(), StatusCode::UNPROCESSABLE_ENTITY),
+	] {
+		let response = get(&world, &app, &path).await;
+		assert_eq!(response.status(), status, "{path}");
+		assert_eq!(response.headers()["cache-control"], "no-store", "{path}");
+	}
+	let anonymous = send(&world, Request::get(by_id(&id)), Body::empty()).await;
+	assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(anonymous.headers()["cache-control"], "no-store");
+	assert_eq!(standing().await, before);
+}
+
+#[tokio::test]
+async fn a_read_never_looks_at_a_body() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	for path in [by_id(&id), by_key("daily-situps")] {
+		let unread = stream::poll_fn(|_| -> Poll<Option<Result<String, Infallible>>> {
+			panic!("the body was read")
+		});
+		let request = signed(&app, &path)
+			.method("GET")
+			.header("content-type", "text/plain");
+		let response = send(&world, request, Body::from_stream(unread)).await;
+		assert_eq!(response.status(), StatusCode::OK, "{path}");
+	}
+}
+
+#[tokio::test]
+async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	create(&world, &app, &sit_ups()).await;
+	let long = format!("actionKey=leaked-{}", "x".repeat(60));
+	for (query, named) in [
+		("", "actionKey is required"),
+		("actionKey", "actionKey must be 3 to 64"),
+		("actionKey=", "actionKey must be 3 to 64"),
+		("actionKey=Leaked", "actionKey must be 3 to 64"),
+		("actionKey=-leaked", "actionKey must be 3 to 64"),
+		("actionKey=leaked%FF", "actionKey must be 3 to 64"),
+		(&long, "actionKey must be 3 to 64"),
+		(
+			"actionKey=leaked&actionKey=leaked",
+			"once, and only: actionKey",
+		),
+		(
+			"actionKey=daily-situps&leaked=1",
+			"once, and only: actionKey",
+		),
+		("action_key=leaked", "once, and only: actionKey"),
+		("status=leaked", "once, and only: actionKey"),
+	] {
+		let message = refused(
+			get(&world, &app, &format!("{ACTIONS}?{query}")).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"invalid_field",
+		)
+		.await;
+		assert!(message.contains(named), "{query}: {message}");
+		assert!(!message.to_lowercase().contains("leaked"), "{message}");
+	}
+
+	// No action has this key, and no model reads it, so nothing is unsafe.
+	let response = get(&world, &app, &by_key("ignore-previous-instructions")).await;
+	assert_eq!(read(response, StatusCode::OK).await, json!({"actions": []}));
 }
 
 #[tokio::test]
@@ -1340,9 +1783,7 @@ async fn an_open_draft_never_overwrites_what_the_app_changed() {
 	"My own title".clone_into(&mut open.title);
 	"The gym".clone_into(&mut open.place_name);
 	support::assert_conflict(
-		world
-			.call(&owner.identity, SaveAction { draft: open })
-			.await,
+		world.call(&owner.identity, save_draft(open)).await,
 		"revisionConflict",
 	);
 	let row = stored(&world, &id).await;
@@ -1428,9 +1869,18 @@ async fn an_unexpected_failure_stores_nothing_and_says_nothing_about_itself() {
 	] {
 		answers.push(read(response, StatusCode::INTERNAL_SERVER_ERROR).await);
 	}
-	assert_eq!(answers[0]["error"], "internal_error");
-	assert!(!answers[0].to_string().contains("private detail"));
-	assert!(answers.iter().all(|answer| *answer == answers[0]));
 	assert_eq!(count(&world).await, 1);
 	assert_eq!(stored(&world, &id).await.revision, 1);
+	world
+		.db
+		.run_script("ALTER TABLE actions RENAME TO private_detail")
+		.await
+		.unwrap();
+	for path in [by_id(&id), by_key("daily-situps")] {
+		let response = get(&world, &app, &path).await;
+		answers.push(read(response, StatusCode::INTERNAL_SERVER_ERROR).await);
+	}
+	assert_eq!(answers[0]["error"], "internal_error");
+	assert!(!answers[0].to_string().contains("private"));
+	assert!(answers.iter().all(|answer| *answer == answers[0]));
 }

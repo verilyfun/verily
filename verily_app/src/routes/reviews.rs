@@ -5,6 +5,7 @@
 //! does not show a model, a score, or a storage path.
 
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
@@ -15,30 +16,46 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutateCallbacks;
+use leptoskit::query::MutationScope;
+use leptoskit::query::QueryClient;
 use leptoskit::query::QueryFilter;
 use leptoskit::query::QueryScope;
 use leptoskit::query::now_ms;
-use leptoskit::query::use_mutation;
 use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::call;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::availability;
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ModerationCaseRow;
-use crate::model::ProofKind;
+use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
+use crate::moderation::CaseCard;
+use crate::moderation::Decided;
+use crate::moderation::DecidedNote;
+use crate::moderation::REPORTS;
+use crate::ops::GetAction;
+use crate::ops::GetRewardEscrow;
 use crate::ops::ListModerationQueue;
+use crate::ops::ListMyActions;
 use crate::ops::ListReviewQueue;
 use crate::ops::ReviewAttempt;
-use crate::ops::ReviewModerationCase;
+use crate::proof_media::Inspection;
+use crate::proof_media::kind_name;
+use crate::proof_media::media_tag;
+use crate::proof_media::media_view;
+use crate::proof_media::mounted_page;
 use crate::state::Store;
+use crate::state::is_final;
 use crate::state::mutation;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::theme;
 use crate::theme::Role;
 
@@ -62,7 +79,7 @@ impl ReviewQueue {
 		self.rows
 			.into_iter()
 			.map(|row| {
-				let state = self.inspections.signal(&row.id, || Inspection::Idle);
+				let state = self.inspections.signal(&row.id, Inspection::default);
 				(row, state)
 			})
 			.collect()
@@ -70,8 +87,9 @@ impl ReviewQueue {
 }
 
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
-fn private_queue() -> QueryScope<(), ReviewQueue, leptoskit::rpc::FnError> {
+fn private_queue() -> QueryScope<(), ReviewQueue, FnError> {
 	QueryScope::new(|()| async { call(ListReviewQueue {}).await.map(ReviewQueue::new) })
+		.with_final_errors(is_final)
 		.with_gc_time(std::time::Duration::ZERO)
 }
 
@@ -83,11 +101,42 @@ fn reload_queue() -> impl Fn() + Send + Sync + 'static {
 	move || drop(client.reset_queries(QueryFilter::scope(&private_queue())))
 }
 
+/// The list of proof, for [`Decided`].
+const PROOF: &str = "review";
+
+/// Whether the queue, as it was last read, still has this proof.
+fn waits(client: &QueryClient, review_id: &str) -> bool {
+	client
+		.get_query_data(&private_queue(), &())
+		.is_none_or(|queue| queue.rows.iter().any(|row| row.id == review_id))
+}
+
+/// Whether the proof isn't as the card shows it any more, because of someone
+/// else's decision or a closed account.
+fn is_out_of_date(error: &str) -> bool {
+	matches!(
+		error,
+		"reviewClosed" | "reviewAcceptOnly" | "notFound" | "accountClosed"
+	)
+}
+
+/// Why a decision wasn't saved, unless the proof's player says it.
+fn refusal(error: &str, l10n: &L10n) -> Option<&'static str> {
+	match error {
+		"reviewMediaUnavailable" => None,
+		// Nobody can send an empty one.
+		"reviewNote" => Some(l10n.review_note_too_long()),
+		// The card is read again, and offers only to accept it.
+		"reviewAcceptOnly" => Some(l10n.review_verified_first()),
+		_ => Some(l10n.review_save_failed()),
+	}
+}
+
 /// The review and moderation queues.
 #[component]
 pub fn Page() -> Element {
 	let l10n = use_l10n();
-	let mounted = mounted_review();
+	let mounted = mounted_page("review.mounted");
 	let queue = use_query(private_queue(), || ());
 	let moderation = use_rpc_query(|| ListModerationQueue {});
 	chrome::Page::builder()
@@ -96,6 +145,7 @@ pub fn Page() -> Element {
 				.with(chrome::Heading(l10n.review_title(), None))
 				.with(
 					View()
+						.child(DecidedNote(PROOF, l10n.review_decided_first()))
 						.child(Show(
 							move || queue.is_fetching(),
 							move || {
@@ -135,12 +185,14 @@ pub fn Page() -> Element {
 								},
 								|(_, state)| *state,
 								move |(row, state)| {
-									review_card(row, state, mounted, reload_queue())
+									let decide = mutation_scope::<ReviewAttempt>();
+									review_card(row, state, mounted, reload_queue(), decide)
 								},
 							)
 							.class(theme::STACK),
 						),
 				)
+				.with(DecidedNote(REPORTS, l10n.moderation_decided_first()))
 				.with(Show(
 					move || moderation.data().is_some_and(|rows| !rows.is_empty()),
 					move || {
@@ -156,7 +208,7 @@ pub fn Page() -> Element {
 								For(
 									move || moderation.data().unwrap_or_default(),
 									|case: &ModerationCaseRow| case.id.clone(),
-									ModerationCard,
+									CaseCard,
 								)
 								.class(theme::STACK),
 							)
@@ -172,20 +224,34 @@ fn review_card(
 	inspection: RwSignal<Inspection>,
 	mounted: RwSignal<bool>,
 	reload: impl Fn() + Send + Sync + 'static,
+	decide: MutationScope<ReviewAttempt, ReviewDecision, FnError>,
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
 	let note = remember(&format!("review.{}.note", row.id), String::new);
 	let message = remember(&format!("review.{}.message", row.id), String::new);
+	let decided = Decided::of(PROOF);
 	let expiry = row
 		.media_expires_at_ms
 		.and_then(|ms| u64::try_from(ms).ok());
 	let decide = mutation(
 		&format!("review.{}.decision", row.id),
-		mutation_scope::<ReviewAttempt>()
+		decide
 			.with_on_success_async(move |args| async move {
 				if args.data.saved {
 					message.set(l10n.review_saved().to_owned());
+					// It changes how the action is going, and that can be the
+					// reviewer's own. Its counts don't wait for the queue.
+					drop(args.client.invalidate_scope(&query_scope::<GetAction>()));
+					drop(
+						args.client
+							.invalidate_scope(&query_scope::<ListMyActions>()),
+					);
+					// Accepted proof reserves a payout from the escrow.
+					drop(
+						args.client
+							.invalidate_scope(&query_scope::<GetRewardEscrow>()),
+					);
 					args.client
 						.reset_queries(QueryFilter::scope(&private_queue()))
 						.await;
@@ -204,20 +270,22 @@ fn review_card(
 					message.set(l10n.review_save_failed().to_owned());
 				}
 			})
-			.with_on_error(move |_| {
-				message.set(l10n.review_save_failed().to_owned());
+			.with_on_error_async(move |args| async move {
+				let error = args.error.message();
+				message.set(refusal(error, &l10n).unwrap_or_default().to_owned());
+				if !is_out_of_date(error) {
+					return;
+				}
+				args.client
+					.reset_queries(QueryFilter::scope(&private_queue()))
+					.await;
+				if !waits(&args.client, &args.variables.review_id) {
+					message.set(String::new());
+					decided.too_late();
+				}
 			}),
 	);
-	let kind = match row.kind {
-		ProofKind::Photo => l10n.review_kind_photo(),
-		ProofKind::Note => l10n.review_kind_note(),
-		ProofKind::Video => l10n.review_kind_video(),
-		ProofKind::Audio => l10n.review_kind_audio(),
-		ProofKind::Presence => l10n.review_kind_location(),
-		ProofKind::Movement => l10n.review_kind_motion(),
-		ProofKind::VenueCode => l10n.review_kind_qr_code(),
-		ProofKind::App => l10n.review_kind_external_app(),
-	};
+	let kind = kind_name(row.kind);
 	let reason = match row.reason.as_str() {
 		"payout_review" => l10n.review_reason_payout(),
 		"security_review" => l10n.review_reason_security(),
@@ -232,6 +300,11 @@ fn review_card(
 		_ => l10n.review_reason_needs_person(),
 	};
 	let measured = crate::measured::sentences(row.kind, row.measured.as_ref());
+	let accept_only = row.accept_only;
+	let sent = row
+		.submitted_at
+		.as_deref()
+		.and_then(|at| availability::words(at, availability::now(), &l10n));
 	let media = media_tag(row.kind);
 	let link = row
 		.media_review_url
@@ -248,10 +321,15 @@ fn review_card(
 	};
 	let id = row.id.clone();
 	let button = move |accept: bool, label: &'static str, offset: i64| {
+		let sent = decide.variables().filter(|_| decide.is_pending());
+		if sent.as_ref().is_some_and(|sent| sent.accept == accept) {
+			return chrome::Waiting(l10n.saving(), false);
+		}
 		let id = id.clone();
 		chrome::Quiet::builder()
 			.label(label)
-			.disabled(decide.is_pending())
+			// The record needs a reason.
+			.disabled(sent.is_some() || note.get().trim().is_empty())
 			.on_press(move || {
 				if mounted.try_get_untracked() == Some(true) && can_decide() && !decide.is_pending()
 				{
@@ -261,17 +339,16 @@ fn review_card(
 							accept,
 							note: note.get(),
 						},
-						MutateCallbacks::<
-							ReviewAttempt,
-							crate::model::ReviewDecision,
-							leptoskit::rpc::FnError,
-						>::new()
-						.on_error(move |args| {
-							if args.error.message() == "reviewMediaUnavailable" {
-								inspection.set(Inspection::Failed);
-							}
-						}),
+						MutateCallbacks::<ReviewAttempt, ReviewDecision, FnError>::new().on_error(
+							move |args| {
+								if args.error.message() == "reviewMediaUnavailable" {
+									inspection.set(Inspection::GONE);
+								}
+							},
+						),
 					);
+					message.set(String::new());
+					decided.forget();
 				}
 			})
 			.seed(seed + offset)
@@ -288,13 +365,20 @@ fn review_card(
 					.child(chrome::Muted(
 						l10n.review_context(&row.creator, &row.requirement),
 					))
+					.children(sent.map(|date| chrome::Muted(l10n.review_sent(&date))))
 					.child(chrome::Body(row.instructions.clone()))
 					.children(
 						row.spoken_word
 							.as_deref()
 							.map(|word| chrome::Label(l10n.review_listen_for(word))),
 					)
-					.child(chrome::Muted(l10n.review_reason_label(reason))),
+					.child(chrome::Muted(l10n.review_reason_label(reason)))
+					.children(
+						row.pays
+							.as_deref()
+							.map(|amount| chrome::Label(l10n.review_payout(amount))),
+					)
+					.children(accept_only.then(|| chrome::Body(l10n.review_accept_only()))),
 			)
 			.with((!measured.is_empty()).then(|| {
 				View()
@@ -302,7 +386,11 @@ fn review_card(
 					.child(chrome::Label(l10n.review_measured_title()))
 					.children(measured.into_iter().map(chrome::Body))
 			}))
-			.with(media.map(|_| media_view(&row, link, kind, inspection, mounted, reload)))
+			.with(
+				media.map(|_| {
+					media_view((&row.id, row.kind), link, kind, inspection, mounted, reload)
+				}),
+			)
 			.with(Show(can_decide, move || {
 				View()
 					.class(theme::STACK)
@@ -311,7 +399,7 @@ fn review_card(
 							.label(l10n.review_note_label())
 							.value(note.get())
 							.placeholder(l10n.review_note_hint())
-							.on_change(move |next| note.set(next.to_owned()))
+							.on_change(decided.write(note, move || decide.is_pending()))
 							.seed(seed + 2)
 							.build(),
 					)
@@ -319,390 +407,40 @@ fn review_card(
 						View()
 							.class("flex flex-row flex-wrap items-center justify-end gap-3")
 							.child(button(true, l10n.review_accept(), 3))
-							.child(button(false, l10n.review_reject(), 4)),
+							.children(
+								(!accept_only).then(|| button(false, l10n.review_reject(), 4)),
+							),
 					)
 			}))
 			.with(Show(
 				move || !message.get().is_empty(),
-				move || chrome::Body(message.get()),
-			)),
-	)
-}
-
-const fn media_tag(kind: ProofKind) -> Option<&'static str> {
-	match kind {
-		ProofKind::Photo => Some("img"),
-		ProofKind::Video => Some("video"),
-		ProofKind::Audio => Some("audio"),
-		ProofKind::Note
-		| ProofKind::Presence
-		| ProofKind::Movement
-		| ProofKind::VenueCode
-		| ProofKind::App => None,
-	}
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Inspection {
-	Idle,
-	Loading,
-	AwaitingPlay,
-	Viewed(u64),
-	Failed,
-}
-
-impl Inspection {
-	fn permits(self, expiry: Option<u64>, now: u64) -> bool {
-		matches!(self, Self::Viewed(until) if Some(until) == expiry && now > 0 && now < until)
-	}
-}
-
-// A screen rebuild replaces its owner. Track the latest render so returning
-// from the player can distinguish a rebuild from leaving the review screen,
-// even before the unobserved private query is collected.
-fn mounted_review() -> RwSignal<bool> {
-	let mounted = remember("review.mounted", || true);
-	mounted.set(true);
-	leptoskit::reactive::on_cleanup(move || mounted.set(false));
-	mounted
-}
-
-fn finish_inspection(
-	inspection: RwSignal<Inspection>,
-	mounted: RwSignal<bool>,
-	result: Result<bool, crate::host::HostFault>,
-	until: u64,
-	now: u64,
-) {
-	if inspection.try_get_untracked() != Some(Inspection::Loading) {
-		return;
-	}
-	inspection.set(match result {
-		_ if mounted.try_get_untracked() != Some(true) => Inspection::Idle,
-		_ if now == 0 || now >= until => Inspection::Failed,
-		Ok(true) => Inspection::Viewed(until),
-		Ok(false) => Inspection::Idle,
-		Err(_) => Inspection::Failed,
-	});
-}
-
-fn media_view(
-	row: &ReviewRow,
-	link: Option<(&str, u64)>,
-	label: &'static str,
-	inspection: RwSignal<Inspection>,
-	mounted: RwSignal<bool>,
-	reload: impl Fn() + Send + Sync + 'static,
-) -> Element {
-	let l10n = use_l10n();
-	let id = &row.id;
-	let seed = chrome::seed_for(id);
-	let mut view = View().class(theme::STACK);
-	let mobile = crate::host::MOBILE_VIEWER;
-	let now = now_ms();
-	if (mobile || cfg!(all(feature = "web", target_arch = "wasm32")))
-		&& let Some((url, until)) = link.filter(|(_, until)| now > 0 && *until > now)
-	{
-		let kind = row.kind;
-		let host = format!("proof-{id}-{until}");
-		let url = url.to_owned();
-		let can_open = move || {
-			inspection.try_get().is_some_and(|state| {
-				state == Inspection::Idle || (mobile && state.permits(Some(until), now_ms()))
-			})
-		};
-		view = view
-			.child(chrome::Muted(l10n.review_media_expires()))
-			.child(Show(
-				move || !mobile && inspection.try_get() != Some(Inspection::Failed),
-				{
-					let host = host.clone();
-					move || View().id(host.clone())
-				},
-			))
-			.child(Show(can_open, move || {
-				let host = host.clone();
-				let url = url.clone();
-				chrome::Quiet::builder()
-					.label(l10n.me_link_review())
-					.on_press(move || {
-						if mounted.try_get_untracked() == Some(true) && can_open() {
-							inspection.set(Inspection::Loading);
-							open_media(&host, &url, kind, label, until, inspection, mounted);
-						}
-					})
-					.seed(seed + 5)
-					.build()
-			}))
-			.child(Show(
-				move || inspection.try_get() == Some(Inspection::Loading),
-				move || chrome::Loading(l10n.review_media_loading()),
-			))
-			.child(Show(
-				move || inspection.try_get() == Some(Inspection::Failed),
-				move || chrome::Muted(l10n.review_media_unavailable()),
-			));
-	} else {
-		view = view.child(chrome::Muted(l10n.review_media_unavailable()));
-	}
-	view.child(
-		chrome::Quiet::builder()
-			.label(l10n.review_media_reload())
-			.on_press(reload)
-			.seed(seed + 6)
-			.build(),
-	)
-}
-
-#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
-fn open_media(
-	_: &str,
-	url: &str,
-	kind: ProofKind,
-	_: &str,
-	until: u64,
-	inspection: RwSignal<Inspection>,
-	mounted: RwSignal<bool>,
-) {
-	let url = url.to_owned();
-	leptoskit::reactive::Executor::spawn_local(async move {
-		if mounted.try_get_untracked() != Some(true)
-			|| inspection.try_get_untracked() != Some(Inspection::Loading)
-		{
-			return;
-		}
-		let result = crate::host::inspect_review_media(&url, kind, until).await;
-		drop(url);
-		finish_inspection(inspection, mounted, result, until, now_ms());
-		if inspection.try_get_untracked() == Some(Inspection::Viewed(until)) {
-			// Hide the buttons at expiry even if there are no more user events.
-			let remaining = std::time::Duration::from_millis(until.saturating_sub(now_ms()));
-			// A rejected timer must also close access.
-			let _ = leptoskit::query::try_sleep(remaining).await;
-			if inspection.try_get_untracked() == Some(Inspection::Viewed(until)) {
-				inspection.set(Inspection::Failed);
-			}
-		}
-	});
-}
-
-// In the browser keep the player in its own shadow tree so a LeptosKit
-// redraw never replaces its controls.
-#[cfg(all(feature = "web", target_arch = "wasm32"))]
-fn open_media(
-	host: &str,
-	url: &str,
-	kind: ProofKind,
-	label: &str,
-	until: u64,
-	inspection: RwSignal<Inspection>,
-	_: RwSignal<bool>,
-) {
-	use wasm_bindgen::prelude::*;
-	let Some(tag) = media_tag(kind) else {
-		inspection.set(Inspection::Failed);
-		return;
-	};
-
-	#[wasm_bindgen(inline_js = r#"
-// Keep at most one original buffered, even in a long review queue.
-let closePrevious;
-export function inspectProof(id, source, tag, label, lifetime, notify) {
-    const host = document.getElementById(id);
-    if (!host || !lifetime) return notify("failed");
-    const url = new URL(source);
-    const local = ["http:", "https:"].includes(url.protocol) &&
-        url.pathname.startsWith("/_verily/local-evidence/") &&
-        (url.origin === location.origin || ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname));
-    const signed = url.protocol === "https:" && url.searchParams.has("X-Amz-Signature");
-    if ((!local && !signed) || !url.searchParams.get("versionId") ||
-        url.username || url.password || url.hash) return notify("failed");
-    closePrevious?.("closed");
-    const root = host.shadowRoot || host.attachShadow({mode: "open"});
-    const media = document.createElement(tag);
-    const request = new AbortController();
-    let objectUrl;
-    const stop = state => {
-        if (request.signal.aborted) return;
-        if (closePrevious === stop) closePrevious = undefined;
-        request.abort();
-        clearTimeout(timer);
-        observer.disconnect();
-        if (tag !== "img") media.pause();
-        media.removeAttribute("src");
-        media.remove();
-        if (objectUrl) URL.revokeObjectURL(objectUrl);
-        notify(state);
-    };
-    const observer = new MutationObserver(() => {
-        if (!host.isConnected || host.id !== id) stop("closed");
-    });
-    observer.observe(document.body, {childList: true, subtree: true, attributeFilter: ["id"]});
-    const timer = setTimeout(() => stop("failed"), lifetime);
-    closePrevious = stop;
-    media.style.cssText = "display:block;width:100%;max-height:65vh;object-fit:contain";
-    media.setAttribute("aria-label", label);
-    media.onerror = () => stop("failed");
-    const viewed = () => {
-        if (tag === "video" && !media.videoWidth) return stop("failed");
-        if (!request.signal.aborted && host.isConnected && host.id === id) notify("viewed");
-    };
-    if (tag === "img") {
-        media.alt = label;
-        media.onload = viewed;
-    } else {
-        media.controls = true;
-        media.playsInline = true;
-        media.disableRemotePlayback = true;
-        media.disablePictureInPicture = true;
-        media.setAttribute("controlslist", "nodownload noremoteplayback");
-        media.addEventListener("loadeddata", () => {
-            if (!request.signal.aborted) notify("play");
-        }, {once: true});
-        media.onplaying = viewed;
-    }
-    // Never navigate to a bearer URL or expose it to the player or its menus.
-    fetch(url, {credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
-                   cache: "no-store", signal: request.signal})
-        .then(response => response.ok ? response.blob() : Promise.reject())
-        .then(blob => {
-            if (request.signal.aborted) return;
-            const types = {
-                img: ["image/jpeg", "image/png", "image/webp", "image/heic"],
-                video: ["video/mp4", "video/webm", "video/quicktime"],
-                audio: ["audio/mp4", "audio/m4a", "audio/webm", "audio/aac", "audio/ogg", "audio/wav"]
-            };
-            if (!blob.size || !types[tag].includes(blob.type)) return stop("failed");
-            objectUrl = URL.createObjectURL(blob);
-            root.replaceChildren(media);
-            media.src = objectUrl;
-        })
-        .catch(() => stop("failed"));
-}
-"#)]
-	extern "C" {
-		#[wasm_bindgen(catch, js_name = inspectProof)]
-		fn inspect_proof(
-			id: &str,
-			url: &str,
-			tag: &str,
-			label: &str,
-			lifetime: u32,
-			notify: JsValue,
-		) -> Result<(), JsValue>;
-	}
-
-	let notify = Closure::<dyn Fn(String)>::new(move |event: String| {
-		if matches!(inspection.try_get(), None | Some(Inspection::Failed)) {
-			return;
-		}
-		inspection.set(match event.as_str() {
-			"viewed" if now_ms() < until => Inspection::Viewed(until),
-			"play" => Inspection::AwaitingPlay,
-			"closed" => Inspection::Idle,
-			_ => Inspection::Failed,
-		});
-	});
-	let lifetime = u32::try_from(until.saturating_sub(now_ms()).min(300_000)).unwrap_or_default();
-	if inspect_proof(host, url, tag, label, lifetime, notify.into_js_value()).is_err() {
-		inspection.set(Inspection::Failed);
-	}
-}
-
-/// One open moderation report awaiting reviewer action.
-#[component]
-fn ModerationCard(case: ModerationCaseRow) -> Element {
-	let l10n = use_l10n();
-	let seed = chrome::seed_for(&case.id);
-	let note = remember(&format!("moderation.{}.note", case.id), String::new);
-	let feedback = remember(&format!("moderation.{}.feedback", case.id), String::new);
-	let decide = use_mutation(
-		mutation_scope::<ReviewModerationCase>()
-			.with_on_success_async(move |args| async move {
-				feedback.set(l10n.review_saved().to_owned());
-				args.client
-					.invalidate_scope(&query_scope::<ListModerationQueue>())
-					.await;
-			})
-			.with_on_error(move |_| {
-				feedback.set(l10n.review_save_failed().to_owned());
-			}),
-	);
-	let clear_id = case.id.clone();
-	let remove_id = case.id.clone();
-	let notes = case.notes.clone();
-	chrome::Card(
-		seed,
-		Fragment::new()
-			.with(chrome::Chip(
-				Role::Review,
-				l10n.moderation_case_status(&case.status),
-				seed + 1,
-			))
-			.with(
-				View()
-					.class("flex flex-col gap-1")
-					.child(chrome::Title(l10n.moderation_reason(&case.reason)))
-					.children(notes.map(chrome::Body))
-					.children(
-						case.held
-							.then(|| chrome::Body(l10n.moderation_held().to_owned())),
-					),
-			)
-			.with(
-				chrome::Field::builder()
-					.label(l10n.review_note_label())
-					.value(note.get())
-					.placeholder(l10n.review_note_hint())
-					.on_change(move |next| note.set(next.to_owned()))
-					.seed(seed + 2)
-					.build(),
-			)
-			.with(
-				View()
-					.class("flex flex-row flex-wrap items-center justify-end gap-3")
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.moderation_clear_case())
-							.disabled(decide.is_pending())
-							.on_press(move || {
-								decide.mutate(ReviewModerationCase {
-									case_id: clear_id.clone(),
-									new_status: "cleared".to_owned(),
-									note: note.get(),
-								});
-							})
-							.seed(seed + 3)
-							.build(),
-					)
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.moderation_mark_removed())
-							.disabled(decide.is_pending())
-							.on_press(move || {
-								decide.mutate(ReviewModerationCase {
-									case_id: remove_id.clone(),
-									new_status: "removed".to_owned(),
-									note: note.get(),
-								});
-							})
-							.seed(seed + 4)
-							.build(),
-					),
-			)
-			.with(Show(
-				move || !feedback.get().is_empty(),
-				move || chrome::Body(feedback.get()),
+				move || chrome::Body(message.get()).role(AriaRole::Alert),
 			)),
 	)
 }
 
 #[cfg(test)]
 mod tests {
+	use std::cell::Cell;
+	use std::sync::{Arc, Mutex};
+
 	use super::*;
+	use crate::model::ProofKind;
+	use crate::model::ProofMeasurement;
+	use crate::proof_media::Player;
+	use crate::proof_media::finish_inspection;
 	use leptoskit::native::Role as AriaRole;
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
+	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::{Finder, WidgetTester};
+
+	use crate::model::ModerationCaseDetail;
+	use crate::ops::{GetModerationCase, ReviewModerationCase};
+	use crate::partner_test::{
+		ButtonState, Visit, any_action, any_escrow, assert_one_request_per_press, button, tester,
+	};
+	use crate::routes::Route;
 
 	#[test]
 	fn media_needs_confirmation_for_the_current_queue_result() {
@@ -712,7 +450,7 @@ mod tests {
 			let inspection = first.clone().cards()[0].1;
 			assert!(!inspection.get().permits(None, 99));
 			assert!(!inspection.get().permits(Some(100), 99));
-			inspection.set(Inspection::Viewed(100));
+			inspection.set(Inspection::seen(100));
 			assert!(first.clone().cards()[0].1.get().permits(Some(100), 99));
 			assert!(!inspection.get().permits(None, 99));
 			assert!(!inspection.get().permits(Some(101), 99));
@@ -725,14 +463,14 @@ mod tests {
 	#[test]
 	fn only_a_view_of_the_current_unexpired_link_allows_a_decision() {
 		for state in [
-			Inspection::Idle,
-			Inspection::Loading,
-			Inspection::AwaitingPlay,
-			Inspection::Failed,
+			Inspection::default(),
+			Player::Loading.into(),
+			Player::AwaitingPlay.into(),
+			Player::Failed.into(),
 		] {
 			assert!(!state.permits(Some(100), 99));
 		}
-		let viewed = Inspection::Viewed(100);
+		let viewed = Inspection::seen(100);
 		assert!(viewed.permits(Some(100), 99));
 		assert!(!viewed.permits(Some(100), 0));
 		assert!(!viewed.permits(None, 99));
@@ -748,7 +486,7 @@ mod tests {
 		let mount = || {
 			render.with(|| {
 				shared.provide();
-				mounted_review()
+				mounted_page("review.mounted")
 			})
 		};
 		let mounted = mount();
@@ -757,39 +495,43 @@ mod tests {
 		render.cleanup();
 		mount();
 		for (reply, now, expected) in [
-			(Ok(false), 99, Inspection::Idle),
-			(Err(HostFault::Rejected), 99, Inspection::Failed),
-			(Err(HostFault::PluginMissing), 99, Inspection::Failed),
-			(Ok(true), 0, Inspection::Failed),
-			(Ok(true), 100, Inspection::Failed),
-			(Ok(true), 99, Inspection::Viewed(100)),
+			(Ok(false), 99, Inspection::default()),
+			(Err(HostFault::Rejected), 99, Player::Failed.into()),
+			(Err(HostFault::PluginMissing), 99, Player::Failed.into()),
+			(Ok(true), 0, Player::Failed.into()),
+			(Ok(true), 100, Player::Failed.into()),
+			(Ok(true), 99, Inspection::seen(100)),
 		] {
-			inspection.set(Inspection::Loading);
+			inspection.set(Player::Loading.into());
 			finish_inspection(inspection, mounted, reply, 100, now);
 			assert_eq!(inspection.get(), expected);
 		}
-		inspection.set(Inspection::Loading);
+		// Opening it again and leaving at once keeps the look they had.
+		inspection.set(Inspection::seen(100).with(Player::Loading));
+		finish_inspection(inspection, mounted, Ok(false), 100, 99);
+		assert_eq!(inspection.get(), Inspection::seen(100));
+		inspection.set(Player::Loading.into());
 		render.cleanup();
 		finish_inspection(inspection, mounted, Ok(true), 100, 99);
-		assert_eq!(inspection.get(), Inspection::Idle);
+		assert_eq!(inspection.get(), Inspection::default());
 	}
 
 	#[test]
 	fn late_success_cannot_unlock_a_reloaded_row_with_the_same_deadline() {
 		Owner::new().with(|| {
-			let mounted = mounted_review();
+			let mounted = mounted_page("review.mounted");
 			let row = proof(ProofKind::Audio, true);
 			let first = ReviewQueue::new(vec![row.clone()]);
 			let old = first.clone().cards()[0].1;
-			old.set(Inspection::Loading);
-			assert_eq!(first.clone().cards()[0].1.get(), Inspection::Loading);
+			old.set(Player::Loading.into());
+			assert_eq!(first.clone().cards()[0].1.get(), Player::Loading.into());
 			drop(first);
 			let next = ReviewQueue::new(vec![row]);
 			let current = next.clone().cards()[0].1;
-			current.set(Inspection::Loading);
+			current.set(Player::Loading.into());
 			finish_inspection(old, mounted, Ok(true), 100, 99);
 			assert_eq!(old.try_get(), None);
-			assert_eq!(current.get(), Inspection::Loading);
+			assert_eq!(current.get(), Player::Loading.into());
 		});
 	}
 
@@ -803,6 +545,9 @@ mod tests {
 			spoken_word: (kind == ProofKind::Audio).then(|| "lantern".into()),
 			kind,
 			reason: "challenge_word_unclear".into(),
+			accept_only: false,
+			submitted_at: None,
+			pays: None,
 			measured: None,
 			media_review_url: linked
 				.then(|| "https://example.invalid/?versionId=private-version".into()),
@@ -841,10 +586,14 @@ mod tests {
 	}
 
 	fn card(kind: ProofKind, linked: bool) -> WidgetTester {
-		card_in_state(kind, linked, Inspection::Idle)
+		card_in_state(kind, linked, Inspection::default())
 	}
 
 	fn card_in_state(kind: ProofKind, linked: bool, state: Inspection) -> WidgetTester {
+		card_of(proof(kind, linked), state)
+	}
+
+	fn card_of(row: ReviewRow, state: Inspection) -> WidgetTester {
 		crate::test_runtime::install();
 		let owner = Owner::new();
 		let shared = crate::Shared::new();
@@ -854,10 +603,11 @@ mod tests {
 				owner.with(|| {
 					shared.provide();
 					review_card(
-						proof(kind, linked),
+						row.clone(),
 						RwSignal::new(state),
-						mounted_review(),
+						mounted_page("review.mounted"),
 						reload_queue(),
+						mutation_scope::<ReviewAttempt>(),
 					)
 				})
 			},
@@ -884,7 +634,11 @@ mod tests {
 
 	#[test]
 	fn proof_that_cannot_be_opened_says_what_was_measured() {
-		let code = card(ProofKind::VenueCode, false).tree();
+		let row = ReviewRow {
+			measured: Some(ProofMeasurement::VenueCode),
+			..proof(ProofKind::VenueCode, false)
+		};
+		let code = card_of(row, Inspection::default()).tree();
 		assert!(code.contains("What Verily measured"));
 		assert!(code.contains("The venue code was right."));
 		// A recording speaks for itself until the server measured something.
@@ -893,12 +647,45 @@ mod tests {
 	}
 
 	#[test]
+	fn a_card_says_when_the_proof_was_sent_and_what_it_pays() {
+		let row = ReviewRow {
+			submitted_at: Some("2025-03-09T07:05:42.5+00:00".into()),
+			pays: Some("2.5 USDC".into()),
+			..proof(ProofKind::Presence, false)
+		};
+		let tester = card_of(row, Inspection::default());
+		for text in ["Sent 9 March 2025, 07:05 UTC", "Pays 2.5 USDC"] {
+			assert_eq!(tester.find_all(&Finder::text(text)).len(), 1, "{text}");
+		}
+		let unpaid = card(ProofKind::Presence, false).tree();
+		assert!(!unpaid.contains("Pays ") && !unpaid.contains("Sent "));
+	}
+
+	#[test]
+	fn a_verified_attempt_that_only_waits_for_its_reward_cannot_be_rejected() {
+		let row = ReviewRow {
+			accept_only: true,
+			reason: "payout_review".into(),
+			..proof(ProofKind::Presence, false)
+		};
+		let tester = card_of(row, Inspection::default());
+		assert!(tester.tree().contains("Why it's here: Large reward"));
+		assert!(tester.tree().contains("This attempt is already verified."));
+		for (label, count) in [("Accept", 1), ("Reject", 0)] {
+			let found = tester.find_all(&Finder::aria_role(AriaRole::Button, label));
+			assert_eq!(found.len(), count, "{label}");
+		}
+		let usual = card(ProofKind::Presence, false).tree();
+		assert!(!usual.contains("already verified"));
+	}
+
+	#[test]
 	fn media_decisions_appear_only_for_a_matching_viewed_link() {
-		let viewed = Inspection::Viewed(i64::MAX as u64);
+		let viewed = Inspection::seen(i64::MAX as u64);
 		for (linked, state, visible) in [
-			(true, Inspection::Loading, false),
-			(true, Inspection::Failed, false),
-			(true, Inspection::Viewed(1), false),
+			(true, Player::Loading.into(), false),
+			(true, Player::Failed.into(), false),
+			(true, Inspection::seen(1), false),
 			(false, viewed, false),
 			(true, viewed, true),
 		] {
@@ -950,5 +737,327 @@ mod tests {
 					.is_ok()
 			);
 		}
+	}
+
+	fn queues(client: &QueryClient, proofs: &[&str], cases: &[&str]) {
+		let proofs = proofs.iter().map(|id| ReviewRow {
+			id: (*id).into(),
+			..proof(ProofKind::Presence, false)
+		});
+		let cases = cases.iter().map(|id| ModerationCaseRow {
+			id: (*id).into(),
+			target_kind: "action".into(),
+			target_id: "river".into(),
+			reason: "spam".into(),
+			status: "open".into(),
+			notes: None,
+			held: false,
+			can_appeal: false,
+			owned: false,
+			title: None,
+		});
+		client.set_query_data(&private_queue(), (), ReviewQueue::new(proofs.collect()));
+		client.set_query_data(
+			&query_scope::<ListModerationQueue>(),
+			ListModerationQueue {}.into(),
+			cases.collect(),
+		);
+	}
+
+	/// A reviewer can decide proof on their own action, whose page and row in
+	/// "Your actions" say how many are being checked. Its reward card says how
+	/// much of the escrow is owed to people.
+	#[test]
+	fn a_saved_decision_makes_the_creators_counts_and_reward_ask_again() {
+		for saved in [true, false] {
+			crate::test_runtime::install();
+			let owner = Owner::new();
+			let shared = crate::Shared::new();
+			let client = owner.with(|| {
+				shared.provide();
+				use_query_client()
+			});
+			let page = GetAction {
+				action_id: "river".into(),
+			};
+			client.set_query_data(
+				&query_scope::<GetAction>(),
+				page.clone().into(),
+				any_action(),
+			);
+			client.set_query_data(
+				&query_scope::<ListMyActions>(),
+				ListMyActions {}.into(),
+				Vec::new(),
+			);
+			let escrow = GetRewardEscrow {
+				action_id: "river".into(),
+			};
+			client.set_query_data(
+				&query_scope::<GetRewardEscrow>(),
+				escrow.clone().into(),
+				any_escrow(),
+			);
+			let mut ui = WidgetTester::new(
+				move || {
+					owner.cleanup();
+					owner.with(|| {
+						review_card(
+							proof(ProofKind::Presence, false),
+							RwSignal::new(Inspection::default()),
+							mounted_page("review.mounted"),
+							reload_queue(),
+							MutationScope::new(move |_| {
+								std::future::ready(Ok(ReviewDecision { saved }))
+							}),
+						)
+					})
+				},
+				390.0,
+				844.0,
+			)
+			.unwrap();
+			ui.enter_text(&note_field(), "I looked at it.").unwrap();
+			ui.tap(&Finder::aria_role(AriaRole::Button, "Accept"))
+				.unwrap();
+			crate::test_runtime::settle();
+			let page = client.get_query_state(&query_scope::<GetAction>(), &page.into());
+			let hub =
+				client.get_query_state(&query_scope::<ListMyActions>(), &ListMyActions {}.into());
+			assert_eq!(
+				page.unwrap().meta.is_invalidated,
+				saved,
+				"the action's page"
+			);
+			assert_eq!(hub.unwrap().meta.is_invalidated, saved, "your actions");
+			let reward = client.get_query_state(&query_scope::<GetRewardEscrow>(), &escrow.into());
+			assert_eq!(reward.unwrap().meta.is_invalidated, saved, "its reward");
+		}
+	}
+
+	const FAILED: &str = "We couldn't save that decision. Try again.";
+
+	#[test]
+	fn one_press_decides_proof_once_and_says_so_until_the_answer() {
+		assert_one_request_per_press::<ReviewAttempt>(
+			|| {
+				let mut page = Visit::open(Route::Reviews, |client| {
+					queues(client, &["one", "two"], &[])
+				});
+				for row in 0..2 {
+					page.write("Note for the record", row, "Seen.");
+				}
+				page
+			},
+			&["Accept", "Reject"],
+			"Saving…",
+			FAILED,
+		);
+	}
+
+	fn note_field() -> Finder {
+		Finder::aria_role(AriaRole::TextBox, "Note for the record")
+	}
+
+	#[test]
+	fn proof_cannot_be_decided_without_a_note() {
+		let mut page = Visit::open(Route::Reviews, |client| queues(client, &["one"], &[]));
+		for (note, state) in [
+			("", ButtonState::Disabled),
+			("  ", ButtonState::Disabled),
+			("Seen.", ButtonState::Ready),
+		] {
+			page.ui.enter_text(&note_field(), note).unwrap();
+			for choice in ["Accept", "Reject"] {
+				assert_eq!(page.state(choice), [state], "{choice}: {note:?}");
+			}
+		}
+	}
+
+	/// Rejects proof, which the server refuses with `code`. The proof leaves the
+	/// queue then, unless it `waits`.
+	fn refused(code: &'static str, waits: bool) -> WidgetTester {
+		refused_and_read(code, (!waits).then(Vec::new))
+	}
+
+	/// The same, and what the page then gets when it reads the queue again.
+	fn refused_and_read(code: &'static str, now: Option<Vec<ReviewRow>>) -> WidgetTester {
+		crate::test_runtime::set_clock(0);
+		let known = Arc::new(Mutex::new(None::<QueryClient>));
+		let queries = known.clone();
+		let mut ui = tester(move || {
+			queries.lock().unwrap().get_or_insert_with(|| {
+				let client = use_query_client();
+				queues(&client, &["one"], &[]);
+				client
+			});
+			let server = MutationScope::new(move |_: ReviewAttempt| {
+				std::future::ready(Err::<ReviewDecision, _>(FnError::Server(code.into())))
+			});
+			let waiting = use_query(private_queue(), || ());
+			let l10n = use_l10n();
+			View()
+				.child(DecidedNote(PROOF, l10n.review_decided_first()))
+				.children(
+					waiting
+						.data()
+						.into_iter()
+						.flat_map(|queue| queue.rows)
+						.map(|row| {
+							review_card(
+								row,
+								RwSignal::new(Inspection::default()),
+								mounted_page("review.mounted"),
+								reload_queue(),
+								server.clone(),
+							)
+						}),
+				)
+		});
+		ui.enter_text(&note_field(), "The river isn't in it.")
+			.unwrap();
+		ui.tap(&button("Reject")).unwrap();
+		crate::test_runtime::settle();
+		if let Some(rows) = now {
+			// No call can leave a unit test.
+			let client = known.lock().unwrap().clone().unwrap();
+			client.set_query_data(&private_queue(), (), ReviewQueue::new(rows));
+			crate::test_runtime::advance(std::time::Duration::from_mins(5));
+		}
+		ui.pump();
+		ui
+	}
+
+	#[test]
+	fn a_refused_decision_says_what_trying_again_cannot_change() {
+		const TOO_LONG: &str = "That's too long. Use up to 500 characters.";
+		for (code, said) in [
+			("reviewNote", [1, 0]),
+			("network", [0, 1]),
+			// The proof's player says that its link is over.
+			("reviewMediaUnavailable", [0, 0]),
+		] {
+			let ui = refused(code, true);
+			let shown = [TOO_LONG, FAILED].map(|words| {
+				ui.find_all(&Finder::aria_role(AriaRole::Alert, words))
+					.len()
+			});
+			assert_eq!(shown, said, "{code}");
+		}
+	}
+
+	#[test]
+	fn proof_that_was_verified_before_its_rejection_is_not_offered_to_try_again() {
+		let now = ReviewRow {
+			id: "one".into(),
+			accept_only: true,
+			..proof(ProofKind::Presence, false)
+		};
+		let ui = refused_and_read("reviewAcceptOnly", Some(vec![now]));
+		let says = "This attempt was verified in the meantime, so your decision wasn't saved.";
+		let said = Finder::aria_role(AriaRole::Alert, says);
+		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
+		assert!(ui.find_all(&Finder::text(FAILED)).is_empty());
+		let offered = ["Accept", "Reject"].map(|label| ui.find_all(&button(label)).len());
+		assert_eq!(offered, [1, 0]);
+	}
+
+	/// Its card is gone, and with it everything that the card could say.
+	#[test]
+	fn proof_that_someone_else_decided_first_is_named_above_the_others() {
+		let first = "That proof no longer needs a decision, so yours wasn't saved.";
+		for code in ["reviewClosed", "notFound", "accountClosed"] {
+			let ui = refused(code, false);
+			let said = Finder::aria_role(AriaRole::Alert, first);
+			assert_eq!(ui.find_all(&said).len(), 1, "{code}: {}", ui.tree());
+			assert!(ui.find_all(&Finder::text(FAILED)).is_empty(), "{code}");
+			assert!(ui.find_all(&button("Reject")).is_empty(), "{code}");
+		}
+	}
+
+	/// Both reports, opened and with a reason, so that they can be decided.
+	fn opened_reports() -> Visit {
+		let mut page = Visit::open(Route::Reviews, |client| {
+			queues(client, &[], &["one", "two"]);
+			let cases = client
+				.get_query_data(
+					&query_scope::<ListModerationQueue>(),
+					&ListModerationQueue {}.into(),
+				)
+				.unwrap();
+			for case in cases {
+				client.set_query_data(
+					&query_scope::<GetModerationCase>(),
+					GetModerationCase {
+						case_id: case.id.clone(),
+					}
+					.into(),
+					ModerationCaseDetail {
+						case,
+						reported: None,
+						decided_by_viewer: false,
+						audit: Vec::new(),
+					},
+				);
+			}
+		});
+		for row in 0..2 {
+			// An opened report no longer offers to be opened.
+			page.press("See the report", 0);
+			page.write("Note for the record", row, "Seen.");
+		}
+		page
+	}
+
+	#[test]
+	fn a_report_that_cannot_be_read_again_is_not_asked_for_without_end() {
+		thread_local! {
+			static ASKED: Cell<usize> = const { Cell::new(0) };
+		}
+		crate::test_runtime::set_clock(1_800_000_000_000);
+		let mut page = Visit::open(Route::Reviews, |client| {
+			queues(client, &[], &["one"]);
+			let queue = client.get_query_data(
+				&query_scope::<ListModerationQueue>(),
+				&ListModerationQueue {}.into(),
+			);
+			let case = queue.unwrap().remove(0);
+			let read = GetModerationCase {
+				case_id: case.id.clone(),
+			};
+			let server = QueryScope::new(|_: Args<GetModerationCase>| {
+				ASKED.set(ASKED.get() + 1);
+				std::future::ready(Err(FnError::Server("notReviewer".into())))
+			})
+			.with_name(query_scope::<GetModerationCase>().name());
+			let detail = ModerationCaseDetail {
+				case,
+				reported: None,
+				decided_by_viewer: false,
+				audit: Vec::new(),
+			};
+			client.set_query_data(&server, read.into(), detail);
+		});
+		page.press("See the report", 0);
+		drop(
+			page.client
+				.invalidate_scope(&query_scope::<GetModerationCase>()),
+		);
+		for _ in 0..5 {
+			crate::test_runtime::advance(std::time::Duration::from_secs(10));
+			page.ui.pump();
+		}
+		// One read, which the query itself tries three times more.
+		assert_eq!(ASKED.get(), 4);
+	}
+
+	#[test]
+	fn one_press_decides_a_report_once_and_says_so_until_the_answer() {
+		assert_one_request_per_press::<ReviewModerationCase>(
+			opened_reports,
+			&["Clear case", "Put on hold", "Mark as removed"],
+			"Saving…",
+			FAILED,
+		);
 	}
 }

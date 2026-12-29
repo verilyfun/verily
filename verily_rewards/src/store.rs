@@ -4,8 +4,6 @@
 //! transaction that accepts the attempt. The same attempt returns the row it
 //! already has.
 
-use std::str::FromStr;
-
 use chrono::{DateTime, Duration, Utc};
 use leptoskit_db::Connection;
 use leptoskit_db::DbError;
@@ -28,19 +26,34 @@ use verily_shared::{
 	RewardProblem, RewardSummary, RewardTermsDraft, Timestamp,
 };
 
-use crate::chain::{self, OpenEscrowTerms};
+use crate::chain::{self, OpenEscrowTerms, RecentBlockhash};
 use crate::config::Rewards;
 use crate::decide::{
-	self, EscrowInput, EscrowState, EscrowUnknown, ExpectedEscrow, OpenEscrow, ReleaseOutcome,
-	StoredExpiry, confirmed_release_signature, inspect_funding, publish_block,
-	review_blocks_release,
+	self, EscrowInput, EscrowState, EscrowUnknown, ExpectedEscrow, OpenEscrow, StoredExpiry,
+	confirmed_release_signature, inspect_funding, publish_block, review_blocks_release,
 };
-use crate::gateway::read_escrow_parts;
+use crate::gateway::EscrowSnapshot;
 use crate::schema::{
 	ActionRow, NewActionRow, NewPayoutWalletRow, NewRewardPayoutRow, NewRewardPoolRow,
 	NewWalletLinkChallengeRow, PayoutWalletRow, RewardPayoutRow, RewardPoolRow,
 	WalletLinkChallengeRow,
 };
+
+mod release;
+mod watch;
+
+pub use release::{
+	PayoutGate, ReleaseReport, postpone_payout, release_due_payout, release_payout,
+	waits_for_review,
+};
+pub use watch::watch_escrows;
+
+/// How long a wallet has to open the escrow after the transaction is built, by
+/// the chain's clock.
+///
+/// The same wallet can ask again at once, so this keeps only another wallet
+/// waiting.
+const OPEN_WINDOW_SECONDS: i64 = 300;
 
 /// A payout index that will not be replaced on retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,15 +103,6 @@ impl From<DbError> for RewardsError {
 	}
 }
 
-/// Result of a release attempt. The index on the payout does not change.
-#[derive(Clone, Debug)]
-pub struct ReleaseReport {
-	/// Payout after the attempt.
-	pub payout: RewardPayoutView,
-	/// Why it paid or did not.
-	pub outcome: ReleaseOutcome,
-}
-
 /// Where a creator's escrow stands. Each stage allows at most one step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscrowStage {
@@ -138,6 +142,19 @@ pub struct CreatorEscrow {
 	pub decimals: i64,
 	/// The escrow's refund date, while there is one to wait for.
 	pub returnable_from: Option<Timestamp>,
+	/// Set when this escrow can't fund the reward, and only then: nobody earns
+	/// anything from it, and its creator can still take the money back.
+	pub mismatch: Option<MismatchedEscrow>,
+}
+
+/// What the stored reward can't say about an escrow that doesn't match it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MismatchedEscrow {
+	/// It holds another token than the reward's. Nothing here knows that token,
+	/// so its amounts have no symbol and no decimal places.
+	pub other_token: bool,
+	/// Days from its end to its refund date, rounded up.
+	pub refund_delay_days: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,6 +167,29 @@ struct StoredRequirement {
 pub async fn create_action(
 	connection: &impl Connection,
 	rewards: &Rewards,
+	creator_id: Uuid,
+	display_name: &str,
+	request: &CreateActionDefinitionRequest,
+) -> Result<ActionOpportunity, RewardsError> {
+	create_action_with_id(
+		connection,
+		rewards,
+		leptoskit_db::Id::new(),
+		creator_id,
+		display_name,
+		request,
+	)
+	.await
+}
+
+/// Creates a draft like [`create_action`], under an id the caller chose.
+///
+/// An id that is taken is a [`RewardsError::Conflict`], and on Postgres that
+/// also ends the caller's transaction.
+pub async fn create_action_with_id(
+	connection: &impl Connection,
+	rewards: &Rewards,
+	id: leptoskit_db::Id<ActionRow>,
 	creator_id: Uuid,
 	display_name: &str,
 	request: &CreateActionDefinitionRequest,
@@ -170,6 +210,7 @@ pub async fn create_action(
 	}
 	let action = insert_action(
 		connection,
+		id,
 		creator_id,
 		display_name,
 		request,
@@ -199,6 +240,7 @@ pub async fn create_private_action(
 	}
 	insert_action(
 		connection,
+		leptoskit_db::Id::new(),
 		creator_id,
 		display_name,
 		request,
@@ -209,13 +251,14 @@ pub async fn create_private_action(
 
 async fn insert_action(
 	connection: &impl Connection,
+	id: leptoskit_db::Id<ActionRow>,
 	creator_id: Uuid,
 	display_name: &str,
 	request: &CreateActionDefinitionRequest,
 	status: ActionDefinitionStatus,
 ) -> Result<ActionRow, RewardsError> {
 	let now = Utc::now();
-	Ok(NewActionRow {
+	let mut action = NewActionRow {
 		creator_id,
 		action_key: request.action_key.clone(),
 		revision: 1,
@@ -234,8 +277,13 @@ async fn insert_action(
 		created_at: now,
 		updated_at: now,
 	}
-	.insert(connection)
-	.await?)
+	.into_row();
+	action.id = id;
+	// `NewActionRow::insert` does the same, but always picks the id itself.
+	leptoskit_db::insert_many(connection, vec![action])
+		.await?
+		.pop()
+		.ok_or(RewardsError::Store)
 }
 
 /// Replaces a draft. Reward terms lock once funding has been prepared.
@@ -327,7 +375,8 @@ pub async fn publish_action(
 	expected_revision: i64,
 ) -> Result<ActionOpportunity, RewardsError> {
 	let mut action = owned_action(connection, creator_id, action_id).await?;
-	match parse_action(&action.status) {
+	let status = parse_action(&action.status);
+	match status {
 		Some(ActionDefinitionStatus::Draft | ActionDefinitionStatus::Paused) => {}
 		// A retried request still carries the revision it read before the
 		// publish that succeeded. An older one saw other contents.
@@ -351,6 +400,16 @@ pub async fn publish_action(
 	}
 	ensure_can_go_live(connection, action.id).await?;
 	let now = Utc::now();
+	// A paused action resumes as it was published, and a reward that is over
+	// promises nothing.
+	if status == Some(ActionDefinitionStatus::Draft)
+		&& let Some(pool) = pool_for_action(connection, action.id).await?
+		&& parse_status(&pool.status) == Some(RewardPoolStatus::Funded)
+		&& now < pool.expires_at
+	{
+		ensure_not_closed(action.closes_at, now)?;
+		ensure_earnable(&action, &pool)?;
+	}
 	action.status = name(&ActionDefinitionStatus::Active);
 	action.published_at.get_or_insert(now);
 	action.revision += 1;
@@ -367,6 +426,12 @@ pub async fn publish_action(
 /// is not a funding result: the pool stays `awaitingFunding` until
 /// [`confirm_funding`] reads the escrow from chain state. A missing gateway or
 /// endpoint fails closed and leaves the row untouched, so a retry is safe.
+///
+/// A pool is given one escrow. Asking again while the recorded one is on chain
+/// is refused as `escrowExists`, and with another wallet, whose escrow would
+/// have another address, as `fundingPending` until the first can no longer
+/// open. See [`funding_lapsed`]. A server on another network than the one the
+/// pool was prepared for can't tell, so it is `rewardsUnavailable` there.
 pub async fn prepare_funding(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -375,7 +440,7 @@ pub async fn prepare_funding(
 	creator_wallet: &str,
 ) -> Result<RewardFundingPlan, RewardsError> {
 	let action = owned_action(connection, creator_id, action_id).await?;
-	let mut pool = pool_for_action(connection, action.id)
+	let pool = pool_for_action(connection, action.id)
 		.await?
 		.ok_or(RewardsError::Authoring(
 			ActionAuthoringProblem::RewardNeedsDraft,
@@ -392,8 +457,16 @@ pub async fn prepare_funding(
 		return Err(RewardsError::Unavailable);
 	}
 	let creator = parse_address(creator_wallet)?;
-	let terms = fundable_terms(rewards, &pool, creator)?;
 	let (escrow, _bump) = derived_escrow(rewards, &creator, pool.chain_pool_id)?;
+	let clock = match pool.escrow_address {
+		Some(_) => ensure_one_escrow(rewards, &pool, escrow).await?,
+		None => escrow_snapshot(rewards, escrow).await?.unix_time,
+	};
+	let open_before = clock.saturating_add(OPEN_WINDOW_SECONDS);
+	// Payouts can end when the action closes, and then this is what's wrong.
+	ensure_not_closed(action.closes_at, Utc::now())?;
+	let terms = fundable_terms(rewards, &pool, creator, open_before)?;
+	ensure_earnable(&action, &pool)?;
 	let mint = rewards.mint_address();
 	let (Some(vault), Some(creator_token)) = (
 		chain::associated_token_address(escrow, mint),
@@ -410,14 +483,19 @@ pub async fn prepare_funding(
 		mint,
 		terms,
 	);
-	let unsigned_transaction = creator_transaction(rewards, creator, &[instruction]).await?;
-	pool.status = name(&RewardPoolStatus::AwaitingFunding);
-	pool.creator_wallet = Some(creator.to_string());
-	pool.escrow_address = Some(escrow.to_string());
-	pool.funding_signature = None;
-	pool.funded_at = None;
-	pool.updated_at = Utc::now();
-	pool.save(connection).await?;
+	let recent = recent_blockhash(rewards).await?;
+	let unsigned_transaction = chain::build_creator_transaction(creator, recent, &[instruction])
+		.map_err(|_| RewardsError::Unavailable)?;
+	let mut asked = pool.clone();
+	asked.status = name(&RewardPoolStatus::AwaitingFunding);
+	asked.creator_wallet = Some(creator.to_string());
+	asked.escrow_address = Some(escrow.to_string());
+	// An earlier transaction for the same escrow may have a later deadline.
+	asked.funding_open_before = pool.funding_open_before.max(Some(open_before));
+	asked.funding_signature = None;
+	asked.funded_at = None;
+	asked.updated_at = Utc::now();
+	replace_pool(connection, &pool, &mut asked).await?;
 	Ok(RewardFundingPlan {
 		pool_id: pool.chain_pool_id,
 		cluster: rewards.cluster,
@@ -434,11 +512,130 @@ pub async fn prepare_funding(
 	})
 }
 
+/// Refuses a transaction that opens `wanted` while the escrow recorded on
+/// `pool` is on chain, or could still appear there and is another one.
+///
+/// The same escrow can be asked for again: the program opens an address once.
+///
+/// Returns the chain's clock from the same read.
+async fn ensure_one_escrow(
+	rewards: &Rewards,
+	pool: &RewardPoolRow,
+	wanted: Address,
+) -> Result<i64, RewardsError> {
+	let recorded = recorded_escrow(rewards, pool)?;
+	let snapshot = escrow_snapshot(rewards, recorded).await?;
+	if decide::opened(snapshot.escrow.as_ref()).is_some()
+		|| seen_at_confirmed(rewards, recorded).await?
+	{
+		return Err(RewardsError::Reward(RewardProblem::EscrowExists));
+	}
+	if recorded != wanted && !funding_lapsed(pool, &snapshot) {
+		return Err(RewardsError::Reward(RewardProblem::FundingPending));
+	}
+	Ok(snapshot.unix_time)
+}
+
+/// The address of the escrow recorded on `pool`, to look for on chain.
+///
+/// An escrow has the same address on every network, so it can be missing only
+/// because this server is on another one than the pool was prepared for. What
+/// such a server sees says nothing about the pool.
+fn recorded_escrow(rewards: &Rewards, pool: &RewardPoolRow) -> Result<Address, RewardsError> {
+	if !same_network(rewards, pool) {
+		return Err(RewardsError::Unavailable);
+	}
+	expected_address(pool)
+}
+
+/// Whether the pool's escrow is on the network this server reads, in the token
+/// it pays now.
+///
+/// An escrow has the same address on every network. After a move to another
+/// one, an empty account there says nothing about this pool.
+fn same_network(rewards: &Rewards, pool: &RewardPoolRow) -> bool {
+	pool.mint == rewards.mint && parse_cluster(&pool.cluster) == Some(rewards.cluster)
+}
+
+/// The escrow at `escrow`, its vault and the clock, in one finalized slot.
+async fn escrow_snapshot(
+	rewards: &Rewards,
+	escrow: Address,
+) -> Result<EscrowSnapshot, RewardsError> {
+	let vault = chain::associated_token_address(escrow, rewards.mint_address())
+		.ok_or(RewardsError::Reward(RewardProblem::EscrowMismatch))?;
+	rewards
+		.gateway
+		.escrow_snapshot(escrow, vault)
+		.await
+		.map_err(|_| RewardsError::Unavailable)
+}
+
+async fn seen_at_confirmed(rewards: &Rewards, escrow: Address) -> Result<bool, RewardsError> {
+	let account = rewards
+		.gateway
+		.account(&escrow, Commitment::Confirmed)
+		.await
+		.map_err(|_| RewardsError::Unavailable)?;
+	Ok(decide::opened(account.as_ref()).is_some())
+}
+
+/// Whether nothing the recorded escrow's wallet was given to sign can open it
+/// any more, as `snapshot` shows, which looked for that escrow.
+///
+/// The program refuses every one of those transactions from the pool's stored
+/// deadline on, and the chain's clock never goes back. So a finalized slot at or
+/// past the deadline, with no escrow in it, is followed by none that has one,
+/// whatever blockhash the wallet puts in and however late it is approved. Without
+/// a stored deadline the reward's own end takes its place, from which the program
+/// opens nothing either.
+///
+/// Only a transaction that the creator built, with another deadline, could
+/// still open it.
+fn funding_lapsed(pool: &RewardPoolRow, snapshot: &EscrowSnapshot) -> bool {
+	let deadline = pool
+		.funding_open_before
+		.unwrap_or_else(|| pool.expires_at.timestamp());
+	decide::opened(snapshot.escrow.as_ref()).is_none() && snapshot.unix_time >= deadline
+}
+
+/// Whether the escrow in `snapshot`, read at `escrow`, is the one `pool` asked
+/// for, with its whole budget. Only such an escrow funds the pool, and only
+/// another one is given back by [`mismatched_escrow`].
+fn can_fund(
+	rewards: &Rewards,
+	pool: &RewardPoolRow,
+	escrow: Address,
+	snapshot: &EscrowSnapshot,
+) -> bool {
+	expected_from_pool(rewards, pool).is_ok_and(|expected| {
+		inspect_funding(
+			&expected,
+			escrow,
+			snapshot.escrow.as_ref(),
+			snapshot.vault.as_ref(),
+		)
+		.is_ok()
+	})
+}
+
 /// Funds the pool only when the finalized escrow matches the row.
 ///
-/// `signature` is stored for audit after the match, and a `local-dev-`
-/// prefix is not stored. A signature without a matching account leaves the
-/// pool awaiting funding.
+/// It can be asked as often as the caller likes, and a pool that an earlier
+/// check settled is returned as it is. Until the escrow is there it says what is
+/// known, and changes nothing: `escrowNotFinal` once it is on chain but could
+/// still be dropped, and `escrowNotFound` while it could still appear. An
+/// unusable answer, and a server on another network than the pool's, is
+/// `rewardsUnavailable`.
+///
+/// When the escrow no longer can appear, the pool is a draft again. It keeps its
+/// id and its terms, which its creator can now change, and forgets the wallet,
+/// the escrow's address and the deadline: nothing signed for them opens
+/// anything. No payout exists, because only a pool that was funded gives them
+/// out. That is an answer and not a refusal, which would undo it.
+///
+/// `signature` is stored for audit after the match, and an empty one or a
+/// `local-dev-` prefix is not stored. Nothing is decided from it.
 pub async fn confirm_funding(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -447,35 +644,59 @@ pub async fn confirm_funding(
 	signature: &str,
 ) -> Result<RewardPoolView, RewardsError> {
 	let action = owned_action(connection, creator_id, action_id).await?;
-	let mut pool = pool_for_action(connection, action.id)
+	let pool = pool_for_action(connection, action.id)
 		.await?
 		.ok_or(RewardsError::Reward(RewardProblem::PoolNotFound))?;
-	if parse_status(&pool.status) != Some(RewardPoolStatus::AwaitingFunding) {
-		return Err(RewardsError::Reward(RewardProblem::PoolNotAwaitingFunding));
+	match parse_status(&pool.status) {
+		Some(RewardPoolStatus::AwaitingFunding) => {
+			settle_funding(connection, rewards, &pool, signature).await
+		}
+		Some(RewardPoolStatus::Draft | RewardPoolStatus::Funded) => Ok(pool_view(&pool)),
+		_ => Err(RewardsError::Reward(RewardProblem::PoolNotAwaitingFunding)),
 	}
+}
+
+/// Funds a pool that waits for it, or makes it a draft again, as
+/// [`confirm_funding`] describes. [`watch_escrows`] does the same for a creator
+/// who never asks.
+async fn settle_funding(
+	connection: &impl Connection,
+	rewards: &Rewards,
+	pool: &RewardPoolRow,
+	signature: &str,
+) -> Result<RewardPoolView, RewardsError> {
 	if !rewards.chain_ready() {
 		return Err(RewardsError::Unavailable);
 	}
-	let expected = expected_from_pool(rewards, &pool)?;
-	let escrow_address = expected_address(&pool)?;
-	let (account, vault) = read_escrow_parts(
-		&rewards.gateway,
-		&expected,
-		escrow_address,
-		Commitment::Finalized,
-	)
-	.await
-	.map_err(|_| RewardsError::Reward(RewardProblem::EscrowNotFound))?;
-	if inspect_funding(&expected, escrow_address, account.as_ref(), vault.as_ref()).is_err() {
+	let escrow = recorded_escrow(rewards, pool)?;
+	let snapshot = escrow_snapshot(rewards, escrow).await?;
+	if decide::opened(snapshot.escrow.as_ref()).is_none() {
+		if seen_at_confirmed(rewards, escrow).await? {
+			return Err(RewardsError::Reward(RewardProblem::EscrowNotFinal));
+		}
+		if !funding_lapsed(pool, &snapshot) {
+			return Err(RewardsError::Reward(RewardProblem::EscrowNotFound));
+		}
+		let mut draft = pool.clone();
+		draft.status = name(&RewardPoolStatus::Draft);
+		draft.creator_wallet = None;
+		draft.escrow_address = None;
+		draft.funding_open_before = None;
+		draft.updated_at = Utc::now();
+		replace_pool(connection, pool, &mut draft).await?;
+		return Ok(pool_view(&draft));
+	}
+	if !can_fund(rewards, pool, escrow, &snapshot) {
 		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
 	}
 	let now = Utc::now();
-	pool.status = name(&RewardPoolStatus::Funded);
-	pool.funded_at = Some(now);
-	pool.funding_signature = confirmed_release_signature(signature, true).map(str::to_owned);
-	pool.updated_at = now;
-	pool.save(connection).await?;
-	Ok(pool_view(&pool))
+	let mut funded = pool.clone();
+	funded.status = name(&RewardPoolStatus::Funded);
+	funded.funded_at = Some(now);
+	funded.funding_signature = confirmed_release_signature(signature, true).map(str::to_owned);
+	funded.updated_at = now;
+	replace_pool(connection, pool, &mut funded).await?;
+	Ok(pool_view(&funded))
 }
 
 /// Whether verifying this attempt would win a payout too large to go out
@@ -498,26 +719,146 @@ pub async fn wins_reviewed_payout(
 	account_id: Uuid,
 	proof_received_at: Timestamp,
 ) -> Result<bool, RewardsError> {
-	let Some(pool) = pool_for_action(connection, action_id).await? else {
+	let Some((pool, own)) = reward_within_reach(
+		connection,
+		action_id,
+		attempt_id,
+		account_id,
+		proof_received_at,
+	)
+	.await?
+	else {
 		return Ok(false);
 	};
-	if !is_payable(&pool, proof_received_at, Utc::now())
-		|| !review_blocks_release(
+	Ok(own.is_none_or(|payout| payout.person_accepted_by.is_none())
+		&& review_blocks_release(
 			pool.amount_per_payout,
 			Some(rewards.review_threshold_atoms),
 			false,
-		) {
-		return Ok(false);
+		))
+}
+
+/// The pool that this attempt has a payout from, or would win one from when it
+/// verifies now. Nothing is locked or reserved, as in [`wins_reviewed_payout`].
+///
+/// # Errors
+///
+/// Returns [`RewardsError::Store`] or [`RewardsError::Contended`] when the
+/// database cannot be read.
+pub async fn winnable_pool(
+	connection: &impl Read,
+	action_id: leptoskit_db::Id<ActionRow>,
+	attempt_id: Uuid,
+	account_id: Uuid,
+	proof_received_at: Timestamp,
+) -> Result<Option<RewardPoolRow>, RewardsError> {
+	let reward = reward_within_reach(
+		connection,
+		action_id,
+		attempt_id,
+		account_id,
+		proof_received_at,
+	)
+	.await?;
+	Ok(reward.map(|(pool, _)| pool))
+}
+
+/// An attempt that may win a payout, and when the server had the last of its
+/// proof.
+#[derive(Clone, Copy, Debug)]
+pub struct Contender {
+	pub action_id: leptoskit_db::Id<ActionRow>,
+	pub attempt_id: Uuid,
+	pub account_id: Uuid,
+	pub proof_received_at: Timestamp,
+}
+
+/// [`winnable_pool`] for each of these attempts as if it were the only one, in
+/// the same order. It takes two reads, however many attempts there are.
+///
+/// # Errors
+///
+/// Returns [`RewardsError::Store`] or [`RewardsError::Contended`] when the
+/// database cannot be read.
+pub async fn winnable_pools(
+	connection: &impl Read,
+	contenders: &[Contender],
+) -> Result<Vec<Option<RewardPoolRow>>, RewardsError> {
+	let rewards = rewards_within_reach(connection, contenders).await?;
+	Ok(rewards
+		.into_iter()
+		.map(|reward| reward.map(|(pool, _)| pool))
+		.collect())
+}
+
+type RewardWithinReach = Option<(RewardPoolRow, Option<RewardPayoutRow>)>;
+
+/// A pool that still pays for proof received then, with the payout this attempt
+/// already has. Nothing when it has none and couldn't win one.
+async fn reward_within_reach(
+	connection: &impl Read,
+	action_id: leptoskit_db::Id<ActionRow>,
+	attempt_id: Uuid,
+	account_id: Uuid,
+	proof_received_at: Timestamp,
+) -> Result<RewardWithinReach, RewardsError> {
+	let contender = Contender {
+		action_id,
+		attempt_id,
+		account_id,
+		proof_received_at,
+	};
+	let mut rewards = rewards_within_reach(connection, &[contender]).await?;
+	Ok(rewards.pop().flatten())
+}
+
+async fn rewards_within_reach(
+	connection: &impl Read,
+	contenders: &[Contender],
+) -> Result<Vec<RewardWithinReach>, RewardsError> {
+	if contenders.is_empty() {
+		return Ok(Vec::new());
 	}
-	let payouts = RewardPayoutRow::query()
-		.filter(|row| row.pool_id.eq(pool.id) & row.account_id.eq(account_id))
+	let actions = contenders.iter().map(|contender| contender.action_id);
+	let pools = RewardPoolRow::query()
+		.filter(|row| row.action_id.in_list(actions))
 		.all(connection)
 		.await?;
-	if let Some(own) = payouts.iter().find(|row| row.attempt_id == attempt_id) {
-		return Ok(own.person_accepted_by.is_none());
-	}
-	let wins = i64::try_from(payouts.len()).unwrap_or(i64::MAX);
-	Ok(wins < pool.max_wins_per_account && pool.payouts_reserved < pool.max_payouts)
+	let now = Utc::now();
+	let payable = contenders
+		.iter()
+		.map(|contender| {
+			pools.iter().find(|pool| {
+				pool.action_id == contender.action_id
+					&& is_payable(pool, contender.proof_received_at, now)
+			})
+		})
+		.collect::<Vec<_>>();
+	let ids = payable.iter().flatten().map(|pool| pool.id);
+	let payouts = if ids.clone().next().is_none() {
+		Vec::new()
+	} else {
+		let accounts = contenders.iter().map(|contender| contender.account_id);
+		RewardPayoutRow::query()
+			.filter(|row| row.pool_id.in_list(ids) & row.account_id.in_list(accounts))
+			.all(connection)
+			.await?
+	};
+	let within_reach = contenders.iter().zip(payable).map(|(contender, pool)| {
+		let pool = pool?;
+		let won = || {
+			payouts
+				.iter()
+				.filter(|row| row.pool_id == pool.id && row.account_id == contender.account_id)
+		};
+		if let Some(own) = won().find(|row| row.attempt_id == contender.attempt_id) {
+			return Some((pool.clone(), Some(own.clone())));
+		}
+		let wins = i64::try_from(won().count()).unwrap_or(i64::MAX);
+		let wins = wins < pool.max_wins_per_account && pool.payouts_reserved < pool.max_payouts;
+		wins.then(|| (pool.clone(), None))
+	});
+	Ok(within_reach.collect())
 }
 
 // RPC mutations already own a transaction. Jobs and direct callers can also
@@ -537,6 +878,30 @@ macro_rules! atomic {
 	}};
 }
 
+/// Stores `next` in place of `read`, the row the chain was compared with. If
+/// the pool changed since, nothing is stored and the whole operation has to run
+/// again.
+async fn replace_pool(
+	connection: &impl Connection,
+	read: &RewardPoolRow,
+	next: &mut RewardPoolRow,
+) -> Result<(), RewardsError> {
+	atomic!(connection, replace_locked(read, next))
+}
+
+async fn replace_locked(
+	connection: &impl Connection,
+	read: &RewardPoolRow,
+	next: &mut RewardPoolRow,
+) -> Result<(), RewardsError> {
+	lock_pool(connection, read.chain_pool_id).await?;
+	if RewardPoolRow::get(connection, read.id).await? != *read {
+		return Err(RewardsError::Contended);
+	}
+	next.save(connection).await?;
+	Ok(())
+}
+
 /// Ends the reward now and returns the unsigned `EndEarly` transaction the
 /// creator's wallet signs.
 ///
@@ -546,12 +911,21 @@ macro_rules! atomic {
 /// matching what the program does on chain. A missing gateway or endpoint fails
 /// closed and leaves the row untouched, so a retry rebuilds the plan.
 ///
+/// If the creator has ended the escrow on chain already, the reward ends when
+/// the escrow did. [`watch_escrows`] looks only at funded pools, so it would never
+/// correct a later end. An answer that isn't certain doesn't keep the reward
+/// running: it ends now. An escrow that is gone is `escrowClosed`, and nothing is
+/// stored, because [`confirm_close`] records that and settles the payouts too.
+///
 /// The pool ends here, before the creator signs, so a creator who never signs
 /// leaves the escrow running to its original end, and the money comes back only
 /// after that. Asking again returns the transaction again for as long as it
 /// would still end the escrow, and leaves the stored window where the first
 /// call put it. The program keeps the earlier end whatever it is sent, so
 /// signing twice extends nothing.
+///
+/// A pool that was never funded is `poolEnded`, also while its escrow doesn't
+/// match: [`end_mismatched`] ends that one.
 pub async fn end_early(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -559,26 +933,34 @@ pub async fn end_early(
 	action_id: Uuid,
 ) -> Result<RewardEndPlan, RewardsError> {
 	let pool = owned_pool(connection, creator_id, action_id).await?;
-	let again = match parse_status(&pool.status) {
-		Some(RewardPoolStatus::Funded) => false,
+	let (again, own_end) = match parse_status(&pool.status) {
+		Some(RewardPoolStatus::Funded) => match try_escrow(rewards, &pool).await? {
+			Ok(EscrowState::Open(open)) => {
+				(false, DateTime::from_timestamp(open.escrow.expires_at, 0))
+			}
+			Ok(EscrowState::Closed) => {
+				return Err(RewardsError::Reward(RewardProblem::EscrowClosed));
+			}
+			Err(_) => (false, None),
+		},
+		// An escrow that can still end was never ended before, so its end isn't
+		// earlier than the stored one.
 		Some(RewardPoolStatus::Ended)
 			if matches!(
 				read_escrow(rewards, &pool).await?,
 				EscrowState::Open(open) if open.can_end_early()
 			) =>
 		{
-			true
+			(true, None)
 		}
 		_ => return Err(RewardsError::Reward(RewardProblem::PoolEnded)),
 	};
-	if !on_this_network(rewards, &pool) || !rewards.chain_ready() {
-		return Err(RewardsError::Unavailable);
-	}
 	let (creator, escrow) = creator_escrow(rewards, &pool)?;
 	let instruction = chain::build_end_early_instruction(rewards.program_id(), creator, escrow);
 	let unsigned_transaction = creator_transaction(rewards, creator, &[instruction]).await?;
 	let now = Utc::now();
-	let pool = end_pool(connection, &pool, now).await?;
+	let end = own_end.unwrap_or(now).min(now);
+	let pool = end_pool(connection, &pool, end, refund_delay(&pool)).await?;
 	Ok(RewardEndPlan {
 		pool_id: pool.chain_pool_id,
 		expires_at: pool.expires_at,
@@ -592,29 +974,114 @@ pub async fn end_early(
 	})
 }
 
+/// Returns the unsigned `EndEarly` transaction for an escrow that can't fund
+/// the reward its creator opened it for.
+///
+/// It is not a part of [`end_early`], because that ends a funded reward at once,
+/// whatever the wallet says afterwards. A creator who was shown an escrow that
+/// doesn't match agreed to something else, and by the time their wallet opens,
+/// somebody can have funded the reward with it. That pool is `poolEnded` here,
+/// like every other one without such an escrow.
+///
+/// The plan has the escrow's own dates. Nothing is stored, because the row never
+/// described it.
+pub async fn end_mismatched(
+	connection: &impl Connection,
+	rewards: &Rewards,
+	creator_id: Uuid,
+	action_id: Uuid,
+) -> Result<RewardEndPlan, RewardsError> {
+	let pool = &owned_pool(connection, creator_id, action_id).await?;
+	let open = mismatched_escrow(rewards, pool)
+		.await?
+		.filter(OpenEscrow::can_end_early)
+		.ok_or(RewardsError::Reward(RewardProblem::PoolEnded))?;
+	let (creator, escrow) = creator_escrow(rewards, pool)?;
+	let instruction = chain::build_end_early_instruction(rewards.program_id(), creator, escrow);
+	let unsigned_transaction = creator_transaction(rewards, creator, &[instruction]).await?;
+	let ends = DateTime::from_timestamp(open.unix_time, 0).ok_or(RewardsError::Unavailable)?;
+	Ok(RewardEndPlan {
+		pool_id: pool.chain_pool_id,
+		expires_at: ends,
+		refund_after: ends + Duration::seconds(i64::from(open.escrow.refund_delay)),
+		unsigned_transaction,
+	})
+}
+
+/// The escrow at `pool`'s recorded address, when it can't fund the pool and is
+/// still its creator's to end and close.
+///
+/// [`confirm_funding`] refuses it, so nobody ever earns anything from it, and
+/// without this its money would stay there. It has nothing to do with the row's
+/// terms: only what the chain says about it counts. Once it is gone,
+/// [`confirm_funding`] makes the pool a draft again, as after a funding that
+/// lapsed.
+///
+/// `None` is every other pool and account, an escrow that matches and only
+/// isn't recorded yet among them. So is a pool of another network, which this
+/// server says nothing about. A failed read is `rewardsUnavailable`, and a vault
+/// that can't pay `escrowMismatch`.
+async fn mismatched_escrow(
+	rewards: &Rewards,
+	pool: &RewardPoolRow,
+) -> Result<Option<OpenEscrow>, RewardsError> {
+	if parse_status(&pool.status) != Some(RewardPoolStatus::AwaitingFunding)
+		|| !same_network(rewards, pool)
+		|| !rewards.chain_ready()
+	{
+		return Ok(None);
+	}
+	let Ok((creator, escrow)) = creator_escrow(rewards, pool) else {
+		return Ok(None);
+	};
+	let mut snapshot = escrow_snapshot(rewards, escrow).await?;
+	// It may hold another token, in a vault the pool doesn't lead to. Then only
+	// the escrow itself says which one to read with it.
+	let named = snapshot
+		.escrow
+		.as_ref()
+		.and_then(|account| decide::decode_escrow(&account.data))
+		.filter(|found| found.mint != rewards.mint_address());
+	if let Some(named) = named {
+		snapshot = rewards
+			.gateway
+			.escrow_snapshot(escrow, named.vault)
+			.await
+			.map_err(|_| RewardsError::Unavailable)?;
+	}
+	if can_fund(rewards, pool, escrow, &snapshot) {
+		return Ok(None);
+	}
+	decide::inspect_creators_escrow(&rewards.program_id(), &creator, escrow, &snapshot)
+		.map_err(|_| RewardsError::Reward(RewardProblem::EscrowMismatch))
+}
+
 async fn end_pool(
 	connection: &impl Connection,
 	pool: &RewardPoolRow,
-	now: Timestamp,
+	end: Timestamp,
+	refund_delay: Duration,
 ) -> Result<RewardPoolRow, RewardsError> {
-	atomic!(connection, end_locked(pool, now))
+	atomic!(connection, end_locked(pool, end, refund_delay))
 }
 
-/// Moves the stored window to `now`, once. The pool is read again under its
-/// lock, so a reservation or another end that got there first is kept.
+/// Moves the stored window to `end`, once and never later, with the refund date
+/// `refund_delay` after it. The pool is read again under its lock, so a
+/// reservation or another end that got there first is kept.
 async fn end_locked(
 	connection: &impl Connection,
 	pool: &RewardPoolRow,
-	now: Timestamp,
+	end: Timestamp,
+	refund_delay: Duration,
 ) -> Result<RewardPoolRow, RewardsError> {
 	lock_pool(connection, pool.chain_pool_id).await?;
 	let mut pool = RewardPoolRow::get(connection, pool.id).await?;
 	match parse_status(&pool.status) {
 		Some(RewardPoolStatus::Funded) => {
 			pool.status = name(&RewardPoolStatus::Ended);
-			pool.expires_at = pool.expires_at.min(now);
-			pool.refund_after = pool.expires_at + refund_delay(&pool);
-			pool.updated_at = now;
+			pool.expires_at = pool.expires_at.min(end);
+			pool.refund_after = pool.expires_at + refund_delay;
+			pool.updated_at = Utc::now();
 			pool.save(connection).await?;
 			Ok(pool)
 		}
@@ -637,6 +1104,9 @@ async fn end_locked(
 /// index was paid, whatever the server last heard, and the others never will
 /// be. The pool itself stays as it is until [`confirm_close`]: a creator who
 /// never signs can ask again.
+///
+/// A [`mismatched_escrow`] is given back by the same rule. It has no payouts to
+/// settle, and the row keeps its terms and dates, which are not that escrow's.
 pub async fn prepare_close(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -644,9 +1114,13 @@ pub async fn prepare_close(
 	action_id: Uuid,
 ) -> Result<RewardClosePlan, RewardsError> {
 	let pool = owned_pool(connection, creator_id, action_id).await?;
-	let open = match read_escrow(rewards, &pool).await? {
-		EscrowState::Open(open) => open,
-		EscrowState::Closed => return Err(RewardsError::Reward(RewardProblem::EscrowClosed)),
+	let mismatched = mismatched_escrow(rewards, &pool).await?;
+	let open = match mismatched {
+		Some(open) => open,
+		None => match read_escrow(rewards, &pool).await? {
+			EscrowState::Open(open) => *open,
+			EscrowState::Closed => return Err(RewardsError::Reward(RewardProblem::EscrowClosed)),
+		},
 	};
 	if !open.can_close() {
 		return Err(RewardsError::Reward(RewardProblem::EscrowStillOpen));
@@ -661,7 +1135,9 @@ pub async fn prepare_close(
 	)
 	.ok_or(RewardsError::Unavailable)?;
 	let unsigned_transaction = creator_transaction(rewards, creator, &instructions).await?;
-	settle_pool(connection, &pool, Settlement::Final(&open.escrow)).await?;
+	if mismatched.is_none() {
+		settle_pool(connection, &pool, Settlement::Final(&open.escrow)).await?;
+	}
 	Ok(RewardClosePlan {
 		pool_id: pool.chain_pool_id,
 		amount: atoms(open.balance),
@@ -713,9 +1189,10 @@ async fn settle_pool(
 
 /// Gives every payout of the pool its last status, and records a close.
 ///
-/// A payout the server had not settled when a close is recorded was never
-/// settled from the final bitmap, because the creator closed without asking
-/// here first. The chain will not pay it, so it expires.
+/// When a close is recorded, the final bitmap is gone. A payout that is not
+/// settled by then belongs to a creator who closed without asking here first.
+/// It expires, unless a release was signed for it: that one may have paid, so
+/// the payout stays as it is until the payout job has looked for it.
 async fn settle_locked(
 	connection: &impl Connection,
 	pool: &RewardPoolRow,
@@ -744,9 +1221,18 @@ async fn settle_locked(
 			Some(RewardPayoutStatus::Released) => continue,
 			_ if paid => RewardPayoutStatus::Released,
 			Some(RewardPayoutStatus::Expired) => continue,
+			_ if matches!(settlement, Settlement::Closed) && payout.sent_signature.is_some() => {
+				release::look_soon(&mut payout, now);
+				payout.save(connection).await?;
+				continue;
+			}
 			_ => RewardPayoutStatus::Expired,
 		};
 		payout.status = name(&status);
+		payout.release_due_at = None;
+		if paid {
+			payout.last_error_code = None;
+		}
 		payout.updated_at = now;
 		payout.save(connection).await?;
 		pool.payouts_released += i64::from(paid);
@@ -775,6 +1261,8 @@ async fn settle_locked(
 /// changes nothing. A read that fails is `rewardsUnavailable` and never a
 /// guess from the stored row. An action without a reward has nothing to read,
 /// and is [`EscrowStage::NotFunded`] like one that still waits for its money.
+/// Money that came in an escrow that can't fund the reward is the exception:
+/// that escrow has its own stage, and says so in [`CreatorEscrow::mismatch`].
 pub async fn creator_escrow_status(
 	connection: &impl Read,
 	rewards: &Rewards,
@@ -791,6 +1279,7 @@ pub async fn creator_escrow_status(
 		token_symbol: rewards.token_symbol.to_owned(),
 		decimals: rewards.decimals,
 		returnable_from: None,
+		mismatch: None,
 	};
 	let Some(pool) = pool_for_action(connection, action.id).await? else {
 		return Ok(nothing);
@@ -807,12 +1296,19 @@ pub async fn creator_escrow_status(
 		Some(RewardPoolStatus::Closed) => return Ok(empty(EscrowStage::Closed)),
 		Some(RewardPoolStatus::Funded | RewardPoolStatus::Ended) => {
 			match read_escrow(rewards, &pool).await? {
-				EscrowState::Open(open) => open,
+				EscrowState::Open(open) => *open,
 				EscrowState::Closed => return Ok(empty(EscrowStage::ClosedOnChain)),
 			}
 		}
-		_ => return Ok(empty(EscrowStage::NotFunded)),
+		_ => match mismatched_escrow(rewards, &pool).await? {
+			Some(open) => open,
+			None => return Ok(empty(EscrowStage::NotFunded)),
+		},
 	};
+	let mismatch = (status == Some(RewardPoolStatus::AwaitingFunding)).then(|| MismatchedEscrow {
+		other_token: open.escrow.mint != rewards.mint_address(),
+		refund_delay_days: i64::from(open.escrow.refund_delay.div_ceil(86_400)),
+	});
 	let stage = if open.can_close() {
 		EscrowStage::Returnable
 	} else if !open.can_end_early() {
@@ -833,6 +1329,7 @@ pub async fn creator_escrow_status(
 		owed: atoms(owed),
 		returning: atoms(open.balance - owed),
 		returnable_from: DateTime::from_timestamp(open.escrow.refund_after, 0).filter(|_| waiting),
+		mismatch,
 		..empty(stage)
 	})
 }
@@ -884,6 +1381,20 @@ fn is_released(escrow: &decide::DecodedEscrow, payout: &RewardPayoutRow) -> bool
 /// is `rewardsUnavailable`, so nobody mistakes it for an answer. So is a pool
 /// of another network, whose escrow this server cannot see.
 async fn read_escrow(rewards: &Rewards, pool: &RewardPoolRow) -> Result<EscrowState, RewardsError> {
+	try_escrow(rewards, pool)
+		.await?
+		.map_err(|unknown| match unknown {
+			EscrowUnknown::Mismatch => RewardsError::Reward(RewardProblem::EscrowMismatch),
+			EscrowUnknown::Implausible => RewardsError::Unavailable,
+		})
+}
+
+/// [`read_escrow`], which keeps a chain that didn't answer apart from an answer
+/// that says nothing.
+async fn try_escrow(
+	rewards: &Rewards,
+	pool: &RewardPoolRow,
+) -> Result<Result<EscrowState, EscrowUnknown>, RewardsError> {
 	let stored_expiry = match parse_status(&pool.status) {
 		Some(RewardPoolStatus::Funded) => StoredExpiry::MatchedAtFunding,
 		Some(RewardPoolStatus::Ended) => StoredExpiry::SetByServer,
@@ -895,7 +1406,7 @@ async fn read_escrow(rewards: &Rewards, pool: &RewardPoolRow) -> Result<EscrowSt
 	let funded_at = pool
 		.funded_at
 		.ok_or(RewardsError::Reward(RewardProblem::PoolNotFunded))?;
-	if !on_this_network(rewards, pool) || !rewards.chain_ready() {
+	if !same_network(rewards, pool) || !rewards.chain_ready() {
 		return Err(RewardsError::Unavailable);
 	}
 	let mismatch = || RewardsError::Reward(RewardProblem::EscrowMismatch);
@@ -909,7 +1420,7 @@ async fn read_escrow(rewards: &Rewards, pool: &RewardPoolRow) -> Result<EscrowSt
 		.escrow_snapshot(escrow_address, vault)
 		.await
 		.map_err(|_| RewardsError::Unavailable)?;
-	decide::inspect_escrow(&EscrowInput {
+	let state = decide::inspect_escrow(&EscrowInput {
 		expected,
 		stored_expiry,
 		escrow_address,
@@ -917,20 +1428,13 @@ async fn read_escrow(rewards: &Rewards, pool: &RewardPoolRow) -> Result<EscrowSt
 		funded_at: funded_at.timestamp(),
 		reserved: u16::try_from(pool.payouts_reserved).unwrap_or(0),
 		recorded_released: u16::try_from(pool.payouts_released).unwrap_or(u16::MAX),
-	})
-	.map_err(|unknown| match unknown {
-		EscrowUnknown::Mismatch => mismatch(),
-		EscrowUnknown::Implausible => RewardsError::Unavailable,
-	})
-}
-
-/// Whether the pool's escrow is on the network this server reads, in the token
-/// it pays now.
-///
-/// An escrow has the same address on every network. After a move to another
-/// one, an empty account there says nothing about this pool.
-fn on_this_network(rewards: &Rewards, pool: &RewardPoolRow) -> bool {
-	pool.mint == rewards.mint && parse_cluster(&pool.cluster) == Some(rewards.cluster)
+	});
+	// What follows from a close can't be undone, and a node can miss an account
+	// that is there. So a second read has to miss it too.
+	if state == Ok(EscrowState::Closed) && seen_at_confirmed(rewards, escrow_address).await? {
+		return Ok(Err(EscrowUnknown::Implausible));
+	}
+	Ok(state)
 }
 
 /// The wallet that funded the pool, and the escrow address the server derives
@@ -958,12 +1462,16 @@ async fn creator_transaction(
 	creator: Address,
 	instructions: &[Instruction],
 ) -> Result<String, RewardsError> {
-	let recent = rewards
+	let recent = recent_blockhash(rewards).await?;
+	chain::build_creator_transaction(creator, recent, instructions)
+		.map_err(|_| RewardsError::Unavailable)
+}
+
+async fn recent_blockhash(rewards: &Rewards) -> Result<RecentBlockhash, RewardsError> {
+	rewards
 		.gateway
 		.recent_blockhash()
 		.await
-		.map_err(|_| RewardsError::Unavailable)?;
-	chain::build_creator_transaction(creator, recent, instructions)
 		.map_err(|_| RewardsError::Unavailable)
 }
 
@@ -1100,6 +1608,11 @@ async fn reserve_locked(
 		person_accepted_at: None,
 		person_accepted_by: None,
 		payable_until: pool.refund_after,
+		release_tries: 0,
+		release_due_at: None,
+		last_error_code: None,
+		sent_signature: None,
+		sent_last_valid_height: None,
 		reported_at: None,
 		created_at: now,
 		updated_at: now,
@@ -1208,22 +1721,35 @@ async fn authorized_review(
 	if at > Utc::now() {
 		return Ok(false);
 	}
-	let (accounts, bind, lock) = match connection.dialect() {
-		Dialect::Postgres => ("auth.accounts", "$", " FOR SHARE OF r, a"),
-		Dialect::Sqlite => ("auth_accounts", "?", ""),
+	let mut statement = reviewer_statement(connection.dialect(), reviewer, at);
+	if connection.dialect() == Dialect::Postgres {
+		statement.sql.push_str(" FOR SHARE OF r, a");
+	}
+	Ok(!connection.fetch(statement).await?.is_empty())
+}
+
+/// Finds a row if what `reviewer` decided at `at` still counts: they were a
+/// Verily reviewer by then and are one now, and their account is neither
+/// disabled nor closed.
+///
+/// It reads `reviewers`, the accounts of sign-in and `account_closures`. It is
+/// raw SQL because the policy on accounts shows everyone only their own, and
+/// the one who asks is hardly ever the reviewer.
+#[must_use]
+pub fn reviewer_statement(dialect: Dialect, reviewer: Uuid, at: Timestamp) -> Statement {
+	let (accounts, bind) = match dialect {
+		Dialect::Postgres => ("auth.accounts", "$"),
+		Dialect::Sqlite => ("auth_accounts", "?"),
 	};
-	Ok(!connection
-		.fetch(Statement {
-			sql: format!(
-				"SELECT r.id FROM reviewers r JOIN {accounts} a ON a.id = r.account_id
-				 WHERE r.account_id = {bind}1 AND r.granted_at <= {bind}2
-				 AND a.disabled_at IS NULL
-				 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id){lock}"
-			),
-			args: vec![Value::Uuid(reviewer), Value::Timestamp(at)],
-		})
-		.await?
-		.is_empty())
+	Statement::new(
+		format!(
+			"SELECT r.id FROM reviewers r JOIN {accounts} a ON a.id = r.account_id
+			 WHERE r.account_id = {bind}1 AND r.granted_at <= {bind}2
+			 AND a.disabled_at IS NULL
+			 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id)"
+		),
+		vec![Value::Uuid(reviewer), Value::Timestamp(at)],
+	)
 }
 
 /// Records a granted reviewer's acceptance without sending a release.
@@ -1253,6 +1779,7 @@ async fn accept_locked(
 		payout.person_accepted_at = Some(now);
 		payout.person_accepted_by = Some(reviewer_id);
 	}
+	payout.release_due_at = None;
 	payout.status = if payout.recipient_wallet.is_some() {
 		name(&RewardPayoutStatus::Reserved)
 	} else {
@@ -1273,176 +1800,6 @@ async fn has_review(
 		}
 		_ => Ok(false),
 	}
-}
-
-enum ReleaseCaller {
-	Owner(Uuid),
-	Recovery,
-}
-
-/// Retries a participant's payout in the authenticated mutation's transaction.
-pub(crate) async fn release_owned_payout(
-	tx: &Tx,
-	rewards: &Rewards,
-	owner: Uuid,
-	payout_id: Uuid,
-) -> Result<ReleaseReport, RewardsError> {
-	release_locked(tx, rewards, payout_id, ReleaseCaller::Owner(owner)).await
-}
-
-/// Tries to settle `payout_id` from finalized chain state for system recovery.
-///
-/// The stored index is reused. A missing signer, a review hold, or a chain
-/// mismatch does not mark the payout released.
-pub async fn release_payout(
-	connection: &impl Connection,
-	rewards: &Rewards,
-	payout_id: Uuid,
-) -> Result<ReleaseReport, RewardsError> {
-	atomic!(
-		connection,
-		release_locked(rewards, payout_id, ReleaseCaller::Recovery)
-	)
-}
-
-async fn release_locked(
-	connection: &impl Connection,
-	rewards: &Rewards,
-	payout_id: Uuid,
-	caller: ReleaseCaller,
-) -> Result<ReleaseReport, RewardsError> {
-	let mut payout = locked_payout(connection, payout_id).await?;
-	if let ReleaseCaller::Owner(owner) = caller
-		&& payout.account_id != owner
-	{
-		return Err(RewardsError::NotFound);
-	}
-	let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
-	let status = parse_payout(&payout.status);
-	if status == Some(RewardPayoutStatus::Released) {
-		return Ok(ReleaseReport {
-			payout: payout_view(&payout, &pool),
-			outcome: ReleaseOutcome::AlreadyReleased,
-		});
-	}
-	let stored_expiry = match parse_status(&pool.status) {
-		Some(RewardPoolStatus::Funded) => StoredExpiry::MatchedAtFunding,
-		Some(RewardPoolStatus::Ended) => StoredExpiry::SetByServer,
-		_ => return Err(RewardsError::Conflict("payoutClosed")),
-	};
-	if matches!(
-		status,
-		None | Some(RewardPayoutStatus::Failed | RewardPayoutStatus::Expired)
-	) || payout.payable_until <= Utc::now()
-		|| pool.refund_after <= Utc::now()
-	{
-		return Err(RewardsError::Conflict("payoutClosed"));
-	}
-	let accepted = has_review(connection, &payout).await?;
-	if (status == Some(RewardPayoutStatus::HeldForReview) && !accepted)
-		|| review_blocks_release(
-			pool.amount_per_payout,
-			Some(rewards.review_threshold_atoms),
-			accepted,
-		) {
-		return hold(connection, &mut payout, &pool, ReleaseCodeHold::Review).await;
-	}
-	// Also repair reservations made before linking updated waiting payouts.
-	if payout.recipient_wallet.is_none() {
-		payout.recipient_wallet = PayoutWalletRow::query()
-			.filter(|row| row.account_id.eq(payout.account_id))
-			.first(connection)
-			.await?
-			.map(|wallet| wallet.wallet_address);
-	}
-	let Some(recipient) = payout.recipient_wallet.clone() else {
-		return hold(connection, &mut payout, &pool, ReleaseCodeHold::Wallet).await;
-	};
-	let recipient_address = match Address::from_str(&recipient) {
-		Ok(addr) => addr,
-		Err(_) => {
-			return finish(
-				connection,
-				&mut payout,
-				&pool,
-				ReleaseOutcome::Failed {
-					code: decide::ReleaseCode::InvalidRecipient,
-					retryable: false,
-				},
-			)
-			.await;
-		}
-	};
-	if !rewards.chain_ready() {
-		return Err(RewardsError::Unavailable);
-	}
-	let expected = expected_from_pool(rewards, &pool)?;
-	let escrow_address = expected_address(&pool)?;
-	let (finalized, vault) = read_escrow_parts(
-		&rewards.gateway,
-		&expected,
-		escrow_address,
-		Commitment::Finalized,
-	)
-	.await
-	.map_err(RewardsError::from)?;
-	let (confirmed, _) = read_escrow_parts(
-		&rewards.gateway,
-		&expected,
-		escrow_address,
-		Commitment::Confirmed,
-	)
-	.await
-	.map_err(RewardsError::from)?;
-	let vault_address = finalized
-		.as_ref()
-		.and_then(|acc| decide::decode_escrow(&acc.data))
-		.map(|decoded| decoded.vault);
-	let payout_index = u16::try_from(payout.payout_index).unwrap_or(u16::MAX);
-	let mut outcome = decide::decide_release(&decide::ReleaseInput {
-		expected,
-		stored_expiry,
-		finalized,
-		confirmed,
-		vault,
-		escrow_address,
-		index: payout_index,
-		recorded_released: u16::try_from(pool.payouts_released).unwrap_or(0),
-		now_unix: Utc::now().timestamp(),
-		signer_available: rewards.has_signers(),
-	});
-	// All chain/vault/bitmap preconditions passed; submit via Solana when custody signers are configured.
-	if matches!(
-		outcome,
-		ReleaseOutcome::Failed {
-			code: decide::ReleaseCode::SignerUnavailable,
-			retryable: true,
-		}
-	) && let (crate::gateway::Gateway::Solana(solana), Some(signers), Some(vault_addr)) =
-		(&rewards.gateway, rewards.signers(), vault_address)
-	{
-		outcome = solana
-			.submit_release(
-				escrow_address,
-				vault_addr,
-				recipient_address,
-				payout_index,
-				signers,
-			)
-			.await;
-	}
-	if matches!(
-		outcome,
-		ReleaseOutcome::AlreadyReleased | ReleaseOutcome::Released { .. }
-	) {
-		// Other indexes may have settled while the chain read was in flight.
-		lock_pool(connection, pool.chain_pool_id).await?;
-		let mut pool = RewardPoolRow::get(connection, payout.pool_id).await?;
-		pool.payouts_released += 1;
-		pool.updated_at = Utc::now();
-		pool.save(connection).await?;
-	}
-	finish(connection, &mut payout, &pool, outcome).await
 }
 
 /// Issues the text a wallet signs to link a payout address.
@@ -1594,10 +1951,19 @@ pub async fn list_payouts(
 		.order_by(|row| row.created_at.desc())
 		.all(connection)
 		.await?;
+	let now = Utc::now();
 	let mut views = Vec::with_capacity(payouts.len());
 	for payout in payouts {
 		let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
-		views.push(payout_view(&payout, &pool));
+		let mut view = payout_view(&payout, &pool);
+		// A creator who ends the reward early brings its refund date forward.
+		view.payable_until = view.payable_until.min(pool.refund_after);
+		// The row says why it wasn't paid. Its winner needs to know that nobody
+		// is trying any more.
+		if release::is_over(&payout, &pool, now) {
+			view.status = RewardPayoutStatus::Expired;
+		}
+		views.push(view);
 	}
 	Ok(views)
 }
@@ -1612,75 +1978,6 @@ fn wallet_view(row: &PayoutWalletRow) -> PayoutWalletView {
 		label: row.label.clone(),
 		linked_at: row.linked_at,
 	}
-}
-
-enum ReleaseCodeHold {
-	Review,
-	Wallet,
-}
-
-async fn hold(
-	connection: &impl Connection,
-	payout: &mut RewardPayoutRow,
-	pool: &RewardPoolRow,
-	hold: ReleaseCodeHold,
-) -> Result<ReleaseReport, RewardsError> {
-	let (status, code) = match hold {
-		ReleaseCodeHold::Review => (
-			RewardPayoutStatus::HeldForReview,
-			decide::ReleaseCode::ReleaseRejected,
-		),
-		ReleaseCodeHold::Wallet => (
-			RewardPayoutStatus::AwaitingWallet,
-			decide::ReleaseCode::InvalidRecipient,
-		),
-	};
-	payout.status = name(&status);
-	payout.updated_at = Utc::now();
-	payout.save(connection).await?;
-	Ok(ReleaseReport {
-		payout: payout_view(payout, pool),
-		outcome: ReleaseOutcome::Failed {
-			code,
-			retryable: false,
-		},
-	})
-}
-
-async fn finish(
-	connection: &impl Connection,
-	payout: &mut RewardPayoutRow,
-	pool: &RewardPoolRow,
-	outcome: ReleaseOutcome,
-) -> Result<ReleaseReport, RewardsError> {
-	match &outcome {
-		ReleaseOutcome::Released { signature } => {
-			payout.status = name(&RewardPayoutStatus::Released);
-			payout.release_signature = Some(signature.clone());
-		}
-		ReleaseOutcome::AlreadyReleased => {
-			payout.status = name(&RewardPayoutStatus::Released);
-			payout.release_signature = None;
-		}
-		ReleaseOutcome::Failed {
-			retryable: true, ..
-		} => {
-			payout.status = name(&RewardPayoutStatus::Releasing);
-			payout.release_signature = None;
-		}
-		ReleaseOutcome::Failed {
-			retryable: false, ..
-		} => {
-			payout.status = name(&RewardPayoutStatus::Failed);
-			payout.release_signature = None;
-		}
-	}
-	payout.updated_at = Utc::now();
-	payout.save(connection).await?;
-	Ok(ReleaseReport {
-		payout: payout_view(payout, pool),
-		outcome,
-	})
 }
 
 impl From<crate::chain::ChainFailure> for RewardsError {
@@ -1919,9 +2216,11 @@ fn blank_pool(
 		refund_delay_days: terms.refund_delay_days,
 		creator_wallet: None,
 		escrow_address: None,
+		funding_open_before: None,
 		funding_signature: None,
 		funded_at: None,
 		arbiter_address: rewards.arbiter.clone(),
+		chain_looked_at: None,
 		created_at: now,
 		updated_at: now,
 	})
@@ -1954,8 +2253,8 @@ fn validate_request(request: &CreateActionDefinitionRequest) -> Result<(), Rewar
 	if request.action_key.is_empty()
 		|| request.action_key.len() > 80
 		|| request.title.is_empty()
-		|| request.title.len() > 160
-		|| request.description.len() > 4000
+		|| request.title.chars().count() > 160
+		|| request.description.chars().count() > 4000
 		|| request.requirements.is_empty()
 	{
 		return Err(RewardsError::Authoring(
@@ -1963,7 +2262,48 @@ fn validate_request(request: &CreateActionDefinitionRequest) -> Result<(), Rewar
 		));
 	}
 	if let Some(terms) = &request.reward {
-		validate_terms(terms, Utc::now())?;
+		let now = Utc::now();
+		// Before the reward's own end, which can be the closing date.
+		ensure_not_closed(request.closes_at, now)?;
+		validate_terms(terms, now)?;
+		let least = Duration::hours(RewardTermsDraft::MIN_HOURS_TO_EARN);
+		if request
+			.opens_at
+			.is_some_and(|opens_at| terms.expires_at.signed_duration_since(opens_at) < least)
+		{
+			return Err(RewardsError::Authoring(
+				ActionAuthoringProblem::RewardEndsBeforeOpening,
+			));
+		}
+	}
+	Ok(())
+}
+
+/// Refuses a reward that is over by the time its action opens, so that no money
+/// is locked for it and nobody is promised it.
+///
+/// Saving asks for more time than this. A reward that was saved under an earlier
+/// rule, and that somebody can still earn, is funded and published as it is.
+fn ensure_earnable(action: &ActionRow, pool: &RewardPoolRow) -> Result<(), RewardsError> {
+	if action
+		.opens_at
+		.is_some_and(|opens_at| pool.expires_at <= opens_at)
+	{
+		return Err(RewardsError::Authoring(
+			ActionAuthoringProblem::RewardEndsBeforeOpening,
+		));
+	}
+	Ok(())
+}
+
+/// Refuses a reward for an action that has closed by `now`, so that no money is
+/// locked for it and nobody is promised it. Any time before that is enough: an
+/// action can be open for a few minutes at an event.
+fn ensure_not_closed(closes_at: Option<Timestamp>, now: Timestamp) -> Result<(), RewardsError> {
+	if closes_at.is_some_and(|closes_at| closes_at <= now) {
+		return Err(RewardsError::Authoring(
+			ActionAuthoringProblem::RewardAfterClosing,
+		));
 	}
 	Ok(())
 }
@@ -1975,7 +2315,8 @@ fn validate_terms(terms: &RewardTermsDraft, now: Timestamp) -> Result<(), Reward
 		.zip(count)
 		.and_then(|(amount, count)| amount.checked_mul(u64::from(count)))
 		.is_some();
-	let lifetime_ok = terms.expires_at >= now + Duration::hours(1)
+	let lifetime_ok = terms.expires_at
+		>= now + Duration::hours(RewardTermsDraft::MIN_HOURS_TO_EARN)
 		&& terms.expires_at <= now + Duration::days(365);
 	if !budget_ok
 		|| terms.amount_per_payout < 1
@@ -2004,8 +2345,9 @@ fn fundable_terms(
 	rewards: &Rewards,
 	pool: &RewardPoolRow,
 	creator: Address,
+	open_before: i64,
 ) -> Result<OpenEscrowTerms, RewardsError> {
-	if pool.mint != rewards.mint || parse_cluster(&pool.cluster) != Some(rewards.cluster) {
+	if !same_network(rewards, pool) {
 		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
 	}
 	let arbiter = pool_arbiter(rewards, pool)?;
@@ -2018,11 +2360,13 @@ fn fundable_terms(
 	let max_amount = u64::try_from(decide::MAX_AMOUNT_PER_PAYOUT_ATOMS).unwrap_or(u64::MAX);
 	let expires_at = pool.expires_at.timestamp();
 	let refund_after = pool.refund_after.timestamp();
+	if expires_at <= Utc::now().timestamp() {
+		return Err(RewardsError::Reward(RewardProblem::PoolEnded));
+	}
 	if !(1..=max_amount).contains(&amount_per_payout)
 		|| !(1..=decide::MAX_PAYOUTS).contains(&max_payouts)
 		|| !(decide::MIN_REFUND_DELAY_SECONDS..=decide::MAX_REFUND_DELAY_SECONDS)
 			.contains(&refund_delay)
-		|| expires_at <= Utc::now().timestamp()
 		|| refund_after != expires_at.saturating_add(i64::from(refund_delay))
 	{
 		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
@@ -2034,6 +2378,7 @@ fn fundable_terms(
 		max_payouts,
 		expires_at,
 		refund_delay,
+		open_before,
 	})
 }
 
@@ -2217,11 +2562,29 @@ mod tests {
 			refund_delay_days: 3,
 			creator_wallet: None,
 			escrow_address: None,
+			funding_open_before: None,
 			funding_signature: None,
 			funded_at: None,
 			arbiter_address: String::new(),
+			chain_looked_at: None,
 			created_at: expires_at,
 			updated_at: expires_at,
+		}
+	}
+
+	#[test]
+	fn an_action_has_closed_at_its_closing_moment_and_not_before() {
+		let now = Utc::now();
+		let tick = Duration::microseconds(1);
+		assert!(ensure_not_closed(None, now).is_ok());
+		assert!(ensure_not_closed(Some(now + tick), now).is_ok());
+		for closes_at in [now, now - tick] {
+			assert!(matches!(
+				ensure_not_closed(Some(closes_at), now),
+				Err(RewardsError::Authoring(
+					ActionAuthoringProblem::RewardAfterClosing
+				))
+			));
 		}
 	}
 

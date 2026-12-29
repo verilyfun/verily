@@ -41,11 +41,11 @@ pub(super) const EXAMPLE: &str = r#"{
       "recurrence": "once",
       "time_zone": "Europe/London",
       "opens_at": null,
-      "closes_at": null,
+      "closes_at": "ENDS_AT",
       "max_verified_completions": 20,
       "max_payouts": 20,
       "max_wins_per_account": 1,
-      "expires_at": "EXPIRES_AT",
+      "expires_at": "ENDS_AT",
       "refund_delay_days": 3
     }
   }
@@ -87,10 +87,11 @@ kind. Give every proof one entry in `proof_rules` with the same `kind`.
 `{\"type\": \"media\", \"prompt\": …, \"local_check\": null}`. The prompt says in 10 to 2000 \
 characters what must be seen or heard to accept it. Video and audio also need `recording`: \
 `{\"min_seconds\": 3, \"max_seconds\": 60, \"spoken_word\": true}`.
-- `local_check` adds a quick check on the phone while it records, such as `{\"task\": \
+- `local_check` adds a quick check of the photo or recording, such as `{\"task\": \
 \"gesture\", \"label\": \"Thumb_Up\", \"min_score\": 0.6, \"min_frames\": 1}`. `task` is `gesture` or \
 `object` for a photo or video, and `sound` for audio. A label Verily doesn't know is refused with \
-the ones it does.
+the ones it does. People see the label on the action, but never the prompt or the scores, so don't \
+pick the answer to a riddle.
 - A counted exercise is a `video` with \
 `{\"type\": \"repetitions\", \"movement\": \"squats\", \"repetitions\": 10}`.
 - `movement`: the phone itself is turned, shaken or held still. Set `motion`, for example \
@@ -103,9 +104,20 @@ the ones it does.
 const REWARD: &str = "\
 `reward_amount` is what each verified person gets, as a token amount such as \"2.5\". Leave it \
 empty for no reward. With a reward, `schedule.expires_at` is required, between one hour and one \
-year away. `max_payouts` times the amount is what the person will lock up, so say that total \
-before you propose it. `refund_delay_days` is 3 to 30: the escrow holds unspent money until that \
-long after the reward ends.
+year away, and at least one hour after `schedule.opens_at` if you set that. If you set \
+`schedule.closes_at`, leave the person time to confirm, fund and publish the action before then. \
+`max_payouts` times the amount is what the person will lock up, so say that total before you \
+propose it. \
+`refund_delay_days` is 3 to 30: the escrow holds unspent money until that long after the reward \
+ends.
+
+An action doesn't stop when its reward does. After the last payout, or after \
+`schedule.expires_at`, people can still do it, but they aren't paid. So set `schedule.closes_at` \
+to the same date as `schedule.expires_at`, and `schedule.max_verified_completions` to \
+`max_payouts`. If you change one of a pair, change the other too. Leave them apart only when the \
+person wants the action to go on without pay. A completion that earns nothing counts as well, for \
+example when someone has already won the most they can, so the action can stop before every \
+payout is used.
 
 Tell the person two things before you propose a reward. Funding it needs Verily on an Android \
 phone with a Solana wallet app, and so does ending it early or taking back what is left. And \
@@ -116,8 +128,13 @@ const CHANGES: &str = "\
 back to `propose_draft_edit`. The `revision` you read goes beside the draft, not in it.
 - A published action can't be edited. Offer to pause it and make a new one.
 - `propose_publish` puts a saved draft live, with its reward if it has one. Once that reward has \
-ended, only the person can publish the draft, without a reward, in Verily.
+ended, only the person can publish the draft, without a reward, in Verily. If it has closed too, \
+offer a new action instead.
 - `propose_pause` stops new attempts and can resume them.
+- `state` in `list_my_actions` and `get_my_action` says where an action stands. People can start \
+it only while it is `live`. One that is `closed`, `full` or `completed` never opens again, so \
+offer a new action instead. One that is `held` is hidden for safety, during a review or for good. \
+Its page in Verily tells the person why, and whether they can appeal. You can't do that for them.
 - A request that is `outdated` means the action changed, or its reward ended, after you read it. \
 Read it again.
 - Up to 5 requests can wait at once. Take back what is no longer wanted with \
@@ -145,8 +162,8 @@ pub(super) fn guide() -> Guide {
 		.section(
 			"Example",
 			format!(
-				"Arguments for `propose_new_action`. Replace `EXPIRES_AT` with a date such as \
-				 2027-01-31T18:00:00Z.\n\n```json\n{EXAMPLE}\n```"
+				"Arguments for `propose_new_action`. Replace both `ENDS_AT` with the same date, \
+				 such as 2027-01-31T18:00:00Z.\n\n```json\n{EXAMPLE}\n```"
 			),
 		)
 		.level_instructions(|level: Access| match level {
@@ -168,4 +185,32 @@ pub(super) fn guide() -> Guide {
 			"How to create an action people are paid for, from the idea to the phone confirmation.",
 		)
 		.expose_as_resource("verily://guide", "Run Verily for someone")
+}
+
+#[cfg(test)]
+mod tests {
+	use verily_shared::RewardTermsDraft;
+
+	use super::{EXAMPLE, REWARD};
+
+	#[test]
+	fn the_guide_names_the_refund_delays_that_verily_accepts() {
+		let limits = format!(
+			"`refund_delay_days` is {} to {}:",
+			RewardTermsDraft::MIN_REFUND_DELAY_DAYS,
+			RewardTermsDraft::MAX_REFUND_DELAY_DAYS
+		);
+		assert!(REWARD.contains(&limits), "{limits}");
+	}
+
+	#[test]
+	fn the_example_stops_when_its_reward_does() {
+		let example: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+		let schedule = &example["draft"]["schedule"];
+		assert_eq!(schedule["closes_at"], schedule["expires_at"]);
+		assert_eq!(
+			schedule["max_verified_completions"],
+			schedule["max_payouts"]
+		);
+	}
 }

@@ -209,9 +209,7 @@ impl KmsTransactionSigner {
 			.send()
 			.await
 			.map_err(|_| CustodyError::Unavailable)?;
-		if !resp.status().is_success() {
-			return Err(CustodyError::Unavailable);
-		}
+		answered(&resp)?;
 		let body: Value = resp.json().await.map_err(|_| CustodyError::Unavailable)?;
 		body.get("access_token")
 			.and_then(Value::as_str)
@@ -219,20 +217,32 @@ impl KmsTransactionSigner {
 			.ok_or(CustodyError::Unavailable)
 	}
 
-	/// Verifies the KMS key matches the expected Solana address and is Ed25519.
+	/// Verifies that the KMS key is the Ed25519 key of the expected Solana
+	/// address, and that these credentials may sign with it.
 	pub async fn prove_signing_power(&self) -> Result<(), CustodyError> {
 		let token = self.access_token().await?;
-		let url = format!("{}{}:getPublicKey", self.api_root, self.key_version_name);
+		self.prove_with(&token).await
+	}
+
+	async fn prove_with(&self, token: &str) -> Result<(), CustodyError> {
+		self.prove_public_key(token).await?;
+		// Fresh each time, so an old answer proves nothing. No transaction
+		// starts with this text.
+		let challenge = format!("verily-startup-probe:{}", uuid::Uuid::new_v4());
+		self.sign_with(token, challenge.as_bytes()).await?;
+		Ok(())
+	}
+
+	async fn prove_public_key(&self, token: &str) -> Result<(), CustodyError> {
+		let url = format!("{}{}/publicKey", self.api_root, self.key_version_name);
 		let resp = self
 			.http
 			.get(url)
-			.bearer_auth(&token)
+			.bearer_auth(token)
 			.send()
 			.await
 			.map_err(|_| CustodyError::Unavailable)?;
-		if !resp.status().is_success() {
-			return Err(CustodyError::Unavailable);
-		}
+		answered(&resp)?;
 		let body: Value = resp.json().await.map_err(|_| CustodyError::Unavailable)?;
 		let algorithm = body
 			.get("algorithm")
@@ -258,18 +268,20 @@ impl KmsTransactionSigner {
 
 	pub async fn sign_message(&self, message: &[u8]) -> Result<Signature, CustodyError> {
 		let token = self.access_token().await?;
+		self.sign_with(&token, message).await
+	}
+
+	async fn sign_with(&self, token: &str, message: &[u8]) -> Result<Signature, CustodyError> {
 		let url = format!("{}{}:asymmetricSign", self.api_root, self.key_version_name);
 		let resp = self
 			.http
 			.post(url)
-			.bearer_auth(&token)
+			.bearer_auth(token)
 			.json(&serde_json::json!({ "data": STANDARD.encode(message) }))
 			.send()
 			.await
 			.map_err(|_| CustodyError::Unavailable)?;
-		if !resp.status().is_success() {
-			return Err(CustodyError::Unavailable);
-		}
+		answered(&resp)?;
 		let body: Value = resp.json().await.map_err(|_| CustodyError::Unavailable)?;
 		let raw_sig = body
 			.get("signature")
@@ -284,6 +296,26 @@ impl KmsTransactionSigner {
 		let signature = Signature::from_bytes(sig_arr);
 		verify(&self.address, message, &signature).map_err(|_| CustodyError::InvalidSignature)?;
 		Ok(signature)
+	}
+}
+
+/// Google refuses wrong credentials, a missing permission or an unknown key
+/// with a 4xx, which waiting doesn't change.
+fn answered(response: &reqwest::Response) -> Result<(), CustodyError> {
+	use reqwest::StatusCode;
+	let status = response.status();
+	if status.is_success() {
+		Ok(())
+	} else if status.is_client_error()
+		&& !matches!(
+			status,
+			StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+		) {
+		Err(CustodyError::InvalidConfig(
+			"Google refused the credentials, or their use of this key",
+		))
+	} else {
+		Err(CustodyError::Unavailable)
 	}
 }
 
@@ -372,12 +404,6 @@ impl PayoutSigners {
 	pub fn new(arbiter: CustodySigner, fee_payer: CustodySigner) -> Self {
 		Self { arbiter, fee_payer }
 	}
-
-	pub async fn prove_signing_power(&self) -> Result<(), CustodyError> {
-		self.arbiter.prove_signing_power().await?;
-		self.fee_payer.prove_signing_power().await?;
-		Ok(())
-	}
 }
 
 #[cfg(test)]
@@ -419,5 +445,86 @@ mod tests {
 		assert_eq!(signer.address(), kp.address());
 		let sig = signer.sign_message(b"hello release").unwrap();
 		assert!(verify(&kp.address(), b"hello release", &sig).is_ok());
+	}
+
+	/// Cloud KMS as this signer sees it, holding `key`.
+	fn kms(key: Keypair, address: Address, refuse: Option<(&'static str, u16)>) -> CustodySigner {
+		let api_root = crate::stub::serve(move |path, body| {
+			if let Some((method, status)) = refuse
+				&& path.ends_with(method)
+			{
+				return (status, "{}".to_owned());
+			}
+			let answer = if path == "/projects/p/cryptoKeyVersions/1/publicKey" {
+				let mut der = Vec::from(ED25519_SPKI_PREFIX);
+				der.extend_from_slice(key.address().as_bytes());
+				serde_json::json!({
+					"algorithm": KMS_ED25519_ALGORITHM,
+					"pem": format!(
+						"-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+						STANDARD.encode(&der)
+					),
+				})
+			} else if path != "/projects/p/cryptoKeyVersions/1:asymmetricSign" {
+				return (404, "{}".to_owned());
+			} else {
+				let request: Value = serde_json::from_str(body).unwrap();
+				let message = STANDARD.decode(request["data"].as_str().unwrap()).unwrap();
+				assert!(message.starts_with(b"verily-startup-probe:"));
+				serde_json::json!({ "signature": STANDARD.encode(key.sign(&message).as_bytes()) })
+			};
+			(200, answer.to_string())
+		});
+		CustodySigner::Kms(KmsTransactionSigner {
+			address,
+			key_version_name: "projects/p/cryptoKeyVersions/1".to_owned(),
+			credentials_json: String::new(),
+			api_root: format!("{api_root}/"),
+			http: reqwest::Client::builder().no_proxy().build().unwrap(),
+		})
+	}
+
+	async fn proof(signer: CustodySigner) -> Result<(), CustodyError> {
+		let CustodySigner::Kms(signer) = signer else {
+			unreachable!()
+		};
+		signer.prove_with("token").await
+	}
+
+	#[tokio::test]
+	async fn a_kms_key_has_to_be_the_configured_one_and_has_to_sign() {
+		let key = || Keypair::from_seed(&[7; 32]);
+		proof(kms(key(), key().address(), None)).await.unwrap();
+
+		let other = Keypair::from_seed(&[8; 32]).address();
+		assert!(matches!(
+			proof(kms(key(), other, None)).await,
+			Err(CustodyError::InvalidConfig(
+				"KMS public key does not match configured address"
+			))
+		));
+	}
+
+	#[tokio::test]
+	async fn a_refusal_from_google_is_told_apart_from_an_outage() {
+		let key = || Keypair::from_seed(&[7; 32]);
+		for method in ["/publicKey", ":asymmetricSign"] {
+			for (status, refused) in [
+				(401, true),
+				(403, true),
+				(404, true),
+				(429, false),
+				(503, false),
+			] {
+				let error = proof(kms(key(), key().address(), Some((method, status))))
+					.await
+					.unwrap_err();
+				assert_eq!(
+					matches!(error, CustodyError::InvalidConfig(_)),
+					refused,
+					"{method} {status}: {error}"
+				);
+			}
+		}
 	}
 }

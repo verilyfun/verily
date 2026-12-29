@@ -4,12 +4,16 @@
 #[path = "../../do_map.rs"]
 mod map;
 
+use std::sync::Arc;
+
 use leptoskit::component;
+use leptoskit::native::Live;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::Heading;
 use leptoskit::prelude::Pressable;
 use leptoskit::prelude::RwSignal;
@@ -17,25 +21,29 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::reactive::Executor;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit::yoga::Dimension;
 use leptoskit_skribble::Shape;
 use leptoskit_skribble::Sketch;
 use verily_ink::sketches;
 use verily_ink::tone_class;
 
+use crate::attempt;
 use crate::chrome;
+use crate::editor::post_action;
+use crate::host;
 use crate::l10n::use_l10n;
 use crate::location::LocationFault;
 use crate::model::ActionCard;
 use crate::model::ActionFilter;
+use crate::model::CardProof;
 use crate::model::MapCell;
 use crate::ops::ListActionMap;
 use crate::ops::ListAvailableActions;
 use crate::routes::Action;
 use crate::routes::Navigation;
-use crate::routes::NewAction;
 use crate::state::remember;
+use crate::state::use_rpc_query;
+use crate::step;
 use crate::theme;
 use crate::theme::Role;
 
@@ -46,10 +54,18 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let filter = remember("do.filter", ActionFilter::all);
 	let map = remember("do.map", || false);
 	let point = remember("do.point", || None);
+	let area = remember("do.area", || None);
 	let nearby = filter.get() == ActionFilter::Nearby;
-	let location = if nearby { point.get() } else { None };
+	let location = area.get().or(point.get()).filter(|_| nearby);
 	let results = (!nearby || location.is_some())
-		.then(|| Catalogue(navigation.clone(), filter, location, map.get()));
+		.then(|| Catalogue(navigation.clone(), filter, area, location, map.get()));
+	let around = nearby.then(|| Nearby(point, area));
+	// Below a map, so that searching one never moves it under a finger.
+	let content = if map.get() && results.is_some() {
+		[results, around]
+	} else {
+		[around, results]
+	};
 	chrome::Page::builder()
 		.children(
 			Fragment::new().with(
@@ -65,9 +81,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 							)))
 							.child(ViewSwitch(map)),
 					)
-					.child(Filters(filter))
-					.children(nearby.then(|| Nearby(point)))
-					.children(results),
+					.child(Filters(filter, area))
+					.children(content.into_iter().flatten()),
 			),
 		)
 		.build()
@@ -132,13 +147,21 @@ fn tab_outline() -> Element {
 /// Do not issue a Nearby query before consent, or put a precise fix in the
 /// session store or query cache. Match the server's public grid.
 #[component]
-fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
+fn Nearby(
+	point: RwSignal<Option<MapCell>>,
+	/// The part of the map someone searched instead.
+	area: RwSignal<Option<MapCell>>,
+) -> Element {
 	let l10n = use_l10n();
 	let locating = remember("do.locating", || false);
-	let location_notice = remember("do.location_notice", String::new);
+	let fault = remember("do.location_fault", || None::<LocationFault>);
 	View()
 		.class(theme::STACK)
-		.child(chrome::Body(l10n.do_nearby_explain_body()))
+		.child(chrome::Body(if area.get().is_some() {
+			l10n.do_area_explain()
+		} else {
+			l10n.do_nearby_explain_body()
+		}))
 		.child(
 			chrome::Quiet::builder()
 				.label(if locating.get() {
@@ -149,15 +172,19 @@ fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
 				.disabled(locating.get())
 				.seed(121)
 				.on_press(move || {
+					let searched = area.get_untracked();
 					locating.set(true);
-					location_notice.set(String::new());
+					fault.set(None);
 					Executor::spawn_local(async move {
 						let found = crate::location::area().await.and_then(|fix| {
 							MapCell::rounded(fix.latitude, fix.longitude)
 								.ok_or(LocationFault::NotFound)
 						});
-						if let Err(fault) = found {
-							location_notice.set(fault.message(&l10n).to_owned());
+						fault.set(found.err());
+						// This place takes over from an earlier search, but not from
+						// one that someone made while the phone looked for them.
+						if area.get_untracked() == searched {
+							area.set(None);
 						}
 						// What is near an earlier place says nothing about this one.
 						point.set(found.ok());
@@ -166,17 +193,37 @@ fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
 				})
 				.build(),
 		)
-		.children((!location_notice.get().is_empty()).then(|| chrome::Muted(location_notice.get())))
+		.children(
+			fault
+				.get()
+				.map(|fault| chrome::Muted(fault.message(&l10n)).aria_live(Live::Polite)),
+		)
+		.children(
+			fault
+				.get()
+				.filter(|fault| host::HAS_SETTINGS && fault.needs_settings())
+				.map(|_| chrome::OpenSettings(123)),
+		)
 }
 
 #[component]
 fn Catalogue(
 	navigation: Navigation,
 	filter: RwSignal<ActionFilter>,
+	area: RwSignal<Option<MapCell>>,
 	location: Option<MapCell>,
 	show_map: bool,
 ) -> Element {
 	let l10n = use_l10n();
+	let searched = location.is_some() && area.get().is_some();
+	let search = map::Search {
+		origin: location,
+		area: searched,
+		on_search: Arc::new(move |cell| {
+			area.set(Some(cell));
+			filter.set(ActionFilter::Nearby);
+		}),
+	};
 	let location = location.map(MapCell::center);
 	let selected = filter.get();
 	let actions = use_rpc_query(move || ListAvailableActions {
@@ -193,10 +240,15 @@ fn Catalogue(
 			},
 		);
 	}
+	// The map stays while it is searched, and when nothing is found there.
+	let on_map = show_map && searched;
 	if actions.is_loading() {
+		if on_map {
+			return map::actions(navigation, search, None);
+		}
 		return chrome::Loading(l10n.do_loading());
 	}
-	if actions.data().is_some_and(|rows| rows.is_empty()) {
+	if !on_map && actions.data().is_some_and(|rows| rows.is_empty()) {
 		let (title, body) = match filter.get() {
 			ActionFilter::All => {
 				return View()
@@ -209,10 +261,13 @@ fn Catalogue(
 					.child(
 						chrome::Primary::builder()
 							.label(l10n.do_post_action())
-							.on_press(move || navigation.navigate(NewAction))
+							.on_press(post_action(navigation))
 							.seed(122)
 							.build(),
 					);
+			}
+			ActionFilter::Nearby if searched => {
+				(l10n.do_nearby_empty_title(), l10n.do_area_empty_body())
 			}
 			ActionFilter::Nearby => (l10n.do_nearby_empty_title(), l10n.do_nearby_empty_body()),
 			_ => (l10n.do_filter_empty_title(), l10n.do_filter_empty_body()),
@@ -237,13 +292,17 @@ fn Catalogue(
 			}
 			list = list.child(failed);
 		} else if show_map && projection.is_loading() {
+			if on_map {
+				return map::actions(navigation, search, None);
+			}
 			return chrome::Loading(l10n.do_loading());
 		} else {
 			pins = projection.data().unwrap_or_default();
 		}
 	}
 	if show_map {
-		return map::actions(navigation, actions.data().unwrap_or_default(), pins);
+		let found = (actions.data().unwrap_or_default(), pins);
+		return map::actions(navigation, search, Some(found));
 	}
 	list.child(
 		For(
@@ -253,6 +312,9 @@ fn Catalogue(
 				let distance = pins
 					.iter()
 					.find(|pin| pin.action_id == card.id)
+					// How far something is from a map's middle isn't how far
+					// away it is.
+					.filter(|_| !searched)
 					.and_then(|pin| pin.distance_meters);
 				CatalogueCard(navigation.clone(), card, distance, false)
 			},
@@ -262,7 +324,7 @@ fn Catalogue(
 }
 
 #[component]
-fn Filters(filter: RwSignal<ActionFilter>) -> Element {
+fn Filters(filter: RwSignal<ActionFilter>, area: RwSignal<Option<MapCell>>) -> Element {
 	let l10n = use_l10n();
 	let chips = [
 		(ActionFilter::All, l10n.do_filter_all()),
@@ -273,7 +335,7 @@ fn Filters(filter: RwSignal<ActionFilter>) -> Element {
 		(ActionFilter::Apps, l10n.do_filter_apps()),
 	]
 	.into_iter()
-	.map(|(value, label)| FilterChip(filter, value, label))
+	.map(|(value, label)| FilterChip(filter, area, value, label))
 	.collect::<Vec<_>>();
 	View()
 		.role(AriaRole::Group)
@@ -286,6 +348,7 @@ fn Filters(filter: RwSignal<ActionFilter>) -> Element {
 #[component]
 fn FilterChip(
 	filter: RwSignal<ActionFilter>,
+	area: RwSignal<Option<MapCell>>,
 	value: ActionFilter,
 	label: impl Into<String>,
 ) -> Element {
@@ -306,11 +369,34 @@ fn FilterChip(
 			background,
 			theme::PRESS
 		))
-		.on_press(move || filter.set(value.clone()))
+		.on_press(move || {
+			area.set(None);
+			filter.set(value.clone());
+		})
 		.child(Text(label).class(format!("{} {} text-center", theme::LABEL, text)))
 }
 
-/// One action: its name, where, how many proofs, and what it pays.
+/// What proof an action asks for. A server that names no kinds sends a count.
+fn proof_kinds(proofs: &[CardProof], count: i64) -> Element {
+	if proofs.is_empty() {
+		return chrome::Label(use_l10n().do_proof_count(count));
+	}
+	View()
+		.role(AriaRole::List)
+		.class("flex-row flex-wrap gap-2")
+		.children(proofs.iter().map(|proof| {
+			View()
+				.role(AriaRole::ListItem)
+				.class(format!("rounded-full px-3 py-1 {}", theme::SOFT))
+				.child(chrome::Label(step::kind_name(
+					proof.kind,
+					proof.counts_reps,
+				)))
+		}))
+}
+
+/// One action: its name, where, what proof, what it pays, and how far the
+/// person already got.
 #[component]
 fn CatalogueCard(
 	navigation: Navigation,
@@ -398,10 +484,12 @@ fn CatalogueCard(
 							.children(place)
 							.children(distance)
 							.children(
-								(!preview)
-									.then(|| chrome::Label(l10n.do_proof_count(card.proof_count))),
+								(!preview).then(|| proof_kinds(&card.proofs, card.proof_count)),
 							)
-							.children(reward),
+							.children(reward)
+							.children(card.mine.map(|status| {
+								chrome::Label(l10n.do_your_attempt(attempt::status_name(status)))
+							})),
 					),
 			)
 			.class(if preview {
@@ -410,4 +498,71 @@ fn CatalogueCard(
 				"md:grow"
 			}),
 		)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::model::AttemptStatus;
+	use crate::model::ProofKind;
+	use crate::partner_test::tester;
+
+	fn card(proofs: Vec<CardProof>, mine: Option<AttemptStatus>) -> ActionCard {
+		ActionCard {
+			id: "squats".into(),
+			title: "Ten squats at Speakers' Corner".into(),
+			creator: "Ada".into(),
+			place_name: "Hyde Park".into(),
+			radius_meters: 100,
+			proof_count: 3,
+			reward_label: String::new(),
+			proofs,
+			mine,
+		}
+	}
+
+	#[test]
+	fn a_card_names_its_proof_and_how_far_the_person_got() {
+		let proof = |kind, counts_reps| CardProof { kind, counts_reps };
+		let shown = |card: ActionCard, preview| {
+			tester(move || {
+				CatalogueCard(
+					Navigation::new(crate::Route::Do),
+					card.clone(),
+					None,
+					preview,
+				)
+			})
+			.tree()
+		};
+		let kinds = vec![
+			proof(ProofKind::Presence, false),
+			proof(ProofKind::Video, true),
+			proof(ProofKind::Video, false),
+		];
+		let full = shown(
+			card(kinds.clone(), Some(AttemptStatus::PendingReview)),
+			false,
+		);
+		for text in [
+			"Be there",
+			"Reps on camera",
+			"Video",
+			"You: With a reviewer",
+		] {
+			assert!(full.contains(text), "{text} in {full}");
+		}
+		assert!(!full.contains("proof steps"));
+		let fresh = shown(card(kinds, None), false);
+		assert!(!fresh.contains("You:"), "{fresh}");
+		assert!(fresh.contains("Be within 100 m of the pin"), "{fresh}");
+		let mut pinless = card(Vec::new(), None);
+		pinless.radius_meters = 0;
+		let pinless = shown(pinless, false);
+		assert!(pinless.contains("Hyde Park"), "{pinless}");
+		assert!(!pinless.contains("Be within"), "{pinless}");
+		// An older server sends only the number.
+		let older = shown(card(Vec::new(), None), false);
+		assert!(older.contains("3 proof steps"), "{older}");
+	}
 }

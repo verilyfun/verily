@@ -10,6 +10,7 @@ final class Driver: CameraDriver {
     var onOpen: (CameraOperation) -> Void = { _ in }
     var onStop: () -> Void = {}
     var closes = 0
+    var reachedLimit = false
 
     func open(_ request: CameraRequest, operation: CameraOperation) { onOpen(operation) }
     func stopRecording() { onStop() }
@@ -26,6 +27,7 @@ struct CameraOperationTests {
         try await permissions()
         try await cancellation()
         try await recording()
+        try await callsAtTheLimit()
         finishedMovies()
         try await fileLifetime()
         print("PASS camera payloads, permissions, cancellation, deadline, stop, duration finish, SHA-256 and cleanup")
@@ -134,9 +136,10 @@ struct CameraOperationTests {
         for automatic in [true, false] {
             let operation = CameraOperation(driver: driver) {}
             guard case .started = try await operation.invoke(video) else { preconditionFailure() }
+            driver.reachedLimit = automatic
             if automatic {
                 driver.onStop = { preconditionFailure("Already finalized") }
-                operation.finish(movie, reachedLimit: true)
+                operation.finish(movie)
             } else {
                 driver.onStop = { [weak operation] in operation?.finish(movie) }
             }
@@ -151,7 +154,7 @@ struct CameraOperationTests {
         }
         let cancelled = CameraOperation(driver: driver) {}
         _ = try await cancelled.invoke(video)
-        cancelled.fail(.cancelled)
+        cancelled.interrupt(.cancelled)
         precondition(cancelled.lostRecording)
         cancelled.finish(movie)
         do {
@@ -168,6 +171,36 @@ struct CameraOperationTests {
         } catch PluginError.cancelled {}
         precondition(!interrupted.lostRecording && !missing.lostRecording)
         precondition(driver.closes == 5)
+    }
+
+    /// A phone call right after the movie ended by itself, before anything has
+    /// told the operation, while the file is being read, and afterwards.
+    static func callsAtTheLimit() async throws {
+        let driver = Driver()
+        driver.onOpen = { $0.started() }
+        let movie = CameraResult.media(temporaryFile(), mime: "video/quicktime", milliseconds: 2500)
+        for stopsWhileReading in [true, false] {
+            driver.reachedLimit = false
+            let operation = CameraOperation(driver: driver) {}
+            _ = try await operation.invoke(video)
+            driver.reachedLimit = true
+            operation.interrupt(.cancelled)
+            if stopsWhileReading {
+                driver.onStop = { [weak operation] in
+                    operation?.interrupt(.cancelled)
+                    operation?.finish(movie)
+                }
+            } else {
+                driver.onStop = { preconditionFailure("Already finalized") }
+                operation.finish(movie)
+                operation.interrupt(.cancelled)
+                operation.interrupt(.native)
+            }
+            guard case .media = try await operation.invoke(.stop) else {
+                preconditionFailure("A call lost the finished movie")
+            }
+            precondition(!operation.lostRecording)
+        }
     }
 
     static func finishedMovies() {

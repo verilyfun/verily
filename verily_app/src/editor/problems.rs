@@ -59,7 +59,7 @@ impl Spot {
 	pub const MOTION: Self = Self::Proof(ProofKind::Movement, Part::Motion);
 
 	/// The label over the field.
-	fn label(self, l10n: &L10n) -> &'static str {
+	pub fn label(self, l10n: &L10n) -> &'static str {
 		match self {
 			Self::Title => l10n.editor_title_label(),
 			Self::Description => l10n.editor_description_label(),
@@ -130,7 +130,11 @@ pub(super) enum Issue {
 	Motion,
 	TimeZone,
 	Date,
+	/// No whole day, in the fields for one.
+	DateUnfinished,
 	ClosesFirst,
+	/// It has closed already, so nobody could earn its reward.
+	ClosesPassed,
 	WholeNumber,
 	Amount,
 	AmountTooLarge,
@@ -141,6 +145,8 @@ pub(super) enum Issue {
 	},
 	EndsTooSoon,
 	EndsTooLate,
+	/// Payouts end before anybody could have earned one.
+	EndsBeforeOpening,
 	Refund,
 }
 
@@ -166,7 +172,9 @@ impl Issue {
 			Self::Motion => l10n.editor_motion_choose(),
 			Self::TimeZone => l10n.editor_time_zone_invalid(),
 			Self::Date => l10n.editor_date_invalid(),
+			Self::DateUnfinished => l10n.editor_date_unfinished(),
 			Self::ClosesFirst => l10n.editor_closes_before_opens(),
+			Self::ClosesPassed => l10n.editor_closes_passed(),
 			Self::WholeNumber => l10n.editor_whole_number_invalid(),
 			Self::Amount => l10n.editor_reward_amount_invalid(),
 			Self::AmountTooLarge => l10n.editor_reward_amount_too_large(),
@@ -175,6 +183,7 @@ impl Issue {
 			Self::Wins { most } => return l10n.editor_reward_max_wins_invalid(most),
 			Self::EndsTooSoon => l10n.editor_reward_end_too_soon(),
 			Self::EndsTooLate => l10n.editor_reward_end_too_late(),
+			Self::EndsBeforeOpening => l10n.editor_reward_end_before_opening(),
 			Self::Refund => l10n.editor_refund_range(),
 		}
 		.to_owned()
@@ -200,30 +209,23 @@ pub(super) fn passed<T>(checked: Result<T, Vec<Problem>>, found: &mut Vec<Proble
 	checked.map_err(|problems| found.extend(problems)).ok()
 }
 
-/// How much text the server takes once it has trimmed it. It counts
-/// characters when it reads a draft and bytes when it stores one.
+/// How many characters the server takes once it has trimmed the text.
 #[derive(Clone, Copy)]
 pub(super) struct Length {
 	optional: bool,
 	characters: usize,
-	bytes: usize,
 }
 
 impl Length {
-	pub const TITLE: Self = Self {
-		bytes: 160,
-		..Self::NAME
-	};
+	pub const TITLE: Self = Self::NAME;
 	pub const DESCRIPTION: Self = Self {
 		optional: true,
 		characters: 4000,
-		bytes: 4000,
 	};
 	/// A place's name, or a proof's.
 	pub const NAME: Self = Self {
 		optional: false,
 		characters: 128,
-		bytes: usize::MAX,
 	};
 	pub const INSTRUCTIONS: Self = Self {
 		characters: 1000,
@@ -235,12 +237,7 @@ impl Length {
 		let issue = if text.is_empty() {
 			(!self.optional).then_some(Issue::Empty)
 		} else {
-			let fits = text
-				.char_indices()
-				.take(self.characters)
-				.take_while(|(start, next)| start + next.len_utf8() <= self.bytes)
-				.count();
-			let by = text.chars().count() - fits;
+			let by = text.chars().count().saturating_sub(self.characters);
 			(by > 0).then_some(Issue::TooLong { by })
 		};
 		issue.map(|issue| Problem::new(spot, issue))
@@ -259,6 +256,8 @@ pub(super) fn refused(code: &str, sent: Option<&DraftSchedule>) -> Vec<Problem> 
 		"invalidMotion" => (Spot::MOTION, Issue::Motion),
 		"appUnavailable" => (Spot::Proof(ProofKind::App, Part::App), Issue::App),
 		"rewardsUnavailable" => (Spot::Amount, Issue::NoRewards),
+		"rewardEndsBeforeOpening" => (Spot::Ends, Issue::EndsBeforeOpening),
+		"rewardAfterClosing" => (Spot::Closes, Issue::ClosesPassed),
 		// It doesn't say which, so ask about every date that was sent.
 		"invalidScheduleDate" => {
 			return sent.map_or_else(Vec::new, |terms| {
@@ -401,6 +400,8 @@ impl Problems {
 			.map(|problem| chrome::FieldError {
 				id: spot.id(),
 				text: problem.issue.text(&l10n),
+				// The line by the buttons is announced.
+				alert: false,
 			})
 	}
 
@@ -427,8 +428,8 @@ impl Problems {
 		)
 	}
 
-	/// The field at `spot` with room for several lines. Its whole frame takes
-	/// the focus.
+	/// The field at `spot` with room for several lines, and for more as they are
+	/// written. Its whole frame takes the focus.
 	pub fn text_area(
 		self,
 		spot: Spot,
@@ -444,7 +445,7 @@ impl Problems {
 				TextArea()
 					.focus_on(focus)
 					.class(theme::INPUT)
-					.class("h-28 leading-[1.45]")
+					.class("min-h-28 leading-[1.45]")
 					.class(theme::ink())
 					.value(value)
 					.on_change(move |next: &str| {
@@ -478,17 +479,23 @@ impl Problems {
 }
 
 #[cfg(test)]
-mod tests {
-	use leptoskit::native::{Invalid, Role};
+pub(super) mod tests {
+	use std::time::Duration;
+
+	use leptoskit::native::{Invalid, NativeKind, Role};
 	use leptoskit::query::use_query_client;
-	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::{Finder, Widget};
 
 	use super::*;
 	use crate::Route;
-	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action};
-	use crate::model::{DraftInput, DraftStatus, VerilyAppRow};
-	use crate::ops::{GetDraft, ListMyApps};
+	use crate::editor::schedule::dates::tests as dates;
+	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action, times_sent};
+	use crate::model::{
+		ActionTemplateItem, DraftInput, DraftRecurrence, DraftStatus, VerilyAppRow,
+	};
+	use crate::ops::{GetDraft, ListMyApps, ListTemplates, PublishAction, SaveAction};
+	use crate::state::query_scope;
+	use crate::test_runtime::set_clock;
 
 	const TITLE: &str = "Title";
 	const PLACE: &str = "Where the action happens";
@@ -499,12 +506,16 @@ mod tests {
 	const PAYOUTS: &str = "Number of payouts";
 	const EMPTY: &str = "Fill this in.";
 	const CHECK_LENGTH: &str = "Describe what to check in 10 to 2,000 characters.";
-	const DATE: &str = "That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.";
+	const ENDS: &str = "Payouts end";
+	const DATE: &str = "That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.";
 	const ORDER: &str = "It has to close after it opens.";
+	pub(in crate::editor) const NO_TIME: &str = "People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.";
+	pub(in crate::editor) const PASSED: &str =
+		"This date has passed, so nobody could earn the reward. Choose a later one.";
 	const INCOMPLETE: &str = "Enter an amount and the number of payouts to see the total.";
 
 	/// A draft with nothing left to fix.
-	fn ready() -> DraftInput {
+	pub(in crate::editor) fn ready() -> DraftInput {
 		let mut draft = action(DraftStatus::Draft);
 		draft.proof_rules[0].check = crate::model::ProofCheck::Media {
 			prompt: "The river and one bank are visible.".into(),
@@ -513,7 +524,15 @@ mod tests {
 		draft
 	}
 
+	/// A date is a group of choices, with its own fields when those are open.
+	fn is_date(label: &str) -> bool {
+		[OPENS, CLOSES, ENDS].contains(&label)
+	}
+
 	fn field(screen: &Screen, label: &str) -> Widget {
+		if is_date(label) {
+			return dates::group(screen, label);
+		}
 		screen
 			.ui
 			.find(&Finder::aria_role(Role::TextBox, label))
@@ -521,6 +540,9 @@ mod tests {
 	}
 
 	fn enter(screen: &mut Screen, label: &str, text: &str) {
+		if is_date(label) {
+			return dates::enter(screen, label, text);
+		}
 		screen
 			.ui
 			.enter_text(&Finder::aria_role(Role::TextBox, label), text)
@@ -533,11 +555,13 @@ mod tests {
 	fn wrong(screen: &Screen, label: &str) -> Option<String> {
 		let input = field(screen, label);
 		let aria = input.props.aria();
-		let said = aria.description.clone();
+		// What describes a date is what the form understood, unless it's wrong.
+		let flagged = aria.described_by.iter().any(|id| id.starts_with("fix-"));
+		let said = aria.description.clone().filter(|_| flagged);
 		assert_eq!(
 			aria.invalid
 				.is_some_and(|invalid| invalid != Invalid::False),
-			said.is_some(),
+			said.is_some() && !is_date(label),
 			"{label}"
 		);
 		if let Some(text) = &said {
@@ -552,6 +576,26 @@ mod tests {
 			);
 		}
 		said
+	}
+
+	#[test]
+	fn whole_sentences_can_be_read_where_they_are_written() {
+		let mut screen = Screen::editing(ready());
+		let long = "Take one photo from the summit that shows the city below. ".repeat(6);
+		for label in ["What people do for it", CHECK, "What people do"] {
+			enter(&mut screen, label, "One photo.");
+			let short = field(&screen, label);
+			enter(&mut screen, label, &long);
+			let grown = field(&screen, label);
+			assert_eq!(grown.kind, NativeKind::TextArea, "{label}");
+			assert_eq!(grown.props.value.as_deref(), Some(long.as_str()));
+			assert!(
+				grown.frame.height > short.frame.height,
+				"{label}: {:?} {:?}",
+				short.frame,
+				grown.frame
+			);
+		}
 	}
 
 	/// The line by the buttons, as a screen reader announces it.
@@ -661,6 +705,277 @@ mod tests {
 		);
 	}
 
+	/// A saved draft that pays until 18:30 on 10 February 2027.
+	fn paying(opens: Option<&str>, closes: Option<&str>) -> DraftInput {
+		DraftInput {
+			reward_amount: "2.5".into(),
+			schedule: Some(DraftSchedule {
+				opens_at: opens.map(str::to_owned),
+				closes_at: closes.map(str::to_owned),
+				expires_at: Some("2027-02-10T18:30:00+00:00".into()),
+				..DraftSchedule::default()
+			}),
+			..ready()
+		}
+	}
+
+	/// The money would be locked until the refund date, and nobody could get any.
+	#[test]
+	fn a_reward_that_nobody_has_time_to_earn_is_not_saved_funded_or_published() {
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		let l10n = L10n::new(&[]);
+		let mut sent = 0;
+		for recurrence in [DraftRecurrence::Once, DraftRecurrence::Daily] {
+			for (opens, saves, funds) in [
+				(None, true, true),
+				(Some("2020-01-01T00:00:00+00:00"), true, true),
+				(Some("2027-02-10T17:30:00+00:00"), true, true),
+				// Whoever saved this before can still fund it: somebody can earn it.
+				(Some("2027-02-10T17:30:00.001+00:00"), false, true),
+				(Some("2027-02-10T18:29:59.999+00:00"), false, true),
+				(Some("2027-02-10T18:30:00+00:00"), false, false),
+				(Some("2027-03-01T00:00:00+00:00"), false, false),
+			] {
+				let when = format!("{recurrence:?} {opens:?}");
+				let mut draft = paying(opens, None);
+				draft.schedule.as_mut().unwrap().recurrence = recurrence;
+				let mut screen = Screen::editing(draft);
+				assert_eq!(summary(&screen), None, "{when}");
+				let fund = crate::partner_test::button(l10n.hub_fund());
+				let fund = screen.ui.find(&fund).unwrap();
+				assert_eq!(fund.props.enabled.unwrap_or(true), funds, "{when}");
+
+				screen.press(PUBLISH);
+				let refused = (!funds).then_some(NO_TIME);
+				assert_eq!(wrong(&screen, ENDS).as_deref(), refused, "{when}");
+				let fund_first = screen.shows(l10n.editor_fund_first());
+				assert_eq!(fund_first, usize::from(funds), "{when}");
+
+				screen.press(SAVE);
+				let refused = (!saves).then_some(NO_TIME);
+				assert_eq!(wrong(&screen, ENDS).as_deref(), refused, "{when}");
+				let fix = (!saves).then_some("One thing to fix: Payouts end.");
+				assert_eq!(summary(&screen).as_deref(), fix, "{when}");
+				screen.settle();
+				sent += usize::from(saves);
+				assert_eq!(times_sent::<SaveAction>(), sent, "{when}");
+			}
+		}
+		assert_eq!(times_sent::<PublishAction>(), 0);
+	}
+
+	#[test]
+	fn either_date_gives_people_time_to_earn_a_reward() {
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		for (date, to) in [(OPENS, "2027-02-01"), (ENDS, "2027-03-02")] {
+			let mut screen = Screen::editing(paying(Some("2027-03-01T00:00:00Z"), None));
+			screen.press(SAVE);
+			assert_eq!(wrong(&screen, ENDS).as_deref(), Some(NO_TIME));
+			enter(&mut screen, date, to);
+			assert_eq!(summary(&screen), None, "{date}");
+			screen.press(SAVE);
+			assert_eq!(summary(&screen), None, "{date}");
+		}
+	}
+
+	#[test]
+	fn an_action_that_closes_before_it_opens_has_one_thing_to_fix() {
+		const END: &str = "2027-02-10T18:30:00+00:00";
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		for (opens, closes, wrongs) in [
+			// Payouts end when it closes, so there's one date to fix.
+			("2027-03-01T00:00:00Z", END, [Some(ORDER), None]),
+			("2027-02-10T18:00:00Z", END, [None, Some(NO_TIME)]),
+		] {
+			let mut screen = Screen::editing(paying(Some(opens), Some(closes)));
+			screen.press(SAVE);
+			let said = [CLOSES, ENDS].map(|date| wrong(&screen, date));
+			assert_eq!(said.each_ref().map(Option::as_deref), wrongs, "{opens}");
+			screen.settle();
+		}
+		assert_eq!(times_sent::<SaveAction>(), 0);
+	}
+
+	/// Whether the button that funds the reward can be pressed.
+	fn can_fund(screen: &Screen) -> bool {
+		let fund = crate::partner_test::button(L10n::new(&[]).hub_fund());
+		let fund = screen.ui.find(&fund).unwrap();
+		fund.props.enabled.unwrap_or(true)
+	}
+
+	#[test]
+	fn a_reward_is_not_saved_funded_or_published_once_the_action_has_closed() {
+		let l10n = L10n::new(&[]);
+		let now = dates::at(dates::NOW);
+		set_clock(now.timestamp_millis());
+		let mut sent = 0;
+		for (closes, open) in [
+			(now + Duration::from_secs(20 * 60), true),
+			(now + Duration::from_millis(1), true),
+			(now, false),
+			(now - Duration::from_secs(86_400), false),
+		] {
+			let mut screen = Screen::editing(paying(None, Some(&closes.to_rfc3339())));
+			let refused = (!open).then_some(PASSED);
+			assert_eq!(can_fund(&screen), open, "{closes}");
+			// The page says why before anything is pressed.
+			let why = [
+				l10n.editor_reward_closed(),
+				l10n.editor_save_before_funding(),
+			];
+			let why = why.map(|why| screen.shows(why));
+			assert_eq!(why, [usize::from(!open), 0], "{closes}");
+			for name in [PUBLISH, SAVE] {
+				screen.press(name);
+				assert_eq!(wrong(&screen, CLOSES).as_deref(), refused, "{closes}");
+				assert_eq!(wrong(&screen, ENDS), None, "{closes}");
+				let fix = refused.map(|_| "One thing to fix: Closes.");
+				assert_eq!(summary(&screen).as_deref(), fix, "{closes}");
+			}
+			screen.settle();
+			sent += usize::from(open);
+			assert_eq!(times_sent::<SaveAction>(), sent, "{closes}");
+			if !open {
+				enter(&mut screen, CLOSES, "2027-02-01");
+				assert_eq!(summary(&screen), None);
+				screen.press(SAVE);
+				screen.settle();
+				sent += 1;
+				assert_eq!(times_sent::<SaveAction>(), sent, "{closes}");
+			}
+		}
+		assert_eq!(times_sent::<PublishAction>(), 0);
+
+		// Whether an action that pays nothing has closed is up to its creator.
+		let mut free = paying(None, Some("2020-01-01T00:00:00+00:00"));
+		free.reward_amount.clear();
+		free.schedule.as_mut().unwrap().expires_at = None;
+		let mut screen = Screen::editing(free);
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(times_sent::<SaveAction>(), sent + 1);
+		screen.press(PUBLISH);
+		assert_eq!(screen.buttons(&["Publish now"]), [1]);
+	}
+
+	#[test]
+	fn a_form_that_stays_open_notices_that_the_action_has_closed() {
+		let l10n = L10n::new(&[]);
+		let now = dates::at(dates::NOW);
+		let closes = now + Duration::from_secs(60);
+		let draft = paying(None, Some(&closes.to_rfc3339()));
+		for name in [SAVE, PUBLISH, l10n.hub_fund()] {
+			set_clock(now.timestamp_millis());
+			let mut screen = Screen::editing(draft.clone());
+			screen.settle();
+			// Nothing redraws the page when the minute is over.
+			set_clock(closes.timestamp_millis());
+			assert!(can_fund(&screen));
+			screen.press(name);
+			assert_eq!(wrong(&screen, CLOSES).as_deref(), Some(PASSED), "{name}");
+			assert!(!can_fund(&screen), "{name}");
+			screen.settle();
+			assert!(crate::wallet::FUNDING.take().is_none());
+
+			// Its creator typed nothing, so a version from elsewhere still comes in.
+			let mut newer = draft.clone();
+			newer.revision = Some(2);
+			"Film the river".clone_into(&mut newer.title);
+			newer.schedule.as_mut().unwrap().closes_at = None;
+			screen.later(newer);
+			assert_eq!(screen.title(), "Film the river", "{name}");
+			assert_eq!(summary(&screen), None, "{name}");
+		}
+		assert_eq!(times_sent::<SaveAction>(), 0);
+	}
+
+	/// The action itself goes on, so only the other date is wrong.
+	#[test]
+	fn a_form_that_stays_open_notices_that_the_payouts_have_ended() {
+		let l10n = L10n::new(&[]);
+		let now = dates::at(dates::NOW);
+		let ends = now + Duration::from_secs(60);
+		for closes in [None, Some("2027-02-10T18:30:00+00:00")] {
+			set_clock(now.timestamp_millis());
+			let mut draft = paying(None, closes);
+			draft.schedule.as_mut().unwrap().expires_at = Some(ends.to_rfc3339());
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			set_clock(ends.timestamp_millis());
+			assert!(can_fund(&screen));
+			screen.press(l10n.hub_fund());
+			let said = [CLOSES, ENDS].map(|date| wrong(&screen, date));
+			let said = said.each_ref().map(Option::as_deref);
+			assert_eq!(said, [None, Some("Give it at least an hour.")]);
+			let fix = "One thing to fix: Payouts end.";
+			assert_eq!(summary(&screen).as_deref(), Some(fix));
+			assert!(!can_fund(&screen));
+			assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 1);
+			screen.settle();
+			assert!(crate::wallet::FUNDING.take().is_none());
+
+			enter(&mut screen, ENDS, "2027-02-01");
+			assert_eq!(summary(&screen), None);
+		}
+	}
+
+	#[test]
+	fn a_closing_date_that_is_wrong_in_two_ways_is_one_thing_to_fix() {
+		const YESTERDAY: &str = "2026-12-25T09:30:00+00:00";
+		let now = dates::at(dates::NOW);
+		set_clock(now.timestamp_millis());
+		for (opens, ends, wrongs) in [
+			// It also closes before it opens, which is said first here and on the
+			// server.
+			(Some("2027-03-01T00:00:00+00:00"), None, [Some(ORDER), None]),
+			// The payouts end when it closes, so they get their date from there.
+			(None, Some(YESTERDAY), [Some(PASSED), None]),
+			(
+				Some("2027-03-01T00:00:00+00:00"),
+				Some(YESTERDAY),
+				[Some(ORDER), None],
+			),
+			// An end of their own is another date to change.
+			(
+				None,
+				Some("2026-12-24T09:30:00+00:00"),
+				[Some(PASSED), Some("Give it at least an hour.")],
+			),
+		] {
+			let mut draft = paying(opens, Some(YESTERDAY));
+			if let Some(ends) = ends {
+				draft.schedule.as_mut().unwrap().expires_at = Some(ends.into());
+			}
+			let mut screen = Screen::editing(draft);
+			screen.press(SAVE);
+			let said = [CLOSES, ENDS].map(|date| wrong(&screen, date));
+			assert_eq!(said.each_ref().map(Option::as_deref), wrongs, "{ends:?}");
+		}
+		assert_eq!(times_sent::<SaveAction>(), 0);
+	}
+
+	/// A template has no dates, and a new reward ends in a month.
+	#[test]
+	fn a_template_cannot_bring_in_a_reward_that_nobody_has_time_to_earn() {
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		let mut screen = Screen::open(Route::NewAction);
+		enter(&mut screen, OPENS, "2027-03-01");
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<ListTemplates>(),
+				ListTemplates {}.into(),
+				vec![river_template()],
+			);
+		});
+		screen.press("Or start from a template");
+		screen.press("Photograph a river");
+		enter(&mut screen, AMOUNT, "2.5");
+		screen.press(SAVE);
+		assert_eq!(wrong(&screen, ENDS).as_deref(), Some(NO_TIME));
+		screen.settle();
+		assert_eq!(times_sent::<SaveAction>(), 0);
+	}
+
 	#[test]
 	fn the_reward_shows_what_it_costs_in_total() {
 		let mut screen = Screen::editing(ready());
@@ -700,19 +1015,15 @@ mod tests {
 			(Length::INSTRUCTIONS, 1000),
 			(Length::DESCRIPTION, 4000),
 		] {
-			assert_eq!(check(length, &format!(" {} ", "a".repeat(most))), None);
-			assert_eq!(
-				check(length, &"a".repeat(most + 2)),
-				Some(TooLong { by: 2 })
-			);
+			// Every script gets as many: one, three, and four bytes each.
+			for letter in ["a", "水", "𠮷"] {
+				assert_eq!(check(length, &format!(" {} ", letter.repeat(most))), None);
+				assert_eq!(
+					check(length, &letter.repeat(most + 2)),
+					Some(TooLong { by: 2 })
+				);
+			}
 		}
-		// Three bytes each: 53 of them fill the 160 bytes of a title.
-		assert_eq!(check(Length::TITLE, &"水".repeat(53)), None);
-		assert_eq!(
-			check(Length::TITLE, &"水".repeat(55)),
-			Some(TooLong { by: 2 })
-		);
-		assert_eq!(check(Length::NAME, &"水".repeat(128)), None);
 	}
 
 	/// What the server says when it refuses `code`, as the screen takes it.
@@ -741,7 +1052,7 @@ mod tests {
 				&["Time zone for daily resets"][..],
 				"That isn't a time zone we know.",
 			),
-			("invalidScheduleDate", &[OPENS, "Payouts end (UTC)"], DATE),
+			("invalidScheduleDate", &[OPENS, ENDS], DATE),
 			("invalidActionWindow", &[CLOSES], ORDER),
 			(
 				"invalidCapacity",
@@ -753,6 +1064,8 @@ mod tests {
 				&[AMOUNT],
 				"Rewards aren't available on this server yet.",
 			),
+			("rewardEndsBeforeOpening", &[ENDS], NO_TIME),
+			("rewardAfterClosing", &[CLOSES], PASSED),
 		] {
 			refuse(&mut screen, code, Some(&sent));
 			for label in [
@@ -761,7 +1074,7 @@ mod tests {
 				CLOSES,
 				"Most completions (optional)",
 				AMOUNT,
-				"Payouts end (UTC)",
+				ENDS,
 				TITLE,
 			] {
 				assert_eq!(
@@ -778,12 +1091,16 @@ mod tests {
 		}
 	}
 
-	fn river_club() -> VerilyAppRow {
+	pub(in crate::editor) fn river_club() -> VerilyAppRow {
 		VerilyAppRow {
 			id: "club".into(),
 			name: "River Club".into(),
 			slug: "river-club".into(),
 			webhook_url: None,
+			webhook_signed: true,
+			signing_secret_version: None,
+			signing_secret_state: None,
+			previous_secret_until_unix: None,
 			active: true,
 			key_prefix: String::new(),
 			keys: Vec::new(),
@@ -922,27 +1239,17 @@ mod tests {
 	#[test]
 	fn the_page_scrolls_to_the_first_problem_once_for_each_try() {
 		let mut screen = Screen::editing(ready());
-		let asked = |screen: &Screen| {
-			let form = screen.ui.surface();
-			let mut left = Vec::from_iter(form.root());
-			let mut serials = Vec::new();
-			while let Some(id) = left.pop() {
-				serials.extend(form.props(id).reveal.map(|reveal| reveal.serial));
-				left.extend(form.children(id));
-			}
-			serials
-		};
-		assert!(asked(&screen).is_empty());
+		assert!(screen.scrolls().is_empty());
 		enter(&mut screen, TITLE, "");
 		enter(&mut screen, PLACE, "");
 		screen.press(SAVE);
-		let first = asked(&screen);
+		let first = screen.scrolls();
 		assert_eq!(first.len(), 1);
 		// Fixing it leaves the page where it is.
 		enter(&mut screen, TITLE, "Photograph the river");
-		assert_eq!(asked(&screen), first);
+		assert_eq!(screen.scrolls(), first);
 		screen.press(SAVE);
-		let second = asked(&screen);
+		let second = screen.scrolls();
 		assert_eq!(second.len(), 1);
 		assert!(second > first);
 	}
@@ -960,6 +1267,75 @@ mod tests {
 		enter(&mut screen, PLACE, "Westminster Bridge");
 		assert_eq!(summary(&screen), None);
 		assert_eq!(screen.shows(SAVE_FIRST), 0);
+	}
+
+	#[test]
+	fn a_reminder_to_save_goes_once_nothing_is_left_to_save() {
+		const SAVE_FIRST: &str = "Save your changes before you publish.";
+		let mut screen = Screen::editing(ready());
+		enter(&mut screen, TITLE, "Film the river");
+		screen.press(PUBLISH);
+		enter(&mut screen, PLACE, "");
+		enter(&mut screen, PLACE, "Westminster Bridge");
+		assert_eq!(screen.shows(SAVE_FIRST), 1);
+		enter(&mut screen, TITLE, "Photograph the river");
+		assert_eq!(screen.shows(SAVE_FIRST), 0);
+	}
+
+	fn river_template() -> ActionTemplateItem {
+		ActionTemplateItem {
+			id: "river".into(),
+			title: "Photograph a river".into(),
+			summary: String::new(),
+			category: "nature".into(),
+			place_name: "Any bridge".into(),
+			radius_meters: 100,
+			proofs: vec![ProofKind::Photo],
+			proof_rules: Vec::new(),
+			motion: None,
+		}
+	}
+
+	#[test]
+	fn what_to_do_with_a_filled_form_stays_while_the_creator_goes_through_it() {
+		const READY: &str = "Draft ready. Check every field before you save.";
+		let mut screen = Screen::open(Route::NewAction);
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<ListTemplates>(),
+				ListTemplates {}.into(),
+				vec![river_template()],
+			);
+		});
+		screen.press("Or start from a template");
+		screen.press("Photograph a river");
+		assert_eq!(screen.shows(READY), 1);
+		for (label, text) in [(TITLE, ""), (TITLE, "Film a river"), (PLACE, "The Thames")] {
+			enter(&mut screen, label, text);
+			assert_eq!(screen.shows(READY), 1, "{label} {text:?}");
+		}
+	}
+
+	#[test]
+	fn a_short_idea_is_too_short_only_until_it_says_enough() {
+		const TOO_SHORT: &str = "Say a little more: at least 20 characters.";
+		let l10n = L10n::new(&[]);
+		let mut screen = Screen::open(Route::NewAction);
+		screen.press(l10n.editor_prompt_label());
+		screen.press(l10n.editor_prompt_action());
+		assert_eq!(screen.shows(TOO_SHORT), 1);
+		enter(
+			&mut screen,
+			l10n.editor_prompt_label(),
+			"Photograph a river ",
+		);
+		assert_eq!(screen.shows(TOO_SHORT), 1);
+		enter(
+			&mut screen,
+			l10n.editor_prompt_label(),
+			"Photograph a river near you",
+		);
+		assert_eq!(screen.shows(TOO_SHORT), 0);
 	}
 
 	#[test]

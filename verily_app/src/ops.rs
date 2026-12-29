@@ -22,12 +22,14 @@ use crate::model::AppLinkRedirect;
 use crate::model::AppLinkView;
 use crate::model::AppProofPhase;
 use crate::model::AppealItem;
+use crate::model::AppealProof;
 use crate::model::AppealReceipt;
 use crate::model::AttemptOpened;
 use crate::model::AttemptOutcome;
 use crate::model::AttemptRow;
 use crate::model::AttestationReceipt;
 use crate::model::CaptureWindow;
+use crate::model::CreatorName;
 use crate::model::DeviceCheckBitsView;
 use crate::model::DraftInput;
 use crate::model::DraftRow;
@@ -40,6 +42,7 @@ use crate::model::ModerationCaseRow;
 use crate::model::PayoutRow;
 use crate::model::PhoneApproval;
 use crate::model::PlaceCheck;
+use crate::model::ProofNeed;
 use crate::model::ProofReceipt;
 use crate::model::PublishOutcome;
 use crate::model::QrChallengeView;
@@ -53,6 +56,8 @@ use crate::model::RewardPoolStatusView;
 use crate::model::SpokenWord;
 use crate::model::VerificationRequestAnswer;
 use crate::model::VerificationRequestView;
+use crate::model::VerilyAppAction;
+use crate::model::VerilyAppConfirmation;
 use crate::model::VerilyAppCreated;
 use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKeyRotated;
@@ -138,6 +143,22 @@ pub async fn list_my_payouts(
 	verily_backend::serve::list_my_payouts(cx).await
 }
 
+/// The name other people see on the signed-in person's actions.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_creator_name(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<CreatorName> {
+	verily_backend::serve::get_creator_name(cx).await
+}
+
+/// Changes that name, also on the actions they already posted. The limit keeps
+/// someone from posing as one person after another.
+#[leptoskit::rpc::mutation(rate_limit = 10 / 1h, crate = "leptoskit::rpc")]
+pub async fn set_creator_name(
+	cx: &leptoskit::rpc::MutationCx,
+	name: String,
+) -> leptoskit::rpc::Result<CreatorName> {
+	verily_backend::serve::set_creator_name(cx, name).await
+}
+
 /// Whether a payout destination is linked.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn wallet_status(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<WalletLink> {
@@ -210,6 +231,27 @@ pub async fn request_app_verification(
 	reference: Option<String>,
 ) -> leptoskit::rpc::Result<()> {
 	verily_backend::serve::request_app_verification(cx, attempt_id, requirement_id, reference).await
+}
+
+/// The code this person gives the App that confirms the proof, so that it
+/// knows who they are. The App gets nothing else.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn app_link_code(
+	cx: &leptoskit::rpc::MutationCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> leptoskit::rpc::Result<String> {
+	verily_backend::serve::app_link_code(cx, attempt_id, requirement_id).await
+}
+
+/// What one step of the person's own attempt asks for.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_proof_step(
+	cx: &leptoskit::rpc::QueryCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> leptoskit::rpc::Result<ProofNeed> {
+	verily_backend::serve::get_proof_step(cx, attempt_id, requirement_id).await
 }
 
 /// The spoken word for this window, from the server's list, if the proof asks
@@ -463,12 +505,16 @@ pub async fn complete_attempt(
 }
 
 /// Saves a draft. Funding is not implied.
+///
+/// `new_id` is the id that the form chose for the draft its first save makes,
+/// so that sending that save again can't make another.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn save_action(
 	cx: &leptoskit::rpc::MutationCx,
 	draft: DraftInput,
+	new_id: Option<String>,
 ) -> leptoskit::rpc::Result<DraftSaved> {
-	verily_backend::serve::save_action(cx, draft).await
+	verily_backend::serve::save_action(cx, draft, new_id).await
 }
 
 /// Publishes only when `verily_backend` has verified the escrow from chain state.
@@ -498,7 +544,9 @@ pub async fn get_reward_pool(
 /// Prepares the unsigned Solana escrow funding transaction for the creator's wallet.
 ///
 /// Refused as `revisionConflict` when the draft isn't the `revision` whose terms
-/// the creator saw.
+/// the creator saw, as `escrowExists` when there is an escrow to check instead,
+/// and as `fundingPending` while another wallet's transaction could still open
+/// one.
 #[leptoskit::rpc::mutation(name = "verily.prepare_reward_funding", crate = "leptoskit::rpc")]
 pub async fn prepare_reward_funding(
 	cx: &leptoskit::rpc::MutationCx,
@@ -509,7 +557,11 @@ pub async fn prepare_reward_funding(
 	verily_backend::serve::prepare_reward_funding(cx, action_id, creator_wallet, revision).await
 }
 
-/// Verifies on-chain escrow funding state after wallet submission.
+/// Checks the chain for the reward's escrow. It needs no signature, and can be
+/// asked again until the pool is funded.
+///
+/// `funding_signature` is kept for the records and decides nothing. It's empty
+/// when the wallet gave none, or when nobody has just signed.
 #[leptoskit::rpc::mutation(name = "verily.confirm_reward_funding", crate = "leptoskit::rpc")]
 pub async fn confirm_reward_funding(
 	cx: &leptoskit::rpc::MutationCx,
@@ -526,6 +578,18 @@ pub async fn end_reward_early(
 	action_id: String,
 ) -> leptoskit::rpc::Result<RewardEndPlan> {
 	verily_backend::serve::end_reward_early(cx, action_id).await
+}
+
+/// Returns the transaction that ends a draft's escrow that doesn't match its reward.
+///
+/// It has a name of its own, so that a server that doesn't know it ends nothing.
+/// `end_reward_early` with one more argument would end a funded reward there.
+#[leptoskit::rpc::mutation(name = "verily.end_mismatched_escrow", crate = "leptoskit::rpc")]
+pub async fn end_mismatched_escrow(
+	cx: &leptoskit::rpc::MutationCx,
+	action_id: String,
+) -> leptoskit::rpc::Result<RewardEndPlan> {
+	verily_backend::serve::end_mismatched_escrow(cx, action_id).await
 }
 
 /// Reads what the creator's escrow holds and what they can do about it now.
@@ -584,12 +648,29 @@ pub async fn list_my_appeals(
 	verily_backend::serve::list_my_appeals(cx).await
 }
 
-/// Lists open appeals awaiting a reviewer decision.
+/// Lists open appeals awaiting a reviewer decision, the oldest first, or those
+/// that follow the one named `after`.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_review_appeals(
 	cx: &leptoskit::rpc::QueryCx,
+	after: Option<String>,
 ) -> leptoskit::rpc::Result<Vec<AppealItem>> {
-	verily_backend::serve::list_review_appeals(cx).await
+	verily_backend::serve::list_review_appeals(cx, after).await
+}
+
+/// How many open appeals wait for the signed-in account's answer.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn count_waiting_appeals(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<u32> {
+	verily_backend::serve::count_waiting_appeals(cx).await
+}
+
+/// The rejected proof of an open appeal, for whoever may decide it.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_appeal_proof(
+	cx: &leptoskit::rpc::QueryCx,
+	appeal_id: String,
+) -> leptoskit::rpc::Result<Vec<AppealProof>> {
+	verily_backend::serve::get_appeal_proof(cx, appeal_id).await
 }
 
 /// Resolves an open appeal (`overturn = true` verifies the attempt).
@@ -615,12 +696,20 @@ pub async fn report_content(
 	verily_backend::serve::report_content(cx, target_kind, target_id, category, details).await
 }
 
-/// Lists moderation cases the signed-in account reported or must answer for.
+/// Whether the signed-in account decides proof and reports.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn can_review(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<bool> {
+	verily_backend::serve::can_review(cx).await
+}
+
+/// Lists moderation cases the signed-in account reported or must answer for, or
+/// only those that keep the one thing of theirs named in `about` out of use.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_moderation_cases(
 	cx: &leptoskit::rpc::QueryCx,
+	about: Option<String>,
 ) -> leptoskit::rpc::Result<Vec<ModerationCaseRow>> {
-	verily_backend::serve::list_my_moderation_cases(cx).await
+	verily_backend::serve::list_my_moderation_cases(cx, about).await
 }
 
 /// Lists open moderation cases for reviewers/moderators.
@@ -640,15 +729,17 @@ pub async fn get_moderation_case(
 	verily_backend::serve::get_moderation_case(cx, case_id).await
 }
 
-/// Applies a moderation decision (`under_review`, `held`, `cleared`, `removed`).
+/// Applies a moderation decision (`under_review`, `held`, `cleared`, `removed`)
+/// to a case that still has the status the reviewer saw.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn review_moderation_case(
 	cx: &leptoskit::rpc::MutationCx,
 	case_id: String,
+	seen_status: String,
 	new_status: String,
 	note: String,
 ) -> leptoskit::rpc::Result<ModerationCaseRow> {
-	verily_backend::serve::review_moderation_case(cx, case_id, new_status, note).await
+	verily_backend::serve::review_moderation_case(cx, case_id, seen_status, new_status, note).await
 }
 
 /// Appeals a moderation hold or removal.
@@ -712,12 +803,26 @@ pub async fn revoke_app_key(
 }
 
 /// Replaces the signing secret immediately and returns it once.
+///
+/// Refused as `secretChanged` when the App's secret isn't the `seen_version`
+/// that the page showed.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn rotate_app_webhook_secret(
 	cx: &leptoskit::rpc::MutationCx,
 	app_id: String,
+	seen_version: Option<i64>,
 ) -> leptoskit::rpc::Result<VerilyAppSecretRotated> {
-	verily_backend::serve::rotate_app_webhook_secret(cx, app_id).await
+	verily_backend::serve::rotate_app_webhook_secret(cx, app_id, seen_version).await
+}
+
+/// Sends one signed test event to an app's saved webhook address, and returns
+/// the id of its delivery.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn send_webhook_test(
+	cx: &leptoskit::rpc::MutationCx,
+	app_id: String,
+) -> leptoskit::rpc::Result<String> {
+	verily_backend::serve::send_webhook_test(cx, app_id).await
 }
 
 /// Removes an exact return address and its outstanding grants.
@@ -747,6 +852,24 @@ pub async fn list_app_deliveries(
 	app_id: String,
 ) -> leptoskit::rpc::Result<Vec<VerilyAppDeliveryRow>> {
 	verily_backend::serve::list_app_deliveries(cx, app_id).await
+}
+
+/// Lists the caller's newest actions that their partner app confirms.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn list_app_actions(
+	cx: &leptoskit::rpc::QueryCx,
+	app_id: String,
+) -> leptoskit::rpc::Result<Vec<VerilyAppAction>> {
+	verily_backend::serve::list_app_actions(cx, app_id).await
+}
+
+/// Lists what became of the newest confirmations that a partner app sent.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn list_app_confirmations(
+	cx: &leptoskit::rpc::QueryCx,
+	app_id: String,
+) -> leptoskit::rpc::Result<Vec<VerilyAppConfirmation>> {
+	verily_backend::serve::list_app_confirmations(cx, app_id).await
 }
 
 /// Previews an account link without creating a code or a connection.

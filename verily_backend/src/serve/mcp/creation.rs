@@ -22,6 +22,7 @@ use schemars::generate::SchemaSettings;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use verily_api::ActionAvailability;
 use verily_api::AgentChange;
 use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
@@ -81,6 +82,8 @@ pub(super) struct Tools {
 struct Caller {
 	account: Id<AuthAccount>,
 	client_id: String,
+	/// Whether this person lets the agent see how their own attempts go.
+	reads_progress: bool,
 	context: Context,
 	db: Db,
 }
@@ -95,6 +98,7 @@ impl Tools {
 		Ok(Caller {
 			account,
 			client_id,
+			reads_progress: cx.has_scope(Access::Progress.as_str()),
 			db: self.db.with_context(context.clone()),
 			context,
 		})
@@ -156,8 +160,8 @@ impl Tools {
 				Access::Create,
 				"list_my_actions",
 				"My actions",
-				"List the actions this person created: drafts, live and paused, most recently \
-				 changed first.",
+				"List the actions this person created, most recently changed first. `state` says \
+				 whether people can start each one now, and if not, why.",
 				Effect::Read,
 				Self::list_my_actions,
 			),
@@ -165,8 +169,8 @@ impl Tools {
 				Access::Create,
 				"get_my_action",
 				"One of my actions",
-				"Read one of this person's own actions in full, with the revision you need to \
-				 propose an edit.",
+				"Read one of this person's own actions in full, with where it stands and the \
+				 revision you need to propose an edit.",
 				Effect::Read,
 				Self::get_my_action,
 			),
@@ -226,7 +230,8 @@ impl Tools {
 				"Propose publishing a draft",
 				"Prepare to put a saved draft live, for the person to confirm on their phone. \
 				 They have to fund a rewarded draft first, which for now needs Verily on an \
-				 Android phone. Only they can publish one whose reward has ended, in Verily.",
+				 Android phone. Only they can publish one whose reward has ended, in Verily. If \
+				 it has closed too, propose a new action instead.",
 				Effect::Propose,
 				Self::propose_publish,
 			),
@@ -346,6 +351,7 @@ impl Tools {
 			proof_kinds: detail.proofs.into_iter().map(|proof| proof.kind).collect(),
 			reward: detail.rewarded.then_some(detail.reward_label),
 			payouts_remaining: detail.payouts_remaining,
+			win_limit: detail.win_limit.filter(|_| caller.reads_progress),
 			closes_at: action.closes_at.map(|at| at.to_rfc3339()),
 		}))
 	}
@@ -384,27 +390,24 @@ impl Tools {
 		let actions = catalogue::list_my_actions(&caller.query())
 			.await
 			.map_err(|error| failed(&error))?;
-		Ok(Reply::Data(MyActions {
-			actions: actions
-				.into_iter()
-				.take(50)
-				.map(|action| MyAction {
+		let actions = actions
+			.into_iter()
+			.take(50)
+			.map(|action| {
+				// Only answers from an older server leave it out.
+				let availability = action.availability.ok_or_else(|| {
+					McpError::internal("Verily couldn't say where an action stands.")
+				})?;
+				Ok(MyAction {
 					url: self.action_url(&action.id),
 					title: model_input::validate_short_copy(&action.title).ok(),
-					state: if action.live {
-						ActionState::Live
-					} else if action.paused {
-						ActionState::Paused
-					} else if action.rewarded && !action.funded {
-						ActionState::DraftNeedsFunding
-					} else {
-						ActionState::Draft
-					},
+					state: ActionState::of(availability, action.rewarded && !action.funded),
 					rewarded: action.rewarded,
 					action_id: action.id,
 				})
-				.collect(),
-		}))
+			})
+			.collect::<Result<_>>()?;
+		Ok(Reply::Data(MyActions { actions }))
 	}
 
 	async fn get_my_action(self, caller: Caller, args: ActionId) -> Result<Reply<MyActionDetail>> {
@@ -415,11 +418,23 @@ impl Tools {
 		if !safe_to_read(&draft) {
 			return Ok(Reply::Refused(UNREADABLE.into()));
 		}
+		let id = action.id.to_string();
+		let held = is_action_safety_held(&caller.db, &id)
+			.await
+			.map_err(|error| failed(&error))?;
+		let availability = if held {
+			ActionAvailability::Held
+		} else {
+			catalogue::availability(&action, chrono::Utc::now())
+		};
+		let funding = draft.schedule.as_ref().map(|schedule| schedule.funding);
+		let needs_funding =
+			!draft.reward_amount.is_empty() && funding.is_some_and(|funding| !funding.was_funded());
 		Ok(Reply::Data(MyActionDetail {
-			url: self.action_url(&action.id.to_string()),
-			action_id: action.id.to_string(),
+			url: self.action_url(&id),
+			action_id: id,
 			revision: action.revision,
-			status: action.status,
+			state: ActionState::of(availability, needs_funding),
 			verified_completions: action.verified_completions,
 			draft,
 		}))

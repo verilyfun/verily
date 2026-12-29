@@ -1,18 +1,30 @@
-//! The action editor, shared by `/actions/new` and `/actions/:action/edit`:
-//! starter templates, plain-language AI draft helper, multi-proof picker,
-//! place radius + optional coordinates, reward escrow funding, publishing,
-//! pause/resume, and rotating venue code generation.
+//! The action editor, shared by `/actions/new`, `/actions/:action/edit` and
+//! `/actions/:action/copy`: starter templates, plain-language AI draft helper,
+//! multi-proof picker, place radius + optional coordinates, reward escrow
+//! funding, publishing, pause/resume, and rotating venue code generation.
 
 mod budget;
+mod copy;
+mod funding;
+mod notes;
+mod notice;
+mod pin_map;
 mod place;
 mod problems;
+mod replace;
 mod rules;
 mod schedule;
 mod status;
+mod unnamed;
 mod venue_code;
 
+pub(crate) use copy::make_copy;
+pub(crate) use copy::post_action;
 pub(crate) use rules::movement_name;
 pub(crate) use rules::quick_name;
+pub(crate) use status::refresh;
+#[cfg(test)]
+pub(crate) use status::tests::{mutation_scope, server_answers};
 pub(crate) use venue_code::drawing as qr_drawing;
 
 use leptoskit::component;
@@ -22,29 +34,36 @@ use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::ScrollAlign;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
-use leptoskit::query::use_mutation;
-use leptoskit::query::use_query;
+use leptoskit::prelude::remember_keyed;
+use leptoskit::query::MutationScope;
+use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::use_query_with;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
+#[cfg(not(test))]
 use leptoskit::rpc::client::action_scope;
 #[cfg(not(test))]
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
+use self::notice::Way;
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
+use self::replace::{By, Replacing, Written};
 #[cfg(test)]
-use self::status::tests::mutation_scope;
+use self::status::tests::mutation_scope as action_scope;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::model::ActionDraftSuggestion;
 use crate::model::ActionTemplateItem;
 use crate::model::DraftFunding;
 use crate::model::DraftInput;
+use crate::model::DraftSaved;
 use crate::model::DraftSchedule;
 use crate::model::DraftStatus;
 use crate::model::PhoneMotion;
@@ -58,10 +77,13 @@ use crate::ops::SaveAction;
 use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
+use crate::scroll::readdress;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_rpc_query;
+use crate::state::visit_options;
 use crate::theme;
 use crate::theme::Role;
-use crate::wallet;
 
 /// The radius every new action starts with, in metres.
 const RADIUS_METERS: i64 = 100;
@@ -77,12 +99,28 @@ fn draft_error(code: &str, l10n: &L10n) -> &'static str {
 	}
 }
 
+/// What the form starts from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+	/// Nothing: a new action.
+	Blank,
+	/// The creator's own action: editable while it's a draft, and as published
+	/// after that.
+	Own(String),
+	/// Another action of theirs: a new one that says the same.
+	Copy(String),
+}
+
 /// Optional drafting aids. Closing one leaves every input intact.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Starter {
 	Prompt,
 	Templates,
 }
+
+/// What the buttons go by that can ask before the form is filled.
+const PROMPT: &str = "prompt";
+const TEMPLATES: &str = "templates";
 
 fn section(number: usize, title: &str, seed: i64) -> Element {
 	View()
@@ -95,14 +133,20 @@ fn section(number: usize, title: &str, seed: i64) -> Element {
 		)
 }
 
-/// Writes a new draft, or opens the creator's own action `draft`: editable
-/// while it's a draft, and as published after that.
+/// Writes a new draft, or opens the creator's own action.
 #[component]
-pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
+pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let l10n = use_l10n();
-	let key = draft
-		.as_ref()
-		.map_or_else(status::new_action_key, |id| format!("editor.{id}"));
+	let key = match &start {
+		Start::Blank => copy::blank_key(),
+		Start::Own(id) => status::own_action_key(id),
+		Start::Copy(id) => copy::copy_key(id),
+	};
+	let (own, copy_of) = match start {
+		Start::Blank => (None, None),
+		Start::Own(id) => (Some(id), None),
+		Start::Copy(id) => (None, Some(id)),
+	};
 	let title = remember(&format!("{key}.title"), String::new);
 	let summary = remember(&format!("{key}.summary"), String::new);
 	let place = remember(&format!("{key}.place"), String::new);
@@ -120,24 +164,60 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let confirming = remember(&format!("{key}.confirming"), || false);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
-	let notice = remember(&format!("{key}.notice"), String::new);
+	let notice = notice::Notice::new(&key);
+	// What it said is over with the visit: the action can have changed since.
+	remember_keyed(&key, || notice.set(String::new()));
+	let funding = funding::Funding::new(&key, schedule, notice);
 	let problems = Problems::new(&key);
 	// The stored version this form is based on. Every request about the draft
 	// names it, and the server refuses one that isn't the current version.
 	let revision = remember(&format!("{key}.revision"), || None::<i64>);
 	// Another version is stored by now, and this form holds unsaved edits.
 	let outdated = remember(&format!("{key}.outdated"), || false);
-	let is_new = draft.is_none();
-	let saved_id = remember(&format!("{key}.saved"), move || draft.clone());
+	let is_new = own.is_none();
+	let is_copy = copy_of.is_some();
+	let new_id = is_new.then(|| status::new_draft_id(&key));
+	let first_save = status::FirstSave::new(&key);
+	let saved_id = remember(&format!("{key}.saved"), move || own);
+	// Once it's saved, a reload and coming back should find this action and not a
+	// blank form. Another form can hold it by now, and then this one stays, with
+	// what was typed in it.
+	if is_new
+		&& let Some(action) = saved_id.get()
+		&& status::own_action_key(&action) == key
+	{
+		readdress(&navigation, EditAction { action });
+	}
+	// What the action said that this one is a copy of, once that's filled in.
+	let original = remember(&format!("{key}.original"), || None::<DraftInput>);
 
 	// A new action has nothing to read until it's saved.
-	let existing = use_query(query_scope::<GetDraft>(), move || {
+	let drafts = query_scope::<GetDraft>();
+	let stored = move || {
 		saved_id
 			.get()
 			.map(|action_id| Args::new(GetDraft { action_id }))
+	};
+	let options = stored().map_or_else(QueryObserverOptions::new, |draft| {
+		visit_options(&drafts, &draft)
 	});
+	let existing = use_query_with(drafts.clone(), stored, options);
 	let saved = existing.data();
-	let saved_radius = saved.as_ref().map(|draft| draft.radius_meters);
+	// It's read once, so what becomes of it leaves the copy alone.
+	let copied = move || {
+		copy_of
+			.clone()
+			.filter(|_| original.get().is_none())
+			.map(|action_id| Args::new(GetDraft { action_id }))
+	};
+	let options = copied().map_or_else(QueryObserverOptions::new, |draft| {
+		visit_options(&drafts, &draft)
+	});
+	let source = use_query_with(drafts, copied, options);
+	let saved_radius = saved
+		.as_ref()
+		.or(original.get().as_ref())
+		.map(|draft| draft.radius_meters);
 
 	// The form as the server would store it, or everything to fix first, in
 	// page order.
@@ -182,6 +262,9 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		})
 	};
 
+	// Whether the form is what was last saved.
+	let is_saved = move || compose(false).is_ok_and(|form| saved_form.matches(&form));
+
 	// Every answer says where the action stands. It fills the form the first
 	// time, and again with anything new, but never replaces unsaved edits.
 	let answered = existing.data_updated_at();
@@ -190,14 +273,20 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	{
 		synced.set(answered);
 		let shown = revision.get();
-		let unsaved = shown.is_some()
-			&& status.get().is_draft()
-			&& !schedule.locked()
-			&& !compose(false).is_ok_and(|form| saved_form.matches(&form));
-		if unsaved {
+		let unsaved =
+			shown.is_some() && status.get().is_draft() && !schedule.locked() && !is_saved();
+		if loaded.revision < shown {
+			// It was read before the last save and arrived after it, so it says
+			// nothing new: versions only go up.
+		} else if unsaved {
 			// It's published, or its funding has started: no save can succeed.
 			if !status::can_edit(&loaded) {
 				problems.show(Vec::new());
+				// The buttons go, and what they said goes with them. What the form
+				// says to a tap after that stays.
+				if !outdated.get() {
+					notice.set(String::new());
+				}
 				outdated.set(true);
 			}
 		} else if shown != loaded.revision
@@ -207,7 +296,15 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				.as_ref()
 				.is_some_and(|terms| terms.funding != schedule.funding.get())
 		{
-			if shown.is_some() && shown != loaded.revision {
+			// Nothing asks for the funding once it's there, and why the action
+			// couldn't go live is no news once it did.
+			let funded = loaded
+				.schedule
+				.as_ref()
+				.is_some_and(|terms| terms.funding == DraftFunding::Locked);
+			if shown.is_some()
+				&& (shown != loaded.revision || status.get() != loaded.status || funded)
+			{
 				notice.set(if status::can_edit(&loaded) {
 					l10n.editor_newer_shown().to_owned()
 				} else {
@@ -244,17 +341,53 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			problems.show(Vec::new());
 		}
 	}
+	// Fills the form with what isn't stored as this action. Nothing the form
+	// remembers about a stored one comes along.
+	let fill = move |draft: DraftInput| {
+		title.set(draft.title);
+		summary.set(draft.summary);
+		place.set(draft.place_name);
+		radius.set(draft.radius_meters);
+		pin.load(draft.latitude, draft.longitude);
+		rules.load(draft.proof_rules, false);
+		motion.set(draft.motion);
+		if !draft.proofs.is_empty() {
+			proofs.set(draft.proofs);
+		}
+	};
+	// An answer that's out of date is on its way again, and that one counts.
+	if let Some(source) = source.data().filter(|_| !source.is_stale())
+		&& original.get().is_none()
+	{
+		if let Some(terms) = &source.schedule {
+			schedule.copy(&source.reward_amount, terms);
+		}
+		reward.set(source.reward_amount.clone());
+		fill(source.clone());
+		original.set(Some(source));
+	}
 	// Until the action arrives there is nothing true to show about it.
-	if saved_id.get().is_some() && revision.get().is_none() {
-		return chrome::Page(Fragment::new().with(if existing.is_error() {
-			chrome::Failed(l10n.editor_load_failed(), l10n.dialog_retry(), move || {
-				existing.refetch();
-			})
-		} else {
-			chrome::Loading(l10n.editor_loading())
-		}));
+	let awaited = if is_copy && original.get().is_none() {
+		Some(source)
+	} else {
+		(saved_id.get().is_some() && revision.get().is_none()).then_some(existing)
+	};
+	if let Some(action) = awaited {
+		return chrome::Page(
+			Fragment::new().with(if action.is_error() && !action.is_fetching() {
+				chrome::Failed(l10n.editor_load_failed(), l10n.dialog_retry(), move || {
+					action.refetch();
+				})
+			} else {
+				chrome::Loading(l10n.editor_loading())
+			}),
+		);
+	}
+	if let Some(action_id) = saved_id.get().filter(|_| status.get().is_draft()) {
+		funding.resume(&action_id);
 	}
 	problems.settle(|| compose(true).err().unwrap_or_default());
+	notice.settle();
 	// A confirmation asks about the form as it is, so it holds still too.
 	let asked_or_published = move || confirming.get() || !status.get().is_draft();
 	let can_change = move || !asked_or_published() && !schedule.locked();
@@ -264,35 +397,122 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 
 	let starter = remember(&format!("{key}.starter"), || None::<Starter>);
 	let templates = use_rpc_query(|| ListTemplates {});
+	let written = move || Written {
+		title: title.get(),
+		summary: summary.get(),
+		place: place.get(),
+		pin: pin.written(),
+		radius: radius.get(),
+		proofs: proofs.get(),
+		rules: rules.written(),
+		motion: motion.get(),
+		daily: schedule.daily(),
+	};
+	let replacing = Replacing::new(&key, written);
+	// The first save makes this another page, but nothing on it may move. And a
+	// question about an AI draft has to be seen, wherever the draft is opened.
+	let is_blank = remember_keyed(&key, || is_new && !is_copy).get();
+	let offers_starters = (is_blank || replacing.is_asking()) && status.get().is_draft();
 
-	let ai_draft = use_mutation(
+	let notes = notes::Notes::new(&key);
+	let use_template = move |template: ActionTemplateItem| {
+		fill(DraftInput {
+			title: template.title,
+			summary: template.summary,
+			place_name: template.place_name,
+			radius_meters: template.radius_meters,
+			proofs: template.proofs,
+			proof_rules: template.proof_rules,
+			motion: template.motion,
+			..DraftInput::blank()
+		});
+		replacing.fill(By::Template, written());
+		problems.clear_refused_proofs();
+		notes.clear();
+		notice.set(l10n.editor_draft_ready().to_owned());
+		// The button that was pressed goes with the list.
+		starter.set(None);
+		replacing.focus(TEMPLATES);
+	};
+	let start_from = move |template: &ActionTemplateItem| {
+		if replacing.returns_to_draft() {
+			starter.set(Some(Starter::Prompt));
+			return;
+		}
+		let question = l10n.editor_replace_with_template(&template.title);
+		let (id, template) = (template.id.clone(), template.clone());
+		replacing.press(By::Template, written(), &id, question, move || {
+			use_template(template.clone());
+		});
+	};
+	let use_draft = move |suggestion: ActionDraftSuggestion| {
+		notes.set(suggestion.assumptions, suggestion.safety_notes);
+		schedule.suggest(suggestion.draft.schedule.clone());
+		problems.clear(Spot::TimeZone);
+		fill(suggestion.draft);
+		replacing.fill(By::Draft, written());
+		problems.clear_refused_proofs();
+		notice.set(l10n.editor_draft_ready().to_owned());
+	};
+	let ai_draft = crate::state::mutation(
+		&format!("{key}.draft"),
 		action_scope::<DraftActionFromPrompt>()
 			.with_on_success(move |args| {
 				if !can_change() {
 					return;
 				}
-				let suggested = args.data.draft;
-				title.set(suggested.title);
-				summary.set(suggested.summary);
-				place.set(suggested.place_name);
-				radius.set(suggested.radius_meters);
-				pin.load(suggested.latitude, suggested.longitude);
-				rules.load(suggested.proof_rules, false);
-				motion.set(suggested.motion);
-				schedule.suggest(suggested.schedule);
-				problems.clear(Spot::TimeZone);
-				if !suggested.proofs.is_empty() {
-					proofs.set(suggested.proofs);
+				if replacing.is_agreed(&written()) {
+					use_draft(args.data);
+				} else {
+					starter.set(Some(Starter::Prompt));
+					replacing.ask(
+						PROMPT,
+						l10n.editor_replace_changed().to_owned(),
+						move || {
+							use_draft(args.data.clone());
+						},
+					);
 				}
-				problems.clear_refused_proofs();
-				notice.set(l10n.editor_draft_ready().to_owned());
 			})
 			.with_on_error(move |args| {
 				notice.set(draft_error(args.error.message(), &l10n).to_owned());
 			}),
 	);
+	let can_ask_for_draft = move || {
+		let too_short = move || prompt_text.get().trim().chars().count() < 20;
+		if too_short() {
+			notice.set_while(l10n.editor_prompt_too_short(), too_short);
+		}
+		!too_short() && !ai_draft.is_pending()
+	};
+	let ask_for_draft = move || {
+		if can_ask_for_draft() {
+			replacing.agree(written());
+			ai_draft.mutate(DraftActionFromPrompt {
+				prompt: prompt_text.get(),
+			});
+		}
+	};
+	let draft_it = move || {
+		if !replacing.returns_to_draft() && can_ask_for_draft() {
+			let question = l10n.editor_replace_with_draft().to_owned();
+			replacing.press(By::Draft, written(), PROMPT, question, ask_for_draft);
+		}
+	};
 
-	let show_error = move |code: &str, sent: Option<&DraftSchedule>| {
+	// Its reward has ended and it has closed. The server would publish it, but
+	// only as something that's over.
+	let is_over = move || schedule.funding.get() == DraftFunding::Ended && schedule.has_closed();
+	let show_over = move || {
+		notice.set_with(l10n.editor_closed_unpublished().to_owned(), Way::ANEW);
+	};
+	let show_error = move |error: &FnError, sent: Option<&DraftSchedule>| {
+		let code = error.message();
+		// Its payouts can end when it closes, and then both have passed.
+		if code == "poolEnded" && schedule.has_closed() {
+			show_over();
+			return;
+		}
 		let found = problems::refused(code, sent);
 		// A form that can't change has no field to fix.
 		if can_change() && !found.is_empty() {
@@ -300,13 +520,32 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			problems.refuse(found);
 			return;
 		}
-		notice.set(match (found.first(), code) {
+		// A funded draft can't change any more, so the way out is on other pages.
+		let funded = status.get().is_draft() && schedule.funding.get().was_funded();
+		let ways: &[Way] = match code {
+			"rewardEndsBeforeOpening" => &[Way::Reward],
+			"rewardAfterClosing" => Way::ANEW,
+			"appUnavailable" if funded => Way::ANEW,
+			_ => &[],
+		};
+		let text = match (found.first(), code) {
+			(_, "appUnavailable") => l10n.editor_app_unavailable().to_owned(),
+			// Its reward is funded, so none of its dates can still move.
+			(_, "rewardEndsBeforeOpening") => l10n
+				.editor_reward_end_before_opening_unpublished()
+				.to_owned(),
+			(_, "rewardAfterClosing") => l10n.editor_reward_closed_unpublished().to_owned(),
 			(Some(problem), _) => problem.issue.text(&l10n),
 			(None, "unsafeText") => l10n.error_action_unsafe_text().to_owned(),
 			(None, code) => status::refusal(code, !reward.get().trim().is_empty(), &l10n)
-				.unwrap_or_else(|| l10n.error_action_invalid())
+				.unwrap_or_else(|| match error {
+					FnError::Invalid(_) => l10n.error_action_invalid(),
+					// It may well have been stored, and only the answer got lost.
+					_ => l10n.error_generic(),
+				})
 				.to_owned(),
-		});
+		};
+		notice.set_with(text, ways);
 	};
 	let publish = crate::state::mutation(
 		&format!("{key}.publish"),
@@ -314,7 +553,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			.with_on_error(move |args| {
 				confirming.set(false);
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
-				show_error(args.error.message(), sent.as_ref());
+				show_error(&args.error, sent.as_ref());
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
@@ -328,75 +567,47 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				status::refresh(&args.client);
 			}),
 	);
+	// What the server has from here on, whatever has been typed since.
+	let keep = move |draft: DraftInput, saved: DraftSaved| {
+		revision.set(Some(saved.revision));
+		saved_form.set(Some(draft.clone()));
+		saved_venue.set(
+			draft
+				.proofs
+				.contains(&ProofKind::VenueCode)
+				.then_some(draft.title),
+		);
+		schedule
+			.saved
+			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
+		saved_id.set(Some(saved.id));
+	};
 	let save = crate::state::mutation(
 		&format!("{key}.save"),
-		mutation_scope::<SaveAction>()
+		MutationScope::new(move |save| first_save.send(save, keep))
 			.with_on_error(move |args| {
 				match args.error.message() {
 					"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
-					code => show_error(code, args.variables.draft.schedule.as_ref()),
+					_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
 				}
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
-				let draft = args.variables.draft;
-				revision.set(Some(args.data.revision));
-				saved_form.set(Some(draft.clone()));
-				saved_venue.set(
-					draft
-						.proofs
-						.contains(&ProofKind::VenueCode)
-						.then_some(draft.title),
-				);
-				schedule
-					.saved
-					.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
-				saved_id.set(Some(args.data.id));
-				notice.set(l10n.editor_saved().to_owned());
+				keep(args.variables.draft, args.data);
+				notice.set_while(l10n.editor_saved(), is_saved);
 				status::refresh(&args.client);
 			}),
 	);
 	// Funding fixes the whole draft, so every edit has to be saved by then.
 	let can_fund = move || {
-		!confirming.get()
-			&& schedule.can_fund(&reward.get())
-			&& compose(false).is_ok_and(|draft| saved_form.matches(&draft))
-	};
-	let client = leptoskit::query::use_query_client();
-	let fund = move || {
-		let Some((action_id, revision)) = saved_id.get().zip(revision.get()) else {
-			return;
-		};
-		if save.is_pending() || pin.locating() || !can_fund() {
-			return;
-		}
-		schedule.pending.set(true);
-		let client = client.clone();
-		wallet::begin_fund_escrow(action_id, revision, move |result| {
-			schedule.pending.set(false);
-			let (funding, message) = match result {
-				Ok(()) => (Some(DraftFunding::Locked), l10n.hub_reward_funded()),
-				Err(wallet::LinkFault::Unsupported) => (None, l10n.me_wallet_unsupported()),
-				// The server may have fixed the terms before this went wrong,
-				// so nothing can be edited until it answers.
-				Err(_) => (
-					Some(DraftFunding::AwaitingFunding),
-					l10n.me_wallet_failure_failed(),
-				),
-			};
-			if let Some((funding, (amount, terms))) = funding.zip(schedule.saved.get()) {
-				schedule.load(amount, DraftSchedule { funding, ..terms });
-			}
-			notice.set(message.to_owned());
-			status::refresh(&client);
-		});
+		!confirming.get() && !outdated.get() && schedule.can_fund(&reward.get()) && is_saved()
 	};
 	let pause = crate::state::mutation(
 		&format!("{key}.pause"),
 		mutation_scope::<PauseAction>()
 			.with_on_error(move |args| {
 				confirming.set(false);
-				show_error(args.error.message(), None);
+				show_error(&args.error, None);
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
@@ -410,23 +621,46 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				status::refresh(&args.client);
 			}),
 	);
+	// Asked again at every press: two can come before the page redraws.
+	let publishing = move || publish.is_pending() || pause.is_pending();
 	let set_paused = move |paused| {
-		if let Some(action_id) = saved_id.get() {
+		if !publishing()
+			&& let Some(action_id) = saved_id.get()
+		{
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
 	let unfunded = move || !reward.get().trim().is_empty() && !schedule.funding.get().was_funded();
+	let ended_unfunded = move || unfunded() && schedule.has_ended();
+	let closed_unfunded = move || unfunded() && schedule.has_closed();
+	let show_closed = move || problems.show(vec![Problem::new(Spot::Closes, Issue::ClosesPassed)]);
+	let show_ended = move || problems.show(vec![Problem::new(Spot::Ends, Issue::EndsTooSoon)]);
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
 	};
 
+	let action = saved_id.get().unwrap_or_default();
+	let copy = make_copy(navigation.clone(), action.clone());
+	let unnamed = unnamed::notice(&navigation);
+	let view = move || {
+		navigation.navigate(Action {
+			action: action.clone(),
+		});
+	};
+
 	let (heading, subtitle) = if !status.get().is_draft() {
-		(l10n.action_creator_title(), l10n.editor_read_only())
+		(l10n.action_creator_title(), l10n.editor_read_only().into())
 	} else if saved_id.get().is_some() {
-		(l10n.editor_edit_title(), l10n.editor_edit_subtitle())
+		(l10n.editor_edit_title(), l10n.editor_edit_subtitle().into())
 	} else {
-		(l10n.editor_new_title(), l10n.editor_new_subtitle())
+		(
+			l10n.editor_new_title(),
+			original.get().map_or_else(
+				|| l10n.editor_new_subtitle().into(),
+				|original| l10n.editor_copy_of(&original.title),
+			),
+		)
 	};
 
 	let all_kinds = [
@@ -473,9 +707,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		})
 		.collect::<Vec<_>>();
 
-	let publishing = publish.is_pending() || pause.is_pending();
 	let steps = if outdated.get() {
 		status::outdated(move || {
+			// The answer to the first save got lost, but the draft is there.
+			if saved_id.get().is_none() {
+				saved_id.set(new_id.and_then(|id| id.get()));
+			}
 			existing.refetch();
 			revision.set(None);
 		})
@@ -483,12 +720,19 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		status::confirmation(
 			&title.get(),
 			status.get().is_draft().then(|| schedule.funding.get()),
-			publishing,
+			unnamed,
+			publishing(),
 			move || confirming.set(false),
 			move || {
 				if status.get() == DraftStatus::Paused {
 					set_paused(false);
-				} else if let Some((action_id, revision)) = saved_id.get().zip(revision.get()) {
+				} else if !publishing() && is_over() {
+					// It closed while the page asked.
+					confirming.set(false);
+					show_over();
+				} else if !publishing()
+					&& let Some((action_id, revision)) = saved_id.get().zip(revision.get())
+				{
 					publish.mutate(PublishAction {
 						action_id,
 						revision,
@@ -498,83 +742,121 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			},
 		)
 	} else if status.get().is_draft() {
-		View()
-			.class(theme::ROW)
-			.child(
-				View().class("grow shrink basis-36 min-w-0").child(
-					chrome::Primary::builder()
-						.label(l10n.editor_save())
-						.disabled(schedule.locked() || pin.locating() || save.is_pending())
-						.on_press(move || {
-							notice.set(String::new());
-							match compose(true) {
-								Ok(draft) => {
-									problems.show(Vec::new());
-									save.mutate(SaveAction { draft });
-								}
-								Err(found) => problems.show(found),
-							}
-						})
-						.seed(223)
-						.build(),
-				),
-			)
-			.child(
-				chrome::Quiet::builder()
-					.label(l10n.editor_publish())
-					.disabled(
-						publishing
-							|| save.is_pending()
-							|| pin.locating()
-							|| schedule.pending.get()
-							|| saved_id.get().is_none(),
-					)
-					// Once funding starts, what's here is what was saved.
-					.on_press(move || {
-						notice.set(String::new());
-						problems.show(Vec::new());
-						match compose(false) {
-							Err(found) if !schedule.locked() => problems.show(found),
-							Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
-								notice.set(l10n.editor_save_before_publishing().to_owned());
-							}
-							_ if unfunded() => {
-								notice.set(l10n.editor_fund_first().to_owned());
-								// It may have been funded elsewhere since this was read.
-								existing.refetch();
-							}
-							_ => ask(),
-						}
-					})
-					.seed(225)
-					.build(),
-			)
+		let checking = funding.is_checking();
+		let mismatched = funding.is_mismatched();
+		let save_off = schedule.locked() || pin.locating();
+		let on_save = move || {
+			if save.is_pending() {
+				return;
+			}
+			notice.set(String::new());
+			match compose(true) {
+				Ok(draft) => {
+					problems.show(Vec::new());
+					save.mutate(SaveAction {
+						draft,
+						new_id: new_id.and_then(|id| id.get()),
+					});
+				}
+				Err(found) => problems.show(found),
+			}
+		};
+		let publish_off = publishing()
+			|| save.is_pending()
+			|| pin.locating()
+			|| schedule.pending.get()
+			|| saved_id.get().is_none();
+		// Once funding starts, what's here is what was saved.
+		let on_publish = move || {
+			if save.is_pending() {
+				return;
+			}
+			notice.set(String::new());
+			problems.show(Vec::new());
+			match compose(false) {
+				Err(found) if !schedule.locked() => problems.show(found),
+				_ if closed_unfunded() && !schedule.locked() => show_closed(),
+				Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
+					notice.set_while(l10n.editor_save_before_publishing(), move || !is_saved());
+				}
+				_ if checking => {
+					notice.set(l10n.escrow_checking().to_owned());
+				}
+				_ if mismatched => {
+					notice.set(l10n.editor_escrow_mismatch().to_owned());
+				}
+				_ if (ended_unfunded() || closed_unfunded()) && schedule.locked() => {
+					notice.set_while(l10n.editor_reward_waiting(), move || {
+						(ended_unfunded() || closed_unfunded()) && schedule.locked()
+					});
+				}
+				_ if ended_unfunded() => {
+					notice.set_while(l10n.editor_reward_end_passed(), ended_unfunded);
+				}
+				_ if unfunded() => {
+					notice.set_while(l10n.editor_fund_first(), unfunded);
+					// It may have been funded elsewhere since this was read.
+					existing.refetch();
+				}
+				_ if is_over() => show_over(),
+				_ => ask(),
+			}
+		};
+		// A funded draft has nothing left to save, so publishing comes next. The
+		// buttons keep their places, and with them the keyboard's focus.
+		let (saving, going_live) = (l10n.editor_save(), l10n.editor_publish());
+		let funded = schedule.funding.get().was_funded();
+		let saver = if save.is_pending() {
+			chrome::Waiting(saving, !funded)
+		} else if funded {
+			chrome::Quiet(saving, on_save, save_off, 223)
+		} else {
+			chrome::Primary(saving, on_save, save_off, 223)
+		};
+		let main = |button| View().class("grow shrink basis-36 min-w-0").child(button);
+		let other = |button| View().class("min-w-0 max-w-full").child(button);
+		View().class(theme::ROW).children(if funded {
+			[
+				other(saver),
+				main(chrome::Primary(going_live, on_publish, publish_off, 225)),
+			]
+		} else {
+			[
+				main(saver),
+				other(chrome::Quiet(going_live, on_publish, publish_off, 225)),
+			]
+		})
 	} else {
 		status::published(
 			status.get(),
 			&title.get(),
-			publishing,
-			move || {
-				if let Some(action) = saved_id.get() {
-					if is_new {
-						// Coming back should find this action, not a blank form.
-						navigation.replace(EditAction {
-							action: action.clone(),
-						});
-					}
-					navigation.navigate(Action { action });
-				}
-			},
+			publishing(),
+			view.clone(),
 			move || set_paused(true),
 			ask,
 		)
 	};
 
+	let ways = notice.ways();
+	let ways = (!ways.is_empty()).then(|| {
+		let buttons = ways.iter().map(|way| match way {
+			Way::Reward => chrome::Quiet(l10n.hub_reward(), view.clone(), false, 227),
+			Way::Copy => chrome::Quiet(l10n.hub_copy(), copy.clone(), false, 229),
+		});
+		View().class(theme::ROW).class("mb-3").children(buttons)
+	});
+
 	chrome::Page::builder()
 		.children(
 			Fragment::new()
-				.with(chrome::Heading(heading, Some(subtitle.into())))
-				.with((is_new && status.get().is_draft()).then(|| {
+				.with(chrome::Heading(heading, Some(subtitle)))
+				// Its details are fixed, so changing them takes a copy.
+				.with((!status.get().is_draft()).then(|| {
+					View()
+						.class(theme::ROW)
+						.child(chrome::Quiet(l10n.hub_copy(), copy, false, 231))
+				}))
+				.with(offers_starters.then(|| {
 					status::part("", fixed)
 						.child(
 							View()
@@ -591,12 +873,17 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 								.enumerate()
 								.map(|(index, (aid, label))| {
 									let open = starter.get() == Some(aid);
-									chrome::Choice::builder()
+									let choice = chrome::Choice::builder()
 										.label(label)
 										.selected(open)
 										.seed(191 + index as i64)
 										.on_press(move || starter.set((!open).then_some(aid)))
-										.build()
+										.build();
+									if aid == Starter::Templates {
+										replacing.button(TEMPLATES, choice)
+									} else {
+										choice
+									}
 								})
 								.collect::<Vec<_>>(),
 							),
@@ -619,26 +906,19 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												.build(),
 										)
 										.with(chrome::Muted(l10n.editor_prompt_help()))
-										.with(
-											chrome::Quiet::builder()
-												.label(l10n.editor_prompt_action())
-												.disabled(ai_draft.is_pending())
-												.on_press(move || {
-													let p = prompt_text.get();
-													if p.trim().chars().count() < 20 {
-														notice.set(
-															l10n.editor_prompt_too_short()
-																.to_owned(),
-														);
-														return;
-													}
-													ai_draft.mutate(DraftActionFromPrompt {
-														prompt: p,
-													});
-												})
-												.seed(199)
-												.build(),
-										),
+										.with(replacing.with_question(
+											PROMPT,
+											if ai_draft.is_pending() {
+												chrome::Waiting(l10n.editor_prompt_action(), false)
+											} else {
+												chrome::Quiet(
+													l10n.editor_prompt_action(),
+													draft_it,
+													false,
+													199,
+												)
+											},
+										)),
 								)
 								.class("mt-3")
 							},
@@ -667,33 +947,20 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 													move || templates.data().unwrap_or_default(),
 													|tpl: &ActionTemplateItem| tpl.id.clone(),
 													move |tpl| {
-														let label = tpl.title.clone();
-														let seed = chrome::seed_for(&tpl.id);
-														chrome::Quiet::builder()
-															.label(label)
-															.seed(seed)
-															.on_press(move || {
-																title.set(tpl.title.clone());
-																summary.set(tpl.summary.clone());
-																place.set(tpl.place_name.clone());
-																radius.set(tpl.radius_meters);
-																pin.load(None, None);
-																rules.load(
-																	tpl.proof_rules.clone(),
-																	false,
-																);
-																motion.set(tpl.motion);
-																if !tpl.proofs.is_empty() {
-																	proofs.set(tpl.proofs.clone());
-																}
-																problems.clear_refused_proofs();
-																starter.set(None);
-																notice.set(
-																	l10n.editor_draft_ready()
-																		.to_owned(),
-																);
-															})
-															.build()
+														let (id, title) =
+															(tpl.id.clone(), tpl.title.clone());
+														let seed = chrome::seed_for(&id);
+														let button = chrome::Quiet(
+															title,
+															move || start_from(&tpl),
+															false,
+															seed,
+														);
+														replacing
+															.with_question(
+																&id,
+																button.class("w-full"),
+															)
 															.class(
 																"grow shrink basis-56 min-w-0 max-w-full",
 															)
@@ -706,6 +973,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 								.class("mt-3")
 							},
 						))
+						.children(notes.card(&l10n))
 				}))
 				.with(
 					View()
@@ -737,11 +1005,6 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 									207,
 									Fragment::new()
 										.with(section(2, l10n.welcome_promise_place_title(), 208))
-										.with(
-											View()
-												.class("items-center")
-												.child(sketches::place_map(209)),
-										)
 										.with(problems.field(
 											Spot::Place,
 											place.get(),
@@ -750,7 +1013,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												place.set(next.to_owned());
 											},
 										))
-										.with(pin.fields(radius, saved_radius, problems)),
+										.with(pin.fields(
+											proofs.get().contains(&ProofKind::Presence),
+											radius,
+											saved_radius,
+											problems,
+										)),
 								)),
 						)
 						.child(
@@ -825,45 +1093,57 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												schedule.locked(),
 												move |next| reward.set(next.to_owned()),
 											))
-											.with(
-												(!reward.get().trim().is_empty()).then(|| {
-													schedule.reward(&reward.get(), problems)
-												}),
-											)
+											.with((!reward.get().trim().is_empty()).then(|| {
+												schedule.reward(&reward.get(), notice, problems)
+											}))
 											.with(chrome::Body(l10n.editor_reward_help()))
 											.with(
-												if schedule.funding.get() == DraftFunding::Ended {
-													Some(chrome::Muted(l10n.editor_reward_ended()))
-												} else if schedule.locked() {
-													Some(chrome::Muted(l10n.editor_reward_locked()))
-												} else if !reward.get().trim().is_empty()
-													&& !asked_or_published()
-													&& !can_fund()
-												{
-													Some(chrome::Muted(
-														l10n.editor_save_before_funding(),
-													))
-												} else {
-													None
-												},
+												match schedule.funding.get() {
+													DraftFunding::Ended => {
+														Some(l10n.editor_reward_ended())
+													}
+													DraftFunding::AwaitingFunding
+														if !funding.is_mismatched() =>
+													{
+														Some(l10n.editor_reward_waiting())
+													}
+													_ if schedule.locked() => {
+														Some(l10n.editor_reward_locked())
+													}
+													_ if reward.get().trim().is_empty()
+														|| asked_or_published()
+														|| outdated.get()
+														|| can_fund() =>
+													{
+														None
+													}
+													_ if schedule.has_closed() => {
+														Some(l10n.editor_reward_closed())
+													}
+													_ if schedule.has_ended() => {
+														Some(l10n.editor_reward_end_passed())
+													}
+													_ => Some(l10n.editor_save_before_funding()),
+												}
+												.map(chrome::Muted),
 											)
-											.with(Show(
+											.with(funding.show(
+												saved_id.get().zip(revision.get()),
+												!reward.get().trim().is_empty(),
 												move || {
-													saved_id.get().is_some()
-														&& !reward.get().trim().is_empty()
-														&& !schedule.funding.get().was_funded()
+													!save.is_pending()
+														&& !pin.locating()
+														&& can_fund()
 												},
 												move || {
-													chrome::Quiet::builder()
-														.label(l10n.hub_fund())
-														.disabled(
-															save.is_pending()
-																|| pin.locating()
-																|| !can_fund(),
-														)
-														.on_press(fund.clone())
-														.seed(222)
-														.build()
+													if schedule.locked() {
+														return;
+													}
+													if closed_unfunded() {
+														show_closed();
+													} else if ended_unfunded() {
+														show_ended();
+													}
 												},
 											)),
 									)),
@@ -874,7 +1154,13 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 								})),
 						),
 				)
-				.with(View().child(problems.line(&notice.get())).child(steps)),
+				.with(
+					View()
+						.child(problems.line(&notice.text()))
+						.children(ways)
+						.child(steps)
+						.reveal_on(notice.reveal, ScrollAlign::Nearest),
+				),
 		)
 		.build()
 }
@@ -1018,13 +1304,10 @@ mod tests {
 			l.editor_proof_instructions_label(),
 			l.editor_verifier_prompt_label(),
 			l.editor_time_zone_label(),
-			l.editor_opens_label(),
-			l.editor_closes_label(),
 			l.editor_max_completions_label(),
 			l.editor_reward_amount_label(),
 			l.editor_reward_max_payouts_label(),
 			l.editor_reward_max_wins_label(),
-			l.editor_reward_ends_label(),
 			l.editor_reward_refund_semantic(),
 		] {
 			// The optional prompt also has a starter button with the same name.

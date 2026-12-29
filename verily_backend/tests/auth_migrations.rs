@@ -49,6 +49,66 @@ async fn postgres_preserves_sessions_and_grants() {
 		"use a fresh test database"
 	);
 	check_upgrade(&db, POSTGRES_MIGRATIONS).await;
+	check_text_limits(&db).await;
+}
+
+/// Most tests run on SQLite, so a length limit that only the Postgres
+/// migrations forgot would first be missed in production.
+async fn check_text_limits(db: &Db) {
+	let limits = db
+		.fetch(Statement::new(
+			"SELECT c.conrelid::regclass::text || ' ' || pg_get_constraintdef(c.oid)
+				FROM pg_constraint c WHERE c.contype = 'c'",
+			Vec::<Value>::new(),
+		))
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|row| match row.as_slice() {
+			[Value::Text(limit)] => limit
+				.replace("::text", "")
+				.replace("char_length", "length")
+				.replace(['(', ')', '"'], " "),
+			other => panic!("unexpected row: {other:?}"),
+		})
+		.map(|limit| limit.split_whitespace().collect::<Vec<_>>().join(" "))
+		.collect::<Vec<_>>();
+	let mut checked = 0;
+	let mut missing = Vec::new();
+	for table in leptoskit_db::schema(Dialect::Postgres).unwrap().tables {
+		// The tables of a LeptosKit package come with its own migrations.
+		if table.name.namespace.is_some() {
+			continue;
+		}
+		let name = table.name.name;
+		for check in table.checks {
+			let rule = serde_json::to_value(check.rule).unwrap();
+			if rule["kind"] != "length" {
+				continue;
+			}
+			let column = rule["column"].as_str().unwrap();
+			for (bound, sign) in [("min", ">="), ("max", "<=")] {
+				let Some(length) = rule[bound].as_u64() else {
+					continue;
+				};
+				checked += 1;
+				let wanted = format!("length {column} {sign} {length}");
+				let exact = format!("length {column} = {length}");
+				let holds = limits.iter().any(|limit| {
+					limit.strip_prefix(&name).is_some_and(|rest| {
+						let rest = format!("{rest} ");
+						rest.contains(&format!(" {wanted} "))
+							|| rest.contains(&format!(" {exact} "))
+					})
+				});
+				if !holds {
+					missing.push(format!("{name}: {wanted}"));
+				}
+			}
+		}
+	}
+	assert!(checked > 50, "only {checked} limits were found");
+	assert_eq!(missing, Vec::<String>::new());
 }
 
 async fn check_upgrade(db: &Db, migrations: &[Migration]) {
@@ -103,6 +163,8 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 		db.migrate(through_upgrade).await.unwrap(),
 		Vec::<String>::new()
 	);
+	// Today's sign-in reads the tables that later migrations of the pack add.
+	db.migrate(migrations).await.unwrap();
 	let service = Auth::builder(db, Keys::single("test", [7; 32]))
 		.mailer(Mailbox::new())
 		.build()
@@ -137,13 +199,7 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 			Value::Bytes(vec![2]),
 		]]
 	);
-	db.run_script(&format!(
-		"UPDATE {auth}events SET kind = 'organization_policy_changed';
-		 UPDATE {auth}challenges SET purpose = 'domain_code';
-		 UPDATE {idp}clients SET client_id = 'https://example.test/clients/this-document-identifier-exceeds-the-old-limit.json';"
-	))
-	.await
-	.unwrap();
+	check_new_values(db, auth, idp).await;
 	assert!(matches!(
 		db.run_script(&format!(
 			"UPDATE {auth}sessions SET organization_id = {new_id}"
@@ -151,6 +207,19 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 		.await,
 		Err(DbError::ForeignKey { .. })
 	));
+}
+
+/// The rows from before the upgrades may hold what each of them allowed.
+async fn check_new_values(db: &Db, auth: &str, idp: &str) {
+	db.run_script(&format!(
+		"UPDATE {auth}events SET kind = 'organization_policy_changed';
+		 UPDATE {auth}challenges SET purpose = 'domain_code';
+		 UPDATE {auth}events SET kind = 'test_account_signed_in';
+		 UPDATE {auth}challenges SET purpose = 'test_sign_in';
+		 UPDATE {idp}clients SET client_id = 'https://example.test/clients/this-document-identifier-exceeds-the-old-limit.json';"
+	))
+	.await
+	.unwrap();
 }
 
 /// The rejection receipts are additive: every shipped SQLite migration applies

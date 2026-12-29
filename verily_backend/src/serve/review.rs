@@ -4,15 +4,22 @@
 //! proof in it. A model verdict is not this: a decision here is a person's,
 //! and it is the only path that accepts proof the verifier sent to review.
 
+use chrono::DateTime;
+use chrono::Duration;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
+use leptoskit_db::Column;
 use leptoskit_db::Connection;
+use leptoskit_db::Db;
+use leptoskit_db::DbError;
 use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
+use leptoskit_db::Table;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
+use uuid::Uuid;
 use verily_api::AppealReceipt;
 use verily_api::AttemptStatus;
 use verily_api::ReviewDecision;
@@ -20,15 +27,21 @@ use verily_api::ReviewRow;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPayoutRow;
+use verily_rewards::store::reviewer_statement;
+use verily_rewards::store::waits_for_review;
 use verily_shared::ActionRequirementKind;
+use verily_shared::ActionRequirementView;
 use verily_shared::EvidenceDecisionStatus;
 use verily_shared::RewardPayoutStatus;
 use verily_verification::evidence::stored_for;
+use verily_verification::storage::PresignedRead;
 
 use super::Backend;
+use super::amount_label;
 use super::attempts::answers;
 use super::attempts::decision_history;
 use super::attempts::decision_status;
+use super::attempts::evidence_for;
 use super::attempts::is_media;
 use super::attempts::latest_decision;
 use super::attempts::owned_attempt;
@@ -38,6 +51,7 @@ use super::attempts::settle;
 use super::attempts::status_name;
 use super::attempts::status_of;
 use super::backend;
+use super::catalogue::is_full;
 use super::db;
 use super::me;
 use super::measurement::from_stored;
@@ -57,6 +71,9 @@ use crate::schema::Reviewer;
 use crate::schema::SpokenChallengeRow;
 
 const REVIEW_LINK_SECONDS: u32 = 5 * 60;
+
+/// Why accepted proof still waits for a reviewer: its reward is large.
+pub(super) const PAYOUT_HOLD: &str = "high_value_payout_review";
 
 /// Reviewers and workers must read the current decision *after* acquiring
 /// the same lock. SQLite already begins an immediate write transaction.
@@ -103,6 +120,20 @@ pub(crate) fn media_pin(evidence: &Evidence, kind: ActionRequirementKind) -> Opt
 		return None;
 	}
 	Some((path, version))
+}
+
+/// A short-lived link to the exact version of a recording that was judged.
+pub(super) fn review_link(
+	backend: &Backend,
+	evidence: &Evidence,
+	kind: ActionRequirementKind,
+	now: chrono::DateTime<chrono::Utc>,
+) -> Option<PresignedRead> {
+	let (path, version) = media_pin(evidence, kind)?;
+	backend
+		.evidence_store
+		.presign_get_version(path, version, now, REVIEW_LINK_SECONDS)
+		.ok()
 }
 
 fn matches_media(kind: &str, mime: &str) -> bool {
@@ -192,6 +223,12 @@ pub async fn grant_reviewer(
 	Ok(())
 }
 
+/// Whether the signed-in account decides proof and reports, so that the app
+/// offers the way there to nobody else. Each operation checks it again.
+pub async fn can_review(cx: &rpc::QueryCx) -> rpc::Result<bool> {
+	is_reviewer(cx.db(), me(cx.context())?).await
+}
+
 /// Proof waiting for a person, oldest first, for a reviewer. Anyone else
 /// gets an empty queue: there is nothing here they may decide.
 pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>> {
@@ -201,14 +238,9 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 	if !is_reviewer(cx.db(), reviewer).await? {
 		return Ok(Vec::new());
 	}
-	let pending = status_name(AttemptStatus::PendingReview);
-	let attempts = Attempt::query()
-		.filter(|row| row.status.eq(pending) & row.participant_id.ne(reviewer))
-		.order_by(|row| row.submitted_at.asc())
-		.limit(100)
-		.all(cx.db())
-		.await
-		.map_err(db)?;
+	// Somebody won these already, and the time to pay them runs out.
+	let mut attempts = attempts_with_held_payouts(cx.db(), reviewer).await?;
+	attempts.extend(pending_attempts(cx.db(), reviewer).await?);
 	let mut queue = Vec::new();
 	let now = chrono::Utc::now();
 	// The row itself stays the participant's. A reviewer gets only the word.
@@ -217,14 +249,6 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 		.connection()
 		.system("show a reviewer the spoken word");
 	for attempt in attempts {
-		if AccountClosureRow::query()
-			.filter(|row| row.account_id.eq(attempt.participant_id))
-			.exists(cx.db())
-			.await
-			.map_err(db)?
-		{
-			continue;
-		}
 		let Some(action) = ActionRow::query()
 			.filter(|row| row.id.eq(attempt.action_id))
 			.first(cx.db())
@@ -234,23 +258,19 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			continue;
 		};
 		let requirements = requirements(&action)?;
-		let evidence = Evidence::query()
-			.filter(|row| row.attempt_id.eq(attempt.id))
-			.order_by(|row| row.submitted_at.asc())
-			.all(cx.db())
-			.await
-			.map_err(db)?;
-		for evidence in evidence {
-			let Some(decision) = decision_history(evidence.id)
-				.first(cx.db())
-				.await
-				.map_err(db)?
-				.filter(|row| {
-					decision_status(&row.status) == Some(EvidenceDecisionStatus::ManualReview)
-				})
-			else {
-				continue;
-			};
+		let accept_only = status_of(&attempt.status) == AttemptStatus::Verified;
+		let proofs = if accept_only {
+			accepted_proof(cx.db(), &attempt, &requirements)
+				.await?
+				.into_shown()
+				.into_iter()
+				.map(|evidence| (evidence, verily_verification::reasons::PAYOUT_REVIEW))
+				.collect()
+		} else {
+			undecided_proof(cx.db(), &attempt).await?
+		};
+		let pays = pays(cx.db(), &action, &attempt).await?;
+		for (evidence, reason) in proofs {
 			let Some(requirement) = requirements
 				.iter()
 				.find(|requirement| requirement.id.to_string() == evidence.requirement_key)
@@ -260,12 +280,7 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			if !answers(requirement.kind, &evidence.kind) {
 				continue;
 			}
-			let link = media_pin(&evidence, requirement.kind).and_then(|(path, version)| {
-				backend
-					.evidence_store
-					.presign_get_version(path, version, now, REVIEW_LINK_SECONDS)
-					.ok()
-			});
+			let link = review_link(backend, &evidence, requirement.kind, now);
 			queue.push(ReviewRow {
 				id: evidence.id.to_string(),
 				action: action.title.clone(),
@@ -277,8 +292,10 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 					.unwrap_or_else(|| requirement.instructions.clone()),
 				spoken_word: recorded_word(&words, &evidence).await?,
 				kind: proof_kind(requirement.kind),
-				reason: verily_verification::reasons::public_review_reason(&decision.reason_code)
-					.to_owned(),
+				reason: reason.to_owned(),
+				accept_only,
+				submitted_at: Some(evidence.submitted_at.to_rfc3339()),
+				pays: pays.clone(),
 				measured: from_stored(evidence.measurement.as_deref()),
 				media_expires_at_ms: link.as_ref().map(|read| read.expires_at.timestamp_millis()),
 				media_review_url: link.map(|read| read.url),
@@ -288,9 +305,253 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 	Ok(queue)
 }
 
+/// What an attempt is paid, or would win when it verifies now.
+async fn pays(
+	connection: &impl Read,
+	action: &ActionRow,
+	attempt: &Attempt,
+) -> rpc::Result<Option<String>> {
+	// Others took the last completion. A closing date takes nothing away:
+	// proof that came in time still wins.
+	if status_of(&attempt.status) != AttemptStatus::Verified && is_full(action) {
+		return Ok(None);
+	}
+	let Some(newest) = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.order_by(|row| row.submitted_at.desc())
+		.first(connection)
+		.await
+		.map_err(db)?
+	else {
+		return Ok(None);
+	};
+	let pool = verily_rewards::store::winnable_pool(
+		connection,
+		attempt.action_id,
+		attempt.id.uuid(),
+		attempt.participant_id.uuid(),
+		newest.submitted_at,
+	)
+	.await
+	.map_err(into_rpc)?;
+	Ok(pool.map(|pool| amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol)))
+}
+
+/// Proof of a pending attempt that a person has to decide, and why.
+async fn undecided_proof(
+	connection: &impl Read,
+	attempt: &Attempt,
+) -> rpc::Result<Vec<(Evidence, &'static str)>> {
+	let evidence = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.order_by(|row| row.submitted_at.asc())
+		.all(connection)
+		.await
+		.map_err(db)?;
+	let mut undecided = Vec::new();
+	for evidence in evidence.into_iter().filter(|row| !row.is_set_aside()) {
+		if let Some(decision) = decision_history(evidence.id)
+			.first(connection)
+			.await
+			.map_err(db)?
+			&& decision_status(&decision.status) == Some(EvidenceDecisionStatus::ManualReview)
+		{
+			let reason = verily_verification::reasons::public_review_reason(&decision.reason_code);
+			undecided.push((evidence, reason));
+		}
+	}
+	Ok(undecided)
+}
+
+/// The payout of a verified attempt, while it waits for a reviewer and can
+/// still be sent. A payout comes back here when the reviewer who accepted its
+/// proof lost that role before it was sent, or when the threshold was lowered
+/// meanwhile.
+async fn held_payout(
+	connection: &impl Read,
+	attempt: &Attempt,
+) -> rpc::Result<Option<RewardPayoutRow>> {
+	if status_of(&attempt.status) != AttemptStatus::Verified {
+		return Ok(None);
+	}
+	let payout = RewardPayoutRow::query()
+		.filter(|row| row.attempt_id.eq(attempt.id.uuid()))
+		.first(connection)
+		.await
+		.map_err(db)?;
+	match payout {
+		Some(payout)
+			if waits_for_review(connection, &payout, Utc::now())
+				.await
+				.map_err(db)? =>
+		{
+			Ok(Some(payout))
+		}
+		_ => Ok(None),
+	}
+}
+
+/// Up to 100 attempts of other people that wait for a reviewer, the oldest
+/// first.
+async fn pending_attempts(
+	connection: &impl Read,
+	reviewer: Id<AuthAccount>,
+) -> rpc::Result<Vec<Attempt>> {
+	attempts_of_others(
+		connection,
+		reviewer,
+		"",
+		"t.status = $2",
+		"t.submitted_at, t.id LIMIT 100",
+		[Value::Text(
+			status_name(AttemptStatus::PendingReview).into(),
+		)],
+	)
+	.await
+}
+
+/// Attempts of other people, without those of closed accounts, because nobody
+/// reviews their proof. It is raw SQL so that they are left out before any
+/// limit counts them. The attempts are `t`, and `args` start at `$2` in the
+/// filter; SQLite numbers them in the order they appear. The caller has checked
+/// that this is a reviewer.
+async fn attempts_of_others(
+	connection: &impl Read,
+	reviewer: Id<AuthAccount>,
+	join: &str,
+	filter: &str,
+	order: &str,
+	args: impl IntoIterator<Item = Value>,
+) -> rpc::Result<Vec<Attempt>> {
+	let mut all = vec![Value::Uuid(reviewer.uuid())];
+	all.extend(args);
+	let rows = Statement::new(
+		format!(
+			"SELECT t.{} FROM attempts t {join} WHERE t.participant_id <> $1
+			 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = t.participant_id)
+			 AND {filter} ORDER BY {order}",
+			Attempt::COLUMNS.join(", t."),
+		),
+		all,
+	)
+	.reads::<Attempt>()
+	.reads::<RewardPayoutRow>()
+	.reads::<AccountClosureRow>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
+	rows.into_iter()
+		.map(|row| Attempt::from_values(row).map_err(|error| db(error.into())))
+		.collect()
+}
+
+/// Up to 100 verified attempts whose payouts wait for a reviewer other than
+/// their winner, the oldest first. Nobody reviews the proof of a closed
+/// account, so those don't count.
+async fn attempts_with_held_payouts(
+	connection: &impl Read,
+	reviewer: Id<AuthAccount>,
+) -> rpc::Result<Vec<Attempt>> {
+	let held = attempts_of_others(
+		connection,
+		reviewer,
+		"JOIN reward_payouts p ON p.attempt_id = t.id",
+		"p.status = $2 AND p.payable_until > $3",
+		"p.created_at, p.id",
+		[
+			Value::Text(name(&RewardPayoutStatus::HeldForReview)),
+			Value::Timestamp(Utc::now()),
+		],
+	)
+	.await?;
+	let mut attempts = Vec::new();
+	for attempt in held {
+		if held_payout(connection, &attempt).await?.is_some() {
+			attempts.push(attempt);
+		}
+		if attempts.len() == 100 {
+			break;
+		}
+	}
+	Ok(attempts)
+}
+
+/// The accepted proof of a verified attempt.
+struct AcceptedProof {
+	/// What a reviewer accepted whose word still counts for a payout.
+	seen: Vec<Evidence>,
+	unseen: Vec<Evidence>,
+	/// Whether a required proof was never sent.
+	is_missing: bool,
+}
+
+impl AcceptedProof {
+	/// What another reviewer has to look at. If each piece was seen, only the
+	/// acceptance of the payout is missing, and any of it will do.
+	fn into_shown(self) -> Vec<Evidence> {
+		if self.unseen.is_empty() {
+			self.seen
+		} else {
+			self.unseen
+		}
+	}
+}
+
+/// Whether each required proof behind the payout was accepted by a reviewer
+/// whose word still counts.
+pub(super) async fn all_proof_accepted(
+	connection: &impl Read,
+	payout: &RewardPayoutRow,
+) -> rpc::Result<bool> {
+	let Some(attempt) = Attempt::find(connection, Id::from_uuid(payout.attempt_id))
+		.await
+		.map_err(db)?
+	else {
+		return Ok(false);
+	};
+	let action = ActionRow::get(connection, attempt.action_id)
+		.await
+		.map_err(db)?;
+	let requirements = requirements(&action)?;
+	let proof = accepted_proof(connection, &attempt, &requirements).await?;
+	Ok(!proof.is_missing && !proof.seen.is_empty() && proof.unseen.is_empty())
+}
+
+async fn accepted_proof(
+	connection: &impl Read,
+	attempt: &Attempt,
+	requirements: &[ActionRequirementView],
+) -> rpc::Result<AcceptedProof> {
+	let mut proof = AcceptedProof {
+		seen: Vec::new(),
+		unseen: Vec::new(),
+		is_missing: false,
+	};
+	for requirement in requirements.iter().filter(|row| row.is_required) {
+		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
+			proof.is_missing = true;
+			continue;
+		};
+		let decision = decision_history(evidence.id)
+			.first(connection)
+			.await
+			.map_err(db)?;
+		match decision {
+			Some(decision) if decided_by_reviewer(connection, &decision).await? => {
+				proof.seen.push(evidence);
+			}
+			_ => proof.unseen.push(evidence),
+		}
+	}
+	Ok(proof)
+}
+
 /// The word the person was asked to say in this recording. A word that was
 /// never bound to one was never in it, so it is not shown.
-async fn recorded_word(connection: &impl Read, evidence: &Evidence) -> rpc::Result<Option<String>> {
+pub(super) async fn recorded_word(
+	connection: &impl Read,
+	evidence: &Evidence,
+) -> rpc::Result<Option<String>> {
 	Ok(SpokenChallengeRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(evidence.attempt_id)
@@ -308,7 +569,9 @@ async fn recorded_word(connection: &impl Read, evidence: &Evidence) -> rpc::Resu
 /// The reviewer must hold review, may not decide their own proof, and may
 /// decide only proof that is still waiting for a person. The attempt then
 /// moves on from the decision; an accepted proof that earns a payout above
-/// the review threshold counts as a person's acceptance of that payout.
+/// the review threshold counts as a person's acceptance of that payout. A
+/// payout that is held although its attempt is verified is sent once a
+/// reviewer has accepted all of that proof again.
 pub async fn review_attempt(
 	cx: &rpc::MutationCx,
 	review_id: String,
@@ -350,22 +613,32 @@ pub async fn review_attempt(
 		return Err(rpc::Error::forbidden("ownProof"));
 	}
 	require_active(cx.tx(), attempt.participant_id).await?;
-	if status_of(&attempt.status) != AttemptStatus::PendingReview
-		|| latest_decision(cx.tx(), evidence.id).await?
-			!= Some(EvidenceDecisionStatus::ManualReview)
-	{
-		return Err(rpc::Error::conflict("reviewClosed"));
-	}
-
-	// A link may still be in the queue after retention removed the bytes.
-	// Never trust an app's claim that it could open the original.
 	let action = ActionRow::get(cx.tx(), attempt.action_id)
 		.await
 		.map_err(db)?;
-	let requirement = requirements(&action)?
-		.into_iter()
+	let requirements = requirements(&action)?;
+	let held = held_payout(cx.tx(), &attempt).await?;
+	let waits = if held.is_some() {
+		accepted_proof(cx.tx(), &attempt, &requirements)
+			.await?
+			.into_shown()
+			.iter()
+			.any(|row| row.id == evidence.id)
+	} else {
+		status_of(&attempt.status) == AttemptStatus::PendingReview
+			&& latest_decision(cx.tx(), evidence.id).await?
+				== Some(EvidenceDecisionStatus::ManualReview)
+	};
+	let requirement = requirements
+		.iter()
 		.find(|r| r.id.to_string() == evidence.requirement_key && answers(r.kind, &evidence.kind))
+		.filter(|_| waits)
 		.ok_or_else(|| rpc::Error::conflict("reviewClosed"))?;
+	if held.is_some() && !accept {
+		return Err(rpc::Error::conflict("reviewAcceptOnly"));
+	}
+	// A link may still be in the queue after retention removed the bytes.
+	// Never trust an app's claim that it could open the original.
 	if is_media(requirement.kind) {
 		check_original(
 			cx.tx(),
@@ -393,24 +666,48 @@ pub async fn review_attempt(
 		&note,
 	)
 	.await?;
-	let status = settle(cx.tx(), backend, &mut attempt).await?;
-
-	if status == AttemptStatus::Verified {
+	if let Some(payout) = held {
+		let proof = accepted_proof(cx.tx(), &attempt, &requirements).await?;
+		if !proof.is_missing && proof.unseen.is_empty() {
+			accept_payout(cx.tx(), reviewer, &payout).await?;
+		}
+	} else if settle(cx.tx(), backend, &mut attempt).await? == AttemptStatus::Verified {
 		accept_held_payout(cx.tx(), reviewer, &attempt).await?;
 	}
 	Ok(ReviewDecision { saved: true })
 }
 
-/// Whether a Verily reviewer made this decision. A creator who overturns a
-/// rejection is a person too, but not one who may speak for Verily.
+/// Whether a Verily reviewer made this decision and still speaks for Verily:
+/// they had the role by then and have it now, and their account is open. A
+/// creator who overturns a rejection is a person too, but not a reviewer.
 pub(super) async fn decided_by_reviewer(
 	connection: &impl Read,
 	decision: &EvidenceDecision,
 ) -> rpc::Result<bool> {
-	match decision.reviewed_by {
-		Some(person) => is_reviewer(connection, person).await,
-		None => Ok(false),
-	}
+	let Some(person) = decision.reviewed_by else {
+		return Ok(false);
+	};
+	let rows = reviewer_statement(connection.dialect(), person.uuid(), decision.created_at)
+		.reads::<Reviewer>()
+		.reads::<AuthAccount>()
+		.reads::<AccountClosureRow>()
+		.fetch(connection)
+		.await
+		.map_err(db)?;
+	Ok(!rows.is_empty())
+}
+
+/// The newest decision on what a proof shows. A hold for a large reward says
+/// nothing about that, and [`hold_for_payout`] decides it anew each time.
+pub(super) async fn decision_on_proof(
+	connection: &impl Read,
+	evidence: Id<Evidence>,
+) -> rpc::Result<Option<EvidenceDecision>> {
+	decision_history(evidence)
+		.filter(|row| row.reason_code.ne(PAYOUT_HOLD))
+		.first(connection)
+		.await
+		.map_err(db)
 }
 
 /// Sends an accepted attempt to a person when it would win a payout above the
@@ -453,18 +750,97 @@ pub(super) async fn hold_for_payout(
 		return Ok(false);
 	}
 	for evidence in unseen {
+		let newest = decision_history(evidence)
+			.first(connection)
+			.await
+			.map_err(db)?;
+		if newest.is_some_and(|row| row.reason_code == PAYOUT_HOLD) {
+			continue;
+		}
 		record_decision(
 			connection,
 			evidence,
 			EvidenceDecisionStatus::ManualReview,
 			"payout-value-review",
-			"high_value_payout_review",
+			PAYOUT_HOLD,
 			None,
 			"A person checks this proof because its reward is large.",
 		)
 		.await?;
 	}
 	Ok(true)
+}
+
+/// Settles the attempts that wait for a reviewer only because their reward is
+/// large, once they can't win it any more: someone else took the last payout, or
+/// the reward ended before their proof came in. Returns how many it settled.
+pub(crate) async fn settle_lost_rewards(db: &Db, backend: &Backend) -> rpc::Result<usize> {
+	const PAGE: u32 = 100;
+	let system = db.system("settle attempts that can't win their reward");
+	let mut settled = 0;
+	let mut after = Uuid::nil();
+	loop {
+		let page = Statement::new(
+			format!(
+				"SELECT a.{} FROM attempts a WHERE a.id > $1 AND a.status = 'pending_review'
+					AND EXISTS (SELECT 1 FROM evidence e
+						JOIN evidence_decisions d ON d.evidence_id = e.id
+						WHERE e.attempt_id = a.id AND d.reason_code = '{PAYOUT_HOLD}')
+				 ORDER BY a.id LIMIT {PAGE}",
+				Attempt::COLUMNS.join(", a.")
+			),
+			vec![Value::Uuid(after)],
+		)
+		.reads::<Attempt>()
+		.reads::<Evidence>()
+		.reads::<EvidenceDecision>()
+		.fetch(&system)
+		.await?
+		.into_iter()
+		.map(Attempt::from_values)
+		.collect::<Result<Vec<_>, _>>()
+		.map_err(DbError::from)?;
+		let Some(last) = page.last() else {
+			return Ok(settled);
+		};
+		after = last.id.uuid();
+		for mut attempt in page {
+			match settle_lost_reward(&system, backend, &mut attempt).await {
+				Ok(changed) => settled += usize::from(changed),
+				Err(error) => {
+					tracing::warn!(%error, attempt_id = %attempt.id, "attempt not settled");
+				}
+			}
+		}
+	}
+}
+
+async fn settle_lost_reward(
+	db: &Db,
+	backend: &Backend,
+	attempt: &mut Attempt,
+) -> rpc::Result<bool> {
+	let proofs: Vec<_> = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|proof| proof.id)
+		.collect();
+	let received_at = proof_received_at(db, &proofs)
+		.await?
+		.unwrap_or_else(Utc::now);
+	let wins = verily_rewards::store::wins_reviewed_payout(
+		db,
+		&backend.rewards,
+		attempt.action_id,
+		attempt.id.uuid(),
+		attempt.participant_id.uuid(),
+		received_at,
+	)
+	.await
+	.map_err(into_rpc)?;
+	Ok(!wins && settle(db, backend, attempt).await? != AttemptStatus::PendingReview)
 }
 
 /// Only a scoped reviewer deciding someone else's proof may accept a hold.
@@ -479,17 +855,29 @@ pub(super) async fn accept_held_payout(
 		.await
 		.map_err(db)?
 		&& payout.status == name(&RewardPayoutStatus::HeldForReview)
-		&& payout.person_accepted_by.is_none()
 	{
-		verily_rewards::store::accept_review(connection, reviewer.uuid(), payout.id.uuid())
-			.await
-			.map_err(into_rpc)?;
+		accept_payout(connection, reviewer, &payout).await?;
 	}
+	Ok(())
+}
+
+async fn accept_payout(
+	connection: &impl Connection,
+	reviewer: Id<AuthAccount>,
+	payout: &RewardPayoutRow,
+) -> rpc::Result<()> {
+	verily_rewards::store::accept_review(connection, reviewer.uuid(), payout.id.uuid())
+		.await
+		.map_err(into_rpc)?;
 	Ok(())
 }
 
 /// Asks for another look at one of the participant's own rejected attempts.
 /// Each attempt may be appealed once.
+///
+/// # Errors
+///
+/// Also `appealClosed`, once [`appeal_ends`] has passed.
 pub async fn submit_appeal(
 	cx: &rpc::MutationCx,
 	attempt_id: String,
@@ -513,6 +901,9 @@ pub async fn submit_appeal(
 	if already {
 		return Err(rpc::Error::conflict("alreadyAppealed"));
 	}
+	if appeal_ends(cx.tx(), &attempt).await.map_err(db)? <= Utc::now() {
+		return Err(rpc::Error::conflict("appealClosed"));
+	}
 	let appeal = NewAppeal {
 		attempt_id: attempt.id,
 		participant_id: participant,
@@ -525,6 +916,37 @@ pub async fn submit_appeal(
 	Ok(AppealReceipt {
 		id: appeal.id.to_string(),
 	})
+}
+
+/// How long a refusal can be appealed.
+const TIME_TO_APPEAL: Duration = Duration::days(7);
+
+/// When a refused attempt can't be appealed any more: a week after the last
+/// decision on its proof, or after it was first settled if that came later.
+///
+/// Nobody can accept an appeal without seeing the proof. So the sweep that
+/// deletes old proof waits for this moment, and an hour more for an appeal that
+/// was sent just before it.
+pub(crate) async fn appeal_ends(
+	connection: &impl Read,
+	attempt: &Attempt,
+) -> Result<DateTime<Utc>, DbError> {
+	let last = Statement::new(
+		"SELECT d.created_at FROM evidence_decisions d
+		 JOIN evidence e ON e.id = d.evidence_id
+		 WHERE e.attempt_id = $1 ORDER BY d.created_at DESC LIMIT 1",
+		vec![Value::Uuid(attempt.id.uuid())],
+	)
+	.reads::<EvidenceDecision>()
+	.reads::<Evidence>()
+	.fetch(connection)
+	.await?;
+	let last = match last.first().map(Vec::as_slice) {
+		Some([at]) => Some(DateTime::<Utc>::from_value(at.clone())?),
+		_ => None,
+	};
+	let decided = last.max(attempt.submitted_at).unwrap_or(attempt.updated_at);
+	Ok(decided + TIME_TO_APPEAL)
 }
 
 pub(crate) async fn is_reviewer(

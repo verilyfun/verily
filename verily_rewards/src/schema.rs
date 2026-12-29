@@ -65,6 +65,7 @@ pub struct ActionRow {
 
 /// One action's reward pool.
 #[table(name = "reward_pools", audit, unique(action_id), index(creator_id))]
+#[derive(Clone, PartialEq)]
 pub struct RewardPoolRow {
 	/// Row id.
 	pub id: Id<RewardPoolRow>,
@@ -111,6 +112,9 @@ pub struct RewardPoolRow {
 	/// Derived escrow address.
 	#[db(max_len = 64)]
 	pub escrow_address: Option<String>,
+	/// The latest `open_before` of the transactions built for `escrow_address`.
+	/// From then on none of them opens it, so another wallet may take over.
+	pub funding_open_before: Option<i64>,
 	/// Audit signature stored after the chain read matches.
 	#[db(max_len = 128)]
 	pub funding_signature: Option<String>,
@@ -119,6 +123,9 @@ pub struct RewardPoolRow {
 	/// Arbiter address.
 	#[db(max_len = 64)]
 	pub arbiter_address: String,
+	/// When `store::watch_escrows` last gave this pool its turn, whether or not
+	/// the chain answered. It says who is next, and nothing about the escrow.
+	pub chain_looked_at: Option<Timestamp>,
 	/// When the row was created.
 	pub created_at: Timestamp,
 	/// When the row was last saved.
@@ -132,8 +139,10 @@ pub struct RewardPoolRow {
 	unique(pool_id, payout_index),
 	unique(attempt_id),
 	index(account_id),
-	index(status, reported_at)
+	index(status, reported_at),
+	index(status, release_due_at)
 )]
+#[derive(Clone)]
 pub struct RewardPayoutRow {
 	/// Row id.
 	pub id: Id<RewardPayoutRow>,
@@ -166,6 +175,22 @@ pub struct RewardPayoutRow {
 	pub person_accepted_by: Option<Uuid>,
 	/// Last time a release may be sent.
 	pub payable_until: Timestamp,
+	/// How often a release was tried. A try stores its outcome only while this
+	/// is still the count it claimed.
+	#[db(default = 0)]
+	pub release_tries: i64,
+	/// When the next try is due, or by when the one under way has given up.
+	/// Unset means now.
+	pub release_due_at: Option<Timestamp>,
+	/// Why the last try did not pay. Unset while a try is under way.
+	#[db(max_len = 64)]
+	pub last_error_code: Option<String>,
+	/// Signature of the release that was last about to be sent, stored before
+	/// it was. Nothing else is sent until what became of it is known.
+	#[db(max_len = 128)]
+	pub sent_signature: Option<String>,
+	/// The block height after which that release can no longer land.
+	pub sent_last_valid_height: Option<i64>,
 	/// When a released payout was reported to the creator's partner Apps.
 	pub reported_at: Option<Timestamp>,
 	/// When the row was created.

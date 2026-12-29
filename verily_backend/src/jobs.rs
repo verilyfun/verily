@@ -1,5 +1,4 @@
-//! Durable background workers and recurring maintenance sweeps replacing all
-//! 16 Serverpod `FutureCalls`.
+//! Durable background workers and recurring maintenance sweeps.
 //!
 //! Runs via `leptoskit_rpc::server::Jobs` (`#[rpc::cron]` + background sweeps)
 //! and exposes deterministic sweep entrypoints that integration tests can invoke
@@ -12,6 +11,7 @@
 
 mod replayed;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 use std::time::Instant;
@@ -26,19 +26,31 @@ use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
+use leptoskit_db::Table;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
+use leptoskit_rpc::Job;
+use leptoskit_rpc::server::jobs::JobRow;
+use leptoskit_rpc::server::jobs::JobState;
+use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 use verily_api::ProofMeasurement;
+use verily_rewards::ReleaseOutcome;
+use verily_rewards::ReleaseReport;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
+use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
 use verily_shared::ActionLocalCheck;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
+use verily_shared::RewardPayoutStatus;
 use verily_verification::binding::sha256_hex;
+use verily_verification::cloud_verifier::StoredMedia;
 use verily_verification::council::PROMPT_INJECTION;
 use verily_verification::council::SpokenVerdict;
 use verily_verification::council::Verdict;
@@ -81,10 +93,20 @@ use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
 use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 use replayed::Replayed;
 
-/// Evidence originals are deleted 7 days after submission once settled.
+/// Stored proof is deleted this long after it came in, unless somebody still
+/// needs it.
 pub(crate) const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
-/// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
-const APPEAL_EVIDENCE_RETENTION_DAYS: i64 = 30;
+/// The longest an appeal can keep it once it is open, and an unfinished attempt
+/// once it came in.
+const LONGEST_EVIDENCE_RETENTION_DAYS: i64 = 30;
+/// Proof the retention sweep reads at once.
+const RETENTION_PAGE: u64 = 100;
+/// Proof one retention sweep deletes or fails to delete, so that neither a long
+/// backlog nor a storage outage can hold up the rest of the maintenance.
+const PURGED_AT_ONCE: usize = 500;
+/// How long one sweep goes on asking storage to delete files. The maintenance
+/// starts every five minutes, so a slow storage must not let runs pile up.
+const PURGE_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 /// The largest proof copied to `/tmp` for a replay, below the 128 MiB that
 /// `LeptosKit` Cloud gives it. Filling `/tmp` there restarts the server, so a
 /// larger proof is checked without a replay.
@@ -92,7 +114,7 @@ const MAX_REPLAY_BYTES: usize = 112 * 1024 * 1024;
 
 /// Proofs are read and replayed one at a time. Each holds the whole file in
 /// memory and in `/tmp`, beside a decoder and a model.
-static REPLAY_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static REPLAY_SLOT: Semaphore = Semaphore::const_new(1);
 /// A request an agent made is deleted 30 days after its time to confirm ran out.
 const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
 
@@ -110,10 +132,17 @@ pub struct MaintenanceSummary {
 /// RAII temporary media file written for `MediaPipe` replay and always removed on drop.
 struct TempMediaFile {
 	path: PathBuf,
+	/// Given back once the file is gone, also when the check that wanted it was
+	/// stopped while it was being written.
+	_slot: SemaphorePermit<'static>,
 }
 
 impl TempMediaFile {
-	fn write(bytes: &[u8], mime_type: &str) -> std::io::Result<Self> {
+	fn write(
+		bytes: &[u8],
+		mime_type: &str,
+		slot: SemaphorePermit<'static>,
+	) -> std::io::Result<Self> {
 		if bytes.len() > MAX_REPLAY_BYTES {
 			return Err(std::io::ErrorKind::FileTooLarge.into());
 		}
@@ -138,7 +167,7 @@ impl TempMediaFile {
 			options.mode(0o600);
 		}
 		let mut file = options.open(&path)?;
-		let temp = Self { path };
+		let temp = Self { path, _slot: slot };
 		std::io::Write::write_all(&mut file, bytes)?;
 		Ok(temp)
 	}
@@ -194,15 +223,13 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	}
 
 	for mut row in ActionQrChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(now) & r.consumed_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_qr_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_qr_challenges += 1;
 	}
 
 	for mut row in WalletLinkChallengeRow::query()
@@ -262,7 +289,7 @@ const RECORDINGS: &str = "recordings";
 const RECORDINGS_AT_ONCE: usize = 2;
 /// Recordings lined up at once. A worker looks for its next job among 32, so a
 /// longer line would hide the events for Apps behind it.
-const RECORDINGS_IN_LINE: u64 = 16;
+const RECORDINGS_IN_LINE: usize = 16;
 /// Below Verily's other work and above events for Apps.
 const RECORDING_PRIORITY: i32 = -1;
 const _: () = assert!(crate::events::PRIORITY < RECORDING_PRIORITY);
@@ -324,31 +351,86 @@ pub async fn run_evidence_verification_sweep(
 #[rpc::job]
 pub(crate) async fn line_up_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let db = &cx.db().system("line up recordings");
-	let sent = Attempt::query()
-		.filter(|row| row.status.eq("verifying"))
-		.order_by(|row| row.updated_at.asc())
-		.limit(200)
-		.all(db)
-		.await?;
-	let waiting = EvidenceVerificationJobRow::query()
+	let in_line = JobRow::query()
 		.filter(|row| {
-			row.status.eq("queued")
-				& row.attempt_count.eq(0)
-				& row
-					.attempt_id
-					.in_list(sent.iter().map(|attempt| attempt.id))
+			row.name.eq(CheckRecording::NAME)
+				& (row.state.eq(JobState::Pending) | row.state.eq(JobState::Running))
 		})
-		.order_by(|row| row.created_at.asc())
-		.order_by(|row| row.id.asc())
-		.limit(RECORDINGS_IN_LINE)
 		.all(db)
 		.await?;
-	for row in waiting {
-		// The key makes this a no-op for a recording that is in line already.
+	let free = RECORDINGS_IN_LINE.saturating_sub(in_line.len());
+	if free == 0 {
+		return Ok(());
+	}
+	let in_line: HashSet<_> = in_line.into_iter().filter_map(|row| row.key).collect();
+	// Oldest first, so every one in line can be ahead of the next.
+	let waiting = Statement::new(
+		format!(
+			"SELECT j.{} FROM evidence_verification_jobs j JOIN attempts a ON a.id = j.attempt_id
+			 WHERE j.status = 'queued' AND j.attempt_count = 0 AND a.status = 'verifying'
+			 ORDER BY j.created_at, j.id LIMIT {}",
+			EvidenceVerificationJobRow::COLUMNS.join(", j."),
+			RECORDINGS_IN_LINE + in_line.len()
+		),
+		Vec::new(),
+	)
+	.reads::<EvidenceVerificationJobRow>()
+	.reads::<Attempt>()
+	.fetch(db)
+	.await?
+	.into_iter()
+	.map(EvidenceVerificationJobRow::from_values)
+	.collect::<Result<Vec<_>, _>>()
+	.map_err(DbError::from)?;
+	let waiting = waiting
+		.into_iter()
+		.map(|row| (format!("check-recording:{}", row.id), row))
+		.filter(|(key, _)| !in_line.contains(key))
+		.take(free);
+	for (key, row) in waiting {
 		cx.enqueue(CheckRecording { job_id: row.id })
 			.priority(RECORDING_PRIORITY)
-			.key(format!("check-recording:{}", row.id))
+			.key(key)
 			.await?;
+	}
+	Ok(())
+}
+
+/// Enqueues `job`, unless one of its kind is already in one of these `states`.
+///
+/// Work on a clock that can wait for somebody else's server starts through
+/// this. While that server hangs, its ticks would pile up, and a worker that
+/// finds nothing else among the 32 jobs it looks at would do no other work.
+async fn enqueue_unless<J: Job>(cx: &rpc::JobCx, job: J, states: &[JobState]) -> rpc::Result<()> {
+	let found = JobRow::query()
+		.filter(|row| row.name.eq(J::NAME) & row.state.in_list(states.iter().copied()))
+		.exists(&cx.db().system("look for a job of the same kind"))
+		.await?;
+	if !found {
+		cx.enqueue(job).await?;
+	}
+	Ok(())
+}
+
+/// Starts the recovery sweep, unless the last one still waits or runs.
+#[rpc::cron("*/5 * * * *")]
+#[rpc::job]
+pub(crate) async fn start_recheck(cx: &rpc::JobCx) -> rpc::Result<()> {
+	enqueue_unless(
+		cx,
+		RecheckRecordings {},
+		&[JobState::Pending, JobState::Running],
+	)
+	.await
+}
+
+/// The recovery sweep. It runs in line with the other recordings, so that no
+/// more than [`RECORDINGS_AT_ONCE`] are ever checked together, and a slow check
+/// holds up nothing else.
+#[rpc::job(queue = "recordings", retries = 0)]
+pub(crate) async fn recheck_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
+	if let Some(backend) = cx.state::<BackendHandle>() {
+		run_evidence_verification_sweep(cx.db(), backend).await?;
 	}
 	Ok(())
 }
@@ -414,7 +496,10 @@ async fn check_recording_once(
 	job.attempt_count += 1;
 	let checked = tokio::time::timeout(CHECK_LIMIT, verify_claim(db, backend, &job));
 	let error = match checked.await {
-		Ok(Ok(completed)) => return Ok(completed),
+		Ok(Ok(completed)) => {
+			settle_if_unchecked(db, backend, job.attempt_id).await?;
+			return Ok(completed);
+		}
 		Ok(Err(error)) => error,
 		Err(_) => VerificationError::Unanswered("verification_timed_out"),
 	};
@@ -435,11 +520,14 @@ async fn check_recording_once(
 	};
 	tracing::warn!(job_id = %job.id, attempt = job.attempt_count, code, "Evidence verification failed");
 	finish_claim(db, &job, status, Some(code)).await?;
+	if status == "failed" {
+		settle_if_unchecked(db, backend, job.attempt_id).await?;
+	}
 	cause.map_or(Ok(false), Err)
 }
 
-/// Hands attempts to a person once no check of theirs is left to answer,
-/// such as after the last try failed or its server stopped.
+/// Settles attempts that wait for a check although none is left to answer,
+/// such as after a server stopped during its last try.
 async fn settle_unchecked(db: &Db, backend: &BackendHandle) -> Result<(), DbError> {
 	let stranded = Attempt::query()
 		.filter(|row| row.status.eq("verifying"))
@@ -447,34 +535,47 @@ async fn settle_unchecked(db: &Db, backend: &BackendHandle) -> Result<(), DbErro
 		.limit(100)
 		.all(db)
 		.await?;
-	for mut attempt in stranded {
-		let checking = EvidenceVerificationJobRow::query()
-			.filter(|r| {
-				r.attempt_id.eq(attempt.id) & (r.status.eq("queued") | r.status.eq("running"))
-			})
-			.exists(db)
-			.await?;
-		if checking {
-			continue;
-		}
-		let settled = db
-			.transaction(async |tx| {
-				crate::serve::settle(tx, &backend.0, &mut attempt)
-					.await
-					.map_err(|error| DbError::Query(Box::new(error)))
-			})
-			.await;
-		if let Err(error) = settled {
-			tracing::warn!(%error, attempt = %attempt.id, "An attempt with no check left was not settled");
-			// Behind the others, because a safety hold can last.
-			let moved = Attempt::update()
-				.filter(|row| row.id.eq(attempt.id))
-				.set(|row| row.updated_at, Utc::now())
-				.run(db)
-				.await;
-			if let Err(error) = moved {
-				tracing::warn!(%error, attempt = %attempt.id, "An attempt keeps its place in the sweep");
+	for attempt in stranded {
+		settle_if_unchecked(db, backend, attempt.id).await?;
+	}
+	Ok(())
+}
+
+/// Settles an attempt that waits for a check, once none of its checks is left
+/// to answer. Without a decision, a person looks at the proof.
+async fn settle_if_unchecked(
+	db: &Db,
+	backend: &BackendHandle,
+	id: Id<Attempt>,
+) -> Result<(), DbError> {
+	let settled = db
+		.transaction(async |tx| {
+			let Some(mut attempt) = Attempt::find(tx, id).await? else {
+				return Ok(());
+			};
+			let checking = EvidenceVerificationJobRow::query()
+				.filter(|r| r.attempt_id.eq(id) & (r.status.eq("queued") | r.status.eq("running")))
+				.exists(tx)
+				.await?;
+			if attempt.status != "verifying" || checking {
+				return Ok(());
 			}
+			crate::serve::settle(tx, &backend.0, &mut attempt)
+				.await
+				.map(drop)
+				.map_err(|error| DbError::Query(Box::new(error)))
+		})
+		.await;
+	if let Err(error) = settled {
+		tracing::warn!(%error, attempt = %id, "An attempt with no check left was not settled");
+		// Behind the others, because a safety hold can last.
+		let moved = Attempt::update()
+			.filter(|row| row.id.eq(id))
+			.set(|row| row.updated_at, Utc::now())
+			.run(db)
+			.await;
+		if let Err(error) = moved {
+			tracing::warn!(%error, attempt = %id, "An attempt keeps its place in the sweep");
 		}
 	}
 	Ok(())
@@ -556,7 +657,13 @@ async fn verify_claim(
 		decision,
 		votes,
 		measured,
+		unanswered,
 	} = assess_evidence(budget, backend, &evidence, requirement, bound_spoken).await;
+	if let Some(code) = unanswered
+		&& job.attempt_count < MAX_VERIFICATION_ATTEMPTS
+	{
+		return Err(VerificationError::Unanswered(code));
+	}
 
 	db.transaction(async |tx| {
 		// This conditional write locks the claim. Completion is visible only if
@@ -621,6 +728,9 @@ struct Assessment {
 	decision: NewEvidenceDecision,
 	votes: Vec<NewEvidenceVerificationVoteRow>,
 	measured: Option<ProofMeasurement>,
+	/// Why the verification service has to be asked again. The decision holds
+	/// only when no try is left.
+	unanswered: Option<&'static str>,
 }
 
 async fn assess_evidence(
@@ -641,6 +751,7 @@ async fn assess_evidence(
 		},
 		votes: Vec::new(),
 		measured: None,
+		unanswered: None,
 	};
 	let Some((storage_path, version_id)) = crate::serve::media_pin(evidence, requirement.kind)
 	else {
@@ -649,7 +760,9 @@ async fn assess_evidence(
 	if requirement.spoken_challenge_required && bound_spoken.is_none() {
 		return unavailable();
 	}
-	let replay_slot = REPLAY_SLOT.acquire().await;
+	let Ok(slot) = REPLAY_SLOT.acquire().await else {
+		return unavailable();
+	};
 	let Ok((bytes, mime_type)) = backend
 		.0
 		.evidence_store
@@ -671,9 +784,10 @@ async fn assess_evidence(
 			positive_seconds(requirement.min_duration_seconds),
 			positive_seconds(requirement.max_duration_seconds),
 		);
-		Some(replay_local_check(backend, check, allowed, bytes, mime_type).await)
+		Some(replay_local_check(backend, check, allowed, bytes, mime_type, slot).await)
 	} else {
 		drop(bytes);
+		drop(slot);
 		None
 	};
 	if let Some(replayed) = &replayed
@@ -683,11 +797,11 @@ async fn assess_evidence(
 			decision: replayed.decision(evidence.id),
 			votes: vec![replayed.vote(evidence.id)],
 			measured: replayed.measured(),
+			unanswered: None,
 		};
 	}
-	drop(replay_slot);
 
-	let (decision, mut votes) = assess_with_models(
+	let mut assessment = assess_with_models(
 		budget,
 		backend,
 		evidence,
@@ -697,19 +811,12 @@ async fn assess_evidence(
 		replayed.as_ref().and_then(Replayed::seconds),
 	)
 	.await;
-	let Some(replayed) = replayed else {
-		return Assessment {
-			decision,
-			votes,
-			measured: None,
-		};
-	};
-	votes.insert(0, replayed.vote(evidence.id));
-	Assessment {
-		decision: replayed.weigh(decision),
-		votes,
-		measured: replayed.measured(),
+	if let Some(replayed) = replayed {
+		assessment.votes.insert(0, replayed.vote(evidence.id));
+		assessment.decision = replayed.weigh(assessment.decision);
+		assessment.measured = replayed.measured();
 	}
+	assessment
 }
 
 /// Whether the rule needs more than its local check: a spoken word, which the
@@ -728,10 +835,11 @@ async fn replay_local_check(
 	allowed: (Option<u32>, Option<u32>),
 	bytes: Vec<u8>,
 	mime_type: String,
+	slot: SemaphorePermit<'static>,
 ) -> Replayed {
 	let started = Instant::now();
 	let kind = mime_type.clone();
-	let copy = tokio::task::spawn_blocking(move || TempMediaFile::write(&bytes, &kind))
+	let copy = tokio::task::spawn_blocking(move || TempMediaFile::write(&bytes, &kind, slot))
 		.await
 		.ok()
 		.and_then(Result::ok);
@@ -766,7 +874,7 @@ async fn assess_with_models(
 	bound_spoken: Option<SpokenChallengeRow>,
 	(storage_path, version_id): (&str, &str),
 	duration_seconds: Option<u32>,
-) -> (NewEvidenceDecision, Vec<NewEvidenceVerificationVoteRow>) {
+) -> Assessment {
 	let issued_url = backend
 		.0
 		.evidence_store
@@ -804,6 +912,12 @@ async fn assess_with_models(
 	let max_duration_seconds = positive_seconds(requirement.max_duration_seconds);
 	let minimum_confidence = requirement.min_confidence.unwrap_or(0.7);
 	let spoken_word = bound_spoken.map(|s| s.word);
+	let sha256 = evidence.sha256_digest.clone().unwrap_or_default();
+	let byte_length = evidence
+		.byte_length
+		.and_then(|length| u64::try_from(length).ok())
+		.unwrap_or_default();
+	let submitted_at = evidence.submitted_at;
 
 	let outcome = tokio::task::spawn_blocking(move || {
 		let proof = MediaProof {
@@ -818,46 +932,68 @@ async fn assess_with_models(
 			spoken_word: spoken_word.as_deref(),
 			media: issued_url.as_ref(),
 		};
+		let stored = StoredMedia {
+			sha256: &sha256,
+			byte_length,
+			submitted_at,
+		};
 		let mut provider = ReqwestOpenRouterProvider::new(timeout);
-		verification.assess_media_with(&proof, &mut provider, &mut budget)
+		verification.assess_stored_media_with(&proof, &stored, &mut provider, &mut budget)
 	})
 	.await
 	.unwrap_or_else(|_| Outcome::Unreadable {
 		code: "worker_join_failed".to_owned(),
 	});
 
-	let mut votes = Vec::new();
-	let decision = match outcome {
-		Outcome::Decided(assessment) => {
-			votes = assessment
-				.votes
-				.into_iter()
-				.map(|checked| model_vote(evidence.id, checked))
-				.collect();
-			let status_str = match assessment.decision.status {
-				EvidenceDecisionStatus::Accepted => "accepted",
-				EvidenceDecisionStatus::Rejected => "rejected",
-				EvidenceDecisionStatus::ManualReview => "manual_review",
-			};
-			NewEvidenceDecision {
-				evidence_id: evidence.id,
-				status: status_str.to_owned(),
-				verifier_type: assessment.decision.verifier_type.to_owned(),
-				reason_code: assessment.decision.reason_code.to_owned(),
-				summary: assessment.decision.summary.to_owned(),
-				reviewed_by: None,
-			}
+	match outcome {
+		Outcome::Decided(modelled) => stored_assessment(evidence.id, modelled, None),
+		Outcome::Unanswered { code, assessment } => {
+			stored_assessment(evidence.id, assessment, Some(code))
 		}
-		Outcome::Unreadable { code } => NewEvidenceDecision {
-			evidence_id: evidence.id,
-			status: "manual_review".to_owned(),
-			verifier_type: "manual-review-fallback".to_owned(),
-			reason_code: code,
-			summary: "A person will check this proof.".to_owned(),
+		Outcome::Unreadable { code } => Assessment {
+			decision: NewEvidenceDecision {
+				evidence_id: evidence.id,
+				status: "manual_review".to_owned(),
+				verifier_type: "manual-review-fallback".to_owned(),
+				reason_code: code,
+				summary: "A person will check this proof.".to_owned(),
+				reviewed_by: None,
+			},
+			votes: Vec::new(),
+			measured: None,
+			unanswered: None,
+		},
+	}
+}
+
+/// What the models said, as it is stored.
+fn stored_assessment(
+	evidence: Id<Evidence>,
+	modelled: verily_verification::openrouter::Assessment,
+	unanswered: Option<&'static str>,
+) -> Assessment {
+	let status = match modelled.decision.status {
+		EvidenceDecisionStatus::Accepted => "accepted",
+		EvidenceDecisionStatus::Rejected => "rejected",
+		EvidenceDecisionStatus::ManualReview => "manual_review",
+	};
+	Assessment {
+		decision: NewEvidenceDecision {
+			evidence_id: evidence,
+			status: status.to_owned(),
+			verifier_type: modelled.decision.verifier_type.to_owned(),
+			reason_code: modelled.decision.reason_code.to_owned(),
+			summary: modelled.decision.summary.to_owned(),
 			reviewed_by: None,
 		},
-	};
-	(decision, votes)
+		votes: modelled
+			.votes
+			.into_iter()
+			.map(|checked| model_vote(evidence, checked))
+			.collect(),
+		measured: None,
+		unanswered,
+	}
 }
 
 /// One model's vote as it is kept for audit. Its own words are never stored.
@@ -899,86 +1035,193 @@ fn positive_seconds(value: Option<i64>) -> Option<u32> {
 		.filter(|seconds| *seconds > 0)
 }
 
-/// Retries payable reservations, including older rows whose wallet or review
-/// was recorded without advancing the payout. Release rechecks under lock.
-pub async fn run_payout_recovery_sweep(
-	db: &Db,
-	backend: &BackendHandle,
-) -> Result<usize, leptoskit_db::DbError> {
+/// The queue payouts are sent on, apart from Verily's other work.
+const PAYOUTS: &str = "payouts";
+/// Passes over the due payouts at once. The second one takes over while the
+/// first still waits for Solana.
+const PAYOUT_PASSES: usize = 2;
+/// Payouts one pass sends at once.
+const PAYOUTS_AT_ONCE: usize = 4;
+/// How long a pass starts new payouts. The next pass begins every minute.
+const PAYOUT_PASS: StdDuration = StdDuration::from_secs(45);
+/// After this many failed tries, a payout needs someone to look at it.
+const PAYOUT_TRIES_EXPECTED: i64 = 5;
+
+/// Sends every payout that is due: new ones, and those whose last try failed
+/// or was lost. Returns how many it tried.
+///
+/// Claiming a payout sets when it is due next, so passes on several servers
+/// share the work.
+pub async fn run_payout_recovery_sweep(db: &Db, backend: &BackendHandle) -> Result<usize, DbError> {
+	if !backend.0.rewards.chain_ready() {
+		return Ok(0);
+	}
 	let db = &db.system("verily payout recovery sweep");
+	let started = Instant::now();
+	let mut seen = HashSet::new();
+	let mut first_error = None;
+	while started.elapsed() < PAYOUT_PASS {
+		let mut due = due_payouts(db).await?;
+		due.retain(|id| seen.insert(*id));
+		if due.is_empty() {
+			break;
+		}
+		let mut sending = JoinSet::new();
+		let mut due = due.into_iter();
+		loop {
+			while sending.len() < PAYOUTS_AT_ONCE
+				&& started.elapsed() < PAYOUT_PASS
+				&& let Some(id) = due.next()
+			{
+				let (db, backend) = (db.clone(), backend.clone());
+				sending.spawn(async move { send_payout(&db, &backend, id).await });
+			}
+			match sending.join_next().await {
+				None => break,
+				Some(Ok(Ok(()))) => {}
+				Some(Ok(Err(error))) => {
+					first_error.get_or_insert(error);
+				}
+				Some(Err(panicked)) => {
+					first_error.get_or_insert(DbError::Query(Box::new(panicked)));
+				}
+			}
+		}
+	}
+	first_error.map_or(Ok(seen.len()), Err)
+}
+
+/// The next payouts that are due and that nothing holds, the longest due
+/// first. While it isn't known whether an earlier release paid one, it is due
+/// whatever holds it, and also after its time to be paid. Releasing one checks
+/// all of this again under its lock, and also who accepted its proof.
+async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 	let accounts = crate::serve::accounts_table(db.dialect());
 	let bind = match db.dialect() {
 		Dialect::Postgres => "$",
 		Dialect::Sqlite => "?",
 	};
-	let payouts = db
+	let rows = db
 		.fetch(Statement {
 			sql: format!(
-				"SELECT p.id, p.status, p.updated_at FROM reward_payouts p
+				"SELECT p.id FROM reward_payouts p
 			 JOIN reward_pools pool ON pool.id = p.pool_id
-			 WHERE p.status IN ('reserved', 'releasing', 'awaitingWallet', 'heldForReview')
+			 WHERE (p.release_due_at IS NULL OR p.release_due_at <= {bind}1)
+			   AND ((p.sent_signature IS NOT NULL AND p.status <> 'released')
+			   OR (p.status IN ('reserved', 'releasing', 'failed', 'awaitingWallet', 'heldForReview')
 			   AND pool.status IN ('funded', 'ended')
 			   AND p.payable_until > {bind}1 AND pool.refund_after > {bind}1
+			   AND NOT (p.status = 'failed' AND COALESCE(p.last_error_code, '') = 'escrow_closed')
 			   AND (p.recipient_wallet IS NOT NULL OR EXISTS (
 			       SELECT 1 FROM payout_wallets w WHERE w.account_id = p.account_id))
-			   AND ((p.status <> 'heldForReview' AND pool.amount_per_payout <= {bind}2)
-			        OR EXISTS (SELECT 1 FROM reviewers r
+			   AND (p.status <> 'heldForReview' OR EXISTS (SELECT 1 FROM reviewers r
 			                   JOIN {accounts} a ON a.id = r.account_id
 			                   WHERE r.account_id = p.person_accepted_by
 			                     AND r.account_id <> p.account_id
 			                     AND a.disabled_at IS NULL
 			                     AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id)
 			                     AND p.person_accepted_at <= {bind}1
-			                     AND r.granted_at <= p.person_accepted_at))
-			 ORDER BY p.updated_at, p.id LIMIT 25"
+			                     AND r.granted_at <= p.person_accepted_at))))
+			 ORDER BY COALESCE(p.release_due_at, p.created_at), p.id LIMIT 25"
 			),
-			args: vec![
-				Value::Timestamp(Utc::now()),
-				Value::Int(backend.0.rewards.review_threshold_atoms),
-			],
+			args: vec![Value::Timestamp(Utc::now())],
 		})
 		.await?;
-	let touched = payouts.len();
-	let mut first_error = None;
-	for row in payouts {
-		let [id, status, updated_at]: [Value; 3] = row.try_into().map_err(|_| {
-			leptoskit_db::DecodeError::custom("expected payout id, status and updated_at")
-		})?;
-		let id = Uuid::from_value(id)?;
-		if let Err(error) = verily_rewards::store::release_payout(db, &backend.0.rewards, id).await
-		{
-			tracing::warn!(?error, %id, "payout recovery did not settle");
-			// A rollback leaves the oldest rows at the front of every batch.
-			// Rotate only the version we selected, after the release lock is gone.
-			db.execute(Statement {
-				sql: format!(
-					"UPDATE reward_payouts SET updated_at = {bind}1
-					 WHERE id = {bind}2 AND status = {bind}3 AND updated_at = {bind}4
-					   AND updated_at < {bind}1"
-				),
-				args: vec![
-					Value::Timestamp(Utc::now()),
-					Value::Uuid(id),
-					status,
-					updated_at,
-				],
-			})
-			.await?;
-			// The rewards store maps database errors to these public variants.
-			if matches!(
-				error,
-				RewardsError::Store
-					| RewardsError::Contended
-					| RewardsError::NotFound
-					| RewardsError::Conflict("conflict")
-			) {
-				first_error.get_or_insert_with(|| {
-					DbError::Query(format!("payout recovery failed: {error:?}").into())
-				});
+	rows.into_iter()
+		.map(|row| match row.into_iter().next() {
+			Some(id) => Ok(Uuid::from_value(id)?),
+			None => Err(leptoskit_db::DecodeError::custom("expected a payout id").into()),
+		})
+		.collect()
+}
+
+/// Tries one payout and logs how that went. A try that broke off waits behind
+/// the others, so it can't hold them up.
+async fn send_payout(db: &Db, backend: &BackendHandle, id: Uuid) -> Result<(), DbError> {
+	let error = match verily_rewards::release_due_payout(
+		db,
+		&backend.0.rewards,
+		&crate::serve::moderation::StaffDecisions,
+		id,
+	)
+	.await
+	{
+		Ok(report) => {
+			log_release(&report);
+			return Ok(());
+		}
+		Err(RewardsError::Conflict("payoutKept")) => {
+			tracing::info!(%id, "a payout waits because staff hold it, or its review no longer counts");
+			return Ok(());
+		}
+		// Another server was faster, or rewards were switched off meanwhile.
+		Err(
+			RewardsError::Conflict("payoutInFlight" | "payoutNotDue" | "payoutClosed")
+			| RewardsError::Contended
+			| RewardsError::Unavailable,
+		) => return Ok(()),
+		Err(error) => error,
+	};
+	tracing::error!(?error, %id, "a payout could not be tried");
+	verily_rewards::postpone_payout(db, id)
+		.await
+		.map_err(|error| DbError::Query(format!("a payout was not postponed: {error:?}").into()))
+}
+
+fn log_release(report: &ReleaseReport) {
+	let (id, tries) = (report.payout.id, report.tries);
+	match &report.outcome {
+		ReleaseOutcome::Released { .. } | ReleaseOutcome::AlreadyReleased => {
+			tracing::info!(%id, tries, "a payout was released");
+		}
+		// It waits for a wallet or a reviewer.
+		_ if matches!(
+			report.payout.status,
+			RewardPayoutStatus::AwaitingWallet | RewardPayoutStatus::HeldForReview
+		) => {}
+		ReleaseOutcome::Failed { code, retryable } => {
+			if *retryable && tries <= PAYOUT_TRIES_EXPECTED {
+				tracing::warn!(%id, tries, ?code, "a payout was not released yet");
+			} else {
+				tracing::error!(%id, tries, ?code, "a payout needs attention");
 			}
 		}
 	}
-	first_error.map_or(Ok(touched), Err)
+}
+
+/// Starts a pass over the due payouts every minute, unless one still waits
+/// behind the [`PAYOUT_PASSES`] that run.
+#[rpc::cron("* * * * *")]
+#[rpc::job]
+pub(crate) async fn start_payouts(cx: &rpc::JobCx) -> rpc::Result<()> {
+	enqueue_unless(cx, SendPayouts {}, &[JobState::Pending]).await
+}
+
+/// One pass over the due payouts.
+#[rpc::job(queue = "payouts", retries = 0)]
+pub(crate) async fn send_payouts(cx: &rpc::JobCx) -> rpc::Result<()> {
+	if let Some(backend) = cx.state::<BackendHandle>() {
+		run_payout_recovery_sweep(cx.db(), backend).await?;
+	}
+	Ok(())
+}
+
+/// Looks at the chain for what creators did with their escrows on their own, so
+/// nobody works for a reward that is over and no draft waits for its creator's
+/// app.
+///
+/// A chain that doesn't answer isn't a failure of the job. The next run goes on
+/// where this one stopped.
+pub async fn run_escrow_watch_sweep(db: &Db, backend: &BackendHandle) -> rpc::Result<()> {
+	let db = &db.system("verily escrow watch");
+	match verily_rewards::store::watch_escrows(db, &backend.0.rewards).await {
+		Ok(_) => Ok(()),
+		Err(RewardsError::Unavailable) => {
+			tracing::warn!("the chain didn't answer, so reward escrows wait for the next look");
+			Ok(())
+		}
+		Err(error) => Err(verily_rewards::ops::into_rpc(error)),
+	}
 }
 
 /// Refreshes due Apple App Attest receipts, so a phone nobody has used for a
@@ -1168,6 +1411,7 @@ async fn finish_pull(
 	if changed == 1
 		&& let Some((mut attempt, outcome)) = decision
 	{
+		crate::serve::lock_attempt_and_action(&tx, &attempt).await?;
 		external::decide(
 			&tx,
 			&backend.0,
@@ -1212,86 +1456,192 @@ pub async fn run_pull_check_sweep(db: &Db, backend: &BackendHandle) -> Result<us
 	Ok(checked)
 }
 
-/// Deletes expired private evidence objects from storage past 7 days (or 30 days
-/// when an open appeal holds the attempt), clearing `storage_path` and
-/// `storage_version_id` while retaining `sha256_digest`, `EvidenceDecision`, and
-/// audit records.
+/// Deletes the stored photo, video or sound of proof that nobody needs any
+/// more, and keeps its digest, decisions and audit records. Returns how many
+/// were deleted.
+///
+/// # Errors
+///
+/// Returns the database's failure to list them. Bytes that could not be
+/// deleted are tried again on the next pass.
 pub async fn run_evidence_retention_sweep(
 	db: &Db,
 	backend: &BackendHandle,
-) -> Result<usize, leptoskit_db::DbError> {
+) -> Result<usize, DbError> {
 	run_evidence_retention_sweep_at(db, backend, Utc::now()).await
 }
 
-/// Deterministic clock variant of [`run_evidence_retention_sweep`].
+/// [`run_evidence_retention_sweep`] as of `now`.
+///
+/// # Errors
+///
+/// As for [`run_evidence_retention_sweep`].
 pub async fn run_evidence_retention_sweep_at(
 	db: &Db,
 	backend: &BackendHandle,
 	now: chrono::DateTime<Utc>,
-) -> Result<usize, leptoskit_db::DbError> {
-	let sys_db = &db.system("verily evidence retention sweep");
-	let standard_cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
-	let appeal_cutoff = now - Duration::days(APPEAL_EVIDENCE_RETENTION_DAYS);
-
-	let candidates = Evidence::query()
-		.filter(|e| e.submitted_at.lt(standard_cutoff))
-		.order_by(|e| e.submitted_at.asc())
-		.limit(100)
-		.all(sys_db)
-		.await?;
-
-	let mut purged = 0usize;
-	for mut evidence in candidates {
-		let (Some(storage_path), Some(version_id)) = (
-			evidence.storage_path.clone(),
-			evidence.storage_version_id.clone(),
-		) else {
-			continue;
-		};
-
-		// Never purge raw evidence while its attempt is still collecting or awaiting review.
-		let active_attempt = Attempt::query()
-			.filter(|a| a.id.eq(evidence.attempt_id))
-			.first(sys_db)
-			.await?
-			.is_some_and(|a| {
-				matches!(
-					a.status.as_str(),
-					"collecting_evidence" | "verifying" | "pending_review"
-				)
-			});
-		if active_attempt {
-			continue;
-		}
-
-		// Hold evidence for 30 days when an open appeal exists on this attempt.
-		let has_open_appeal = Appeal::query()
-			.filter(|ap| ap.attempt_id.eq(evidence.attempt_id) & ap.status.eq("open"))
-			.exists(sys_db)
+) -> Result<usize, DbError> {
+	let db = &db.system("verily evidence retention sweep");
+	let cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
+	let mut purged = 0;
+	let mut tried = 0;
+	let mut after = None;
+	let started = std::time::Instant::now();
+	// Page by page, because proof that is still needed stays in the list and
+	// would otherwise hide everything newer.
+	loop {
+		let page = Evidence::query()
+			.filter(|e| {
+				let stored = e.submitted_at.lt(cutoff)
+					& e.storage_path.is_not_null()
+					& e.storage_version_id.is_not_null();
+				match after {
+					Some((at, id)) => {
+						stored & (e.submitted_at.gt(at) | (e.submitted_at.eq(at) & e.id.gt(id)))
+					}
+					None => stored,
+				}
+			})
+			.order_by(|e| e.submitted_at.asc())
+			.order_by(|e| e.id.asc())
+			.limit(RETENTION_PAGE)
+			.all(db)
 			.await?;
-		if has_open_appeal && evidence.submitted_at >= appeal_cutoff {
-			continue;
-		}
-
-		match backend
-			.0
-			.evidence_store
-			.delete_version(&storage_path, &version_id)
-			.await
-		{
-			Ok(()) | Err(StorageError::NotFound) => {
-				evidence.storage_path = None;
-				evidence.storage_version_id = None;
-				evidence.save(sys_db).await?;
-				purged += 1;
+		let Some(last) = page.last() else {
+			break;
+		};
+		after = Some((last.submitted_at, last.id));
+		for mut evidence in page {
+			if tried == PURGED_AT_ONCE || started.elapsed() > PURGE_TIME {
+				return Ok(purged);
 			}
-			Err(_) => {
-				// Leave intact to retry on next sweep.
+			if !may_go(db, &mut evidence, now).await? {
+				continue;
+			}
+			let (Some(path), Some(version)) =
+				(&evidence.storage_path, &evidence.storage_version_id)
+			else {
+				continue;
+			};
+			tried += 1;
+			match backend.0.evidence_store.delete_version(path, version).await {
+				Ok(()) | Err(StorageError::NotFound) => {
+					evidence.storage_path = None;
+					evidence.storage_version_id = None;
+					evidence.save(db).await?;
+					purged += 1;
+				}
+				Err(error) => {
+					tracing::warn!(%error, evidence_id = %evidence.id, "old proof was not deleted");
+				}
 			}
 		}
 	}
-
 	Ok(purged)
+}
+
+/// Until when an open appeal keeps the proof it is about. The page that lists
+/// appeals names this moment, so the sweep has to wait for the same one.
+pub(crate) fn appealed_proof_until(appeal: &Appeal) -> chrono::DateTime<Utc> {
+	appeal.created_at + Duration::days(LONGEST_EVIDENCE_RETENTION_DAYS)
+}
+
+/// How long refused proof outlasts the time to appeal. An appeal that is sent at
+/// the last moment gets stored a little later, and nobody could accept it
+/// without the proof.
+const LAST_APPEALS_ARRIVE: Duration = Duration::hours(1);
+
+/// Whether nobody has to see this proof any more, a week after it came in. An
+/// unfinished attempt is asked for it again before this says yes.
+async fn may_go(
+	db: &Db,
+	evidence: &mut Evidence,
+	now: chrono::DateTime<Utc>,
+) -> Result<bool, DbError> {
+	if evidence.is_set_aside() {
+		return Ok(true);
+	}
+	let longest = now - Duration::days(LONGEST_EVIDENCE_RETENTION_DAYS);
+	// The appeal comes first. Deciding it changes both in one transaction, so
+	// after a closed appeal this also sees what became of the attempt.
+	let appeal = Appeal::query()
+		.filter(|appeal| appeal.attempt_id.eq(evidence.attempt_id))
+		.first(db)
+		.await?;
+	let attempt = Attempt::get(db, evidence.attempt_id).await?;
+	match attempt.status.as_str() {
+		"verifying" | "pending_review" => return Ok(false),
+		"collecting_evidence" => {
+			// The person may still finish it, even after the action has ended:
+			// all of its proof may be here, and only the last request lost.
+			if evidence.submitted_at >= longest {
+				return Ok(false);
+			}
+			return set_aside(db, evidence, now).await;
+		}
+		_ => {}
+	}
+	// A large payout waits for a reviewer, who has to see the proof first.
+	let payout = RewardPayoutRow::query()
+		.filter(|row| row.attempt_id.eq(evidence.attempt_id.uuid()))
+		.first(db)
+		.await?;
+	if let Some(payout) = payout
+		&& verily_rewards::store::waits_for_review(db, &payout, now).await?
+	{
+		return Ok(false);
+	}
+	// Nobody can accept an appeal without seeing the proof, so it stays until
+	// nobody can appeal any more, however late the refusal came.
+	Ok(match appeal {
+		Some(appeal) => appeal.status != "open" || appealed_proof_until(&appeal) < now,
+		None => {
+			attempt.status != "rejected"
+				|| crate::serve::appeal_ends(db, &attempt).await? + LAST_APPEALS_ARRIVE <= now
+		}
+	})
+}
+
+/// Lets the person send this proof again, before its file goes. Otherwise they
+/// could finish the attempt, and nobody could decide it without the file.
+///
+/// The old proof keeps its digest and decisions under a key that no
+/// requirement has. The word in the recording goes with it, so a new one is
+/// issued. Answers `false`, and changes nothing, when the attempt was finished
+/// in the meantime.
+async fn set_aside(
+	db: &Db,
+	evidence: &mut Evidence,
+	now: chrono::DateTime<Utc>,
+) -> Result<bool, DbError> {
+	let key = evidence.set_aside_key(now);
+	let moved = db
+		.transaction(async |tx| {
+			crate::serve::lock_for_decision(tx, evidence).await?;
+			let attempt = Attempt::get(tx, evidence.attempt_id).await?;
+			if attempt.status != "collecting_evidence" {
+				return Ok(false);
+			}
+			Evidence::update()
+				.filter(|row| row.id.eq(evidence.id))
+				.set(|row| row.requirement_key, key.clone())
+				.run(tx)
+				.await?;
+			SpokenChallengeRow::update()
+				.filter(|row| {
+					row.attempt_id.eq(evidence.attempt_id)
+						& row.requirement_id.eq(evidence.requirement_key.clone())
+				})
+				.set(|row| row.requirement_id, key.clone())
+				.run(tx)
+				.await?;
+			Ok::<_, DbError>(true)
+		})
+		.await?;
+	if moved {
+		evidence.requirement_key = key;
+	}
+	Ok(moved)
 }
 
 /// Deletes recordings that never became proof, stored bytes first, once they
@@ -1319,7 +1669,11 @@ pub async fn run_upload_cleanup_sweep(
 	.await?;
 
 	let mut removed = 0;
+	let started = std::time::Instant::now();
 	for row in &expired {
+		if started.elapsed() > PURGE_TIME {
+			break;
+		}
 		let [id, Value::Text(object_key)] = row.as_slice() else {
 			continue;
 		};
@@ -1346,6 +1700,17 @@ pub async fn run_request_expiry_sweep(db: &Db, backend: &BackendHandle) -> rpc::
 	crate::serve::verification_requests::run_expiry_sweep(db, &backend.0).await
 }
 
+/// Ends requests within a minute of their deadline, however busy the rest of
+/// the maintenance is, because their Apps wait to hear it.
+#[rpc::cron("* * * * *")]
+#[rpc::job(retries = 0)]
+pub(crate) async fn expire_requests(cx: &rpc::JobCx) -> rpc::Result<()> {
+	if let Some(backend) = cx.state::<BackendHandle>() {
+		run_request_expiry_sweep(cx.db(), backend).await?;
+	}
+	Ok(())
+}
+
 /// Recurring maintenance cron registered with `leptoskit_rpc::server::Jobs`.
 #[rpc::cron("*/5 * * * *")]
 #[rpc::job]
@@ -1353,23 +1718,38 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let db = cx.db().clone();
 	let _ = run_cleanup_sweeps(&db).await;
 	if let Some(backend) = cx.state::<BackendHandle>() {
-		let _ = run_evidence_verification_sweep(&db, backend).await;
-		if let Err(error) = run_request_expiry_sweep(&db, backend).await {
-			tracing::warn!(%error, "partner requests were not expired");
-		}
 		let _ = run_pull_check_sweep(&db, backend).await;
-		let _ = run_payout_recovery_sweep(&db, backend).await;
 		let _ = run_app_attest_receipt_refresh_sweep(&db, backend).await;
 		let _ = run_evidence_retention_sweep(&db, backend).await;
 		let _ = run_upload_cleanup_sweep(&db, backend, Utc::now()).await;
+		if let Err(error) = crate::serve::settle_lost_rewards(&db, &backend.0).await {
+			tracing::warn!(%error, "attempts without a reward left were not settled");
+		}
 	}
 	Ok(())
+}
+
+/// Keeps to its own schedule, so slow maintenance never holds it up. A run that
+/// takes too long stops before the next one starts.
+#[rpc::cron("* * * * *")]
+#[rpc::job(retries = 0, timeout = 50s)]
+pub(crate) async fn watch_reward_escrows(cx: &rpc::JobCx) -> rpc::Result<()> {
+	match cx.state::<BackendHandle>() {
+		Some(backend) => run_escrow_watch_sweep(cx.db(), backend).await,
+		None => Ok(()),
+	}
 }
 
 /// Links `#[rpc::cron]` inventory registrations onto the host process.
 pub fn link_jobs() {
 	let _ = verily_maintenance_cron;
+	let _ = watch_reward_escrows;
 	let _ = line_up_recordings;
+	let _ = start_recheck;
+	let _ = recheck_recordings;
+	let _ = start_payouts;
+	let _ = send_payouts;
+	let _ = expire_requests;
 	let _ = crate::events::send_events;
 }
 
@@ -1388,6 +1768,7 @@ pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 		.workers(WORKERS)
 		.queue(crate::events::QUEUE, crate::events::CONCURRENCY)
 		.queue(RECORDINGS, RECORDINGS_AT_ONCE)
+		.queue(PAYOUTS, PAYOUT_PASSES)
 		.state(backend)
 		.start()
 }
@@ -1396,23 +1777,31 @@ pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 mod tests {
 
 	use super::*;
+	use crate::schema::NewAppeal;
 	use crate::schema::NewAttempt;
 	use crate::schema::NewEvidence;
+	use crate::schema::NewEvidenceDecision;
 	use crate::schema::NewEvidenceVerificationJobRow;
 
 	#[test]
 	fn a_proof_too_large_for_the_hosts_tmp_is_not_copied_there() {
-		let refused = TempMediaFile::write(&vec![0; MAX_REPLAY_BYTES + 1], "video/mp4").err();
+		static SLOT: Semaphore = Semaphore::const_new(1);
+		let slot = SLOT.try_acquire().unwrap();
+		let refused = TempMediaFile::write(&vec![0; MAX_REPLAY_BYTES + 1], "video/mp4", slot).err();
 		assert_eq!(
 			refused.map(|error| error.kind()),
 			Some(std::io::ErrorKind::FileTooLarge)
 		);
 
-		let copy = TempMediaFile::write(b"clip", "video/mp4").unwrap();
+		// The refused proof gave its slot back. The copy keeps it until it's gone.
+		let slot = SLOT.try_acquire().unwrap();
+		let copy = TempMediaFile::write(b"clip", "video/mp4", slot).unwrap();
 		let path = copy.path().to_owned();
 		assert_eq!(std::fs::read(&path).unwrap(), b"clip");
+		assert_eq!(SLOT.available_permits(), 0);
 		drop(copy);
 		assert!(!path.exists());
+		assert_eq!(SLOT.available_permits(), 1);
 	}
 
 	#[tokio::test]
@@ -1473,23 +1862,41 @@ mod tests {
 		);
 	}
 
-	/// However many recordings wait, a worker still finds the work behind them.
-	#[tokio::test]
-	async fn a_long_wait_never_makes_a_long_line() {
-		let db = leptoskit_db::testing::sqlite()
-			.await
-			.system("line up recordings");
+	async fn seeded(
+		why: &'static str,
+	) -> (Db, BackendHandle, ActionRow, Id<leptoskit_auth::Account>) {
+		let db = leptoskit_db::testing::sqlite().await.system(why);
 		let rewards = crate::rewards::mount_development().unwrap();
 		crate::seed_development(&db, &rewards).await.unwrap();
+		let backend = BackendHandle::new(crate::serve::Backend::for_test(
+			std::sync::Arc::new(rewards),
+			std::sync::Arc::new(verily_verification::Verification::closed().unwrap()),
+			None,
+			None,
+		));
 		let email = leptoskit_db::Email::parse("ada@example.com").unwrap();
-		let action = ActionRow::query().first(&db).await.unwrap().unwrap();
-		let attempt = NewAttempt {
+		let person = leptoskit_auth::ensure_verified_email_account(&db, &email)
+			.await
+			.unwrap();
+		let action = ActionRow::query()
+			.filter(|row| row.action_key.eq("seed-hyde-park-squats"))
+			.one(&db)
+			.await
+			.unwrap();
+		(db, backend, action, person)
+	}
+
+	async fn sent(
+		db: &Db,
+		action: &ActionRow,
+		person: Id<leptoskit_auth::Account>,
+		period: &str,
+	) -> Attempt {
+		NewAttempt {
 			action_id: action.id,
-			participant_id: leptoskit_auth::ensure_verified_email_account(&db, &email)
-				.await
-				.unwrap(),
-			period_key: "once".into(),
-			idempotency_key: "one".into(),
+			participant_id: person,
+			period_key: period.into(),
+			idempotency_key: period.into(),
 			status: "verifying".into(),
 			verification_score: None,
 			rejection_code: None,
@@ -1497,54 +1904,319 @@ mod tests {
 			submitted_at: None,
 			verified_at: None,
 		}
-		.insert(&db)
+		.insert(db)
+		.await
+		.unwrap()
+	}
+
+	async fn queued(
+		db: &Db,
+		attempt: &Attempt,
+		requirement: &str,
+		tries: i64,
+	) -> EvidenceVerificationJobRow {
+		let evidence = NewEvidence {
+			attempt_id: attempt.id,
+			requirement_key: requirement.into(),
+			kind: "video".into(),
+			storage_path: None,
+			storage_version_id: None,
+			mime_type: None,
+			sha256_digest: None,
+			byte_length: None,
+			provenance_level: "basic".into(),
+			capture_manifest: None,
+			capture_signature: None,
+			capture_public_key: None,
+			capture_key_id: None,
+			capture_key_storage: None,
+			measurement: None,
+			captured_at: Utc::now(),
+		}
+		.insert(db)
 		.await
 		.unwrap();
-		for index in 0..20 {
-			let evidence = NewEvidence {
-				attempt_id: attempt.id,
-				requirement_key: format!("proof-{index}"),
-				kind: "video".into(),
-				storage_path: None,
-				storage_version_id: None,
-				mime_type: None,
-				sha256_digest: None,
-				byte_length: None,
-				provenance_level: "basic".into(),
-				capture_manifest: None,
-				capture_signature: None,
-				capture_public_key: None,
-				capture_key_id: None,
-				capture_key_storage: None,
-				measurement: None,
-				captured_at: Utc::now(),
-			}
-			.insert(&db)
-			.await
-			.unwrap();
-			NewEvidenceVerificationJobRow {
-				attempt_id: attempt.id,
-				evidence_id: evidence.id,
-				status: "queued".into(),
-				// The first one failed before, so the sweep tries it again.
-				attempt_count: i64::from(index == 0),
-				last_error_code: None,
-			}
-			.insert(&db)
-			.await
-			.unwrap();
+		NewEvidenceVerificationJobRow {
+			attempt_id: attempt.id,
+			evidence_id: evidence.id,
+			status: "queued".into(),
+			attempt_count: tries,
+			last_error_code: None,
 		}
-		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "line".into(), 1);
-		let line = async || {
-			line_up_recordings(&cx).await.unwrap();
-			rpc::server::jobs::JobRow::query()
-				.filter(|row| row.name.eq("check_recording"))
-				.all(&db)
+		.insert(db)
+		.await
+		.unwrap()
+	}
+
+	/// A stored photo for `requirement`, whose bytes are on this disk.
+	async fn stored(
+		db: &Db,
+		backend: &BackendHandle,
+		attempt: &Attempt,
+		requirement: &str,
+	) -> Id<Evidence> {
+		let job = queued(db, attempt, requirement, 0).await;
+		let verily_verification::storage::EvidenceStore::Local(local) = &*backend.0.evidence_store
+		else {
+			panic!("the test keeps proof on this disk");
+		};
+		let path = format!("action-evidence/{}/{requirement}.jpg", attempt.id);
+		let (version, _) = local.put_bytes(&path, "image/jpeg", b"photo").unwrap();
+		Evidence::update()
+			.filter(|row| row.id.eq(job.evidence_id))
+			.set(|row| row.storage_path, Some(path))
+			.set(|row| row.storage_version_id, Some(version))
+			.run(db)
+			.await
+			.unwrap();
+		job.evidence_id
+	}
+
+	async fn is_stored(db: &Db, id: Id<Evidence>) -> bool {
+		let evidence = Evidence::get(db, id).await.unwrap();
+		assert_eq!(
+			evidence.storage_path.is_some(),
+			evidence.storage_version_id.is_some()
+		);
+		evidence.storage_path.is_some()
+	}
+
+	/// Proof that waits for a person may be old, and there may be a lot of it.
+	#[tokio::test]
+	async fn old_proof_that_is_still_needed_never_keeps_newer_proof() {
+		let (db, backend, action, person) = seeded("evidence retention").await;
+		let mut waiting = sent(&db, &action, person, "waiting").await;
+		waiting.status = "pending_review".into();
+		waiting.save(&db).await.unwrap();
+		let mut kept = Vec::new();
+		for index in 0..RETENTION_PAGE {
+			kept.push(stored(&db, &backend, &waiting, &format!("kept-{index}")).await);
+		}
+		// Proof that never had a file, such as a check-in, is no reason to stop
+		// either.
+		queued(&db, &waiting, "check-in", 0).await;
+		let mut decided = sent(&db, &action, person, "decided").await;
+		decided.status = "verified".into();
+		decided.save(&db).await.unwrap();
+		let photo = stored(&db, &backend, &decided, "photo").await;
+
+		let sweep = async |days| {
+			run_evidence_retention_sweep_at(&db, &backend, Utc::now() + Duration::days(days))
 				.await
 				.unwrap()
 		};
+		assert_eq!(sweep(6).await, 0);
+		assert_eq!(sweep(8).await, 1);
+		assert!(!is_stored(&db, photo).await);
+		assert!(is_stored(&db, kept[0]).await);
+
+		waiting.status = "rejected".into();
+		waiting.save(&db).await.unwrap();
+		assert_eq!(sweep(8).await, kept.len());
+		assert_eq!(sweep(8).await, 0);
+	}
+
+	/// Nobody is made to do it again while they can still finish, which they can
+	/// after the action has ended too. But a photo isn't kept for good for an
+	/// attempt that was given up.
+	#[tokio::test]
+	async fn an_unfinished_attempt_keeps_its_photo_for_a_month() {
+		let (db, backend, mut action, person) = seeded("abandoned attempts").await;
+		let mut attempt = sent(&db, &action, person, "once").await;
+		attempt.status = "collecting_evidence".into();
+		attempt.save(&db).await.unwrap();
+		let first = stored(&db, &backend, &attempt, "first").await;
+		let sweep = async |days| {
+			run_evidence_retention_sweep_at(&db, &backend, Utc::now() + Duration::days(days))
+				.await
+				.unwrap()
+		};
+		assert_eq!(sweep(29).await, 0);
+		assert_eq!(sweep(31).await, 1);
+		assert!(!is_stored(&db, first).await);
+
+		let second = stored(&db, &backend, &attempt, "second").await;
+		action.status = "completed".into();
+		action.closes_at = Some(Utc::now());
+		action.save(&db).await.unwrap();
+		assert_eq!(sweep(29).await, 0);
+		assert_eq!(sweep(31).await, 1);
+		assert!(!is_stored(&db, second).await);
+	}
+
+	/// A reviewer may take longer than a week. Whoever is refused then still gets
+	/// a week to appeal, and the appeal a month for its answer.
+	#[tokio::test]
+	async fn a_refusal_keeps_the_proof_while_it_can_be_appealed() {
+		let (db, backend, action, person) = seeded("late refusals").await;
+		let start = Utc::now();
+		let mut attempt = sent(&db, &action, person, "once").await;
+		attempt.status = "rejected".into();
+		attempt.submitted_at = Some(start - Duration::days(60));
+		attempt.save(&db).await.unwrap();
+		let mut proof = Vec::new();
+		for key in ["first", "second"] {
+			let id = stored(&db, &backend, &attempt, key).await;
+			Evidence::update()
+				.filter(|row| row.id.eq(id))
+				.set(|row| row.submitted_at, start - Duration::days(60))
+				.run(&db)
+				.await
+				.unwrap();
+			proof.push(id);
+		}
+		// The refusal is of today, for the second proof only.
+		NewEvidenceDecision {
+			evidence_id: proof[1],
+			status: "rejected".into(),
+			verifier_type: "human-review".into(),
+			reason_code: "manual_review_rejected".into(),
+			summary: "The river isn't in it.".into(),
+			reviewed_by: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		let sweep = async |days| {
+			run_evidence_retention_sweep_at(&db, &backend, start + Duration::days(days))
+				.await
+				.unwrap()
+		};
+		assert_eq!(sweep(0).await, 0);
+		assert_eq!(sweep(6).await, 0);
+		let mut appeal = NewAppeal {
+			attempt_id: attempt.id,
+			participant_id: person,
+			reason: "It is behind the boat.".into(),
+			status: "open".into(),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		assert_eq!(sweep(29).await, 0);
+		assert!(is_stored(&db, proof[0]).await);
+		appeal.status = "upheld".into();
+		appeal.save(&db).await.unwrap();
+		assert_eq!(sweep(1).await, 2);
+
+		// Without an appeal, it goes a week after the refusal.
+		appeal.delete(&db).await.unwrap();
+		let late = stored(&db, &backend, &attempt, "third").await;
+		assert_eq!(sweep(7).await, 0);
+		assert_eq!(sweep(8).await, 1);
+		assert!(!is_stored(&db, late).await);
+	}
+
+	/// During an outage every try fails, and each one may take its time.
+	#[tokio::test]
+	async fn a_storage_outage_ends_the_sweep_too() {
+		let (db, backend, action, person) = seeded("storage outage").await;
+		let mut attempt = sent(&db, &action, person, "once").await;
+		attempt.status = "verified".into();
+		attempt.save(&db).await.unwrap();
+		for index in 0..PURGED_AT_ONCE {
+			let job = queued(&db, &attempt, &format!("refused-{index}"), 0).await;
+			Evidence::update()
+				.filter(|row| row.id.eq(job.evidence_id))
+				.set(|row| row.storage_path, Some("../refused".into()))
+				.set(|row| row.storage_version_id, Some("1".into()))
+				.run(&db)
+				.await
+				.unwrap();
+		}
+		let mut unfinished = sent(&db, &action, person, "unfinished").await;
+		unfinished.status = "collecting_evidence".into();
+		unfinished.save(&db).await.unwrap();
+		let next = stored(&db, &backend, &unfinished, "next").await;
+		let later = Utc::now() + Duration::days(31);
+		let purged = run_evidence_retention_sweep_at(&db, &backend, later).await;
+		assert_eq!(purged.unwrap(), 0);
+		assert!(is_stored(&db, next).await);
+		// Nobody is asked for proof again whose file is still there.
+		let next = Evidence::get(&db, next).await.unwrap();
+		assert!(!next.is_set_aside());
+	}
+
+	/// Lines up what waits and returns the whole line, finished ones too.
+	async fn line(db: &Db) -> Vec<JobRow> {
+		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "line".into(), 1);
+		line_up_recordings(&cx).await.unwrap();
+		JobRow::query()
+			.filter(|row| row.name.eq(CheckRecording::NAME))
+			.all(db)
+			.await
+			.unwrap()
+	}
+
+	/// Forty ticks, and then as many again while what they started runs.
+	/// Returns how many jobs named `name` there are after each.
+	async fn ticks(
+		cx: &rpc::JobCx,
+		name: &str,
+		tick: impl AsyncFn(&rpc::JobCx) -> rpc::Result<()>,
+	) -> [u64; 2] {
+		let db = cx.db().system("start work on a clock in a test");
+		let mut counts = [0; 2];
+		for count in &mut counts {
+			for _ in 0..40 {
+				tick(cx).await.unwrap();
+			}
+			*count = JobRow::query()
+				.filter(|row| row.name.eq(name))
+				.count(&db)
+				.await
+				.unwrap();
+			become_all(&db, name, "running").await;
+		}
+		counts
+	}
+
+	async fn become_all(db: &Db, name: &str, state: &str) {
+		let update = format!("UPDATE rpc_jobs SET state = '{state}' WHERE name = '{name}'");
+		let update = Statement::new(update, Vec::<Value>::new());
+		assert_ne!(db.execute(update).await.unwrap(), 0);
+	}
+
+	/// A server that hangs holds every place for hours. What the clock starts
+	/// meanwhile must not become a line of its own.
+	#[tokio::test]
+	async fn work_on_a_clock_never_piles_up_behind_a_server_that_hangs() {
+		let (db, ..) = seeded("work on a clock").await;
+		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "tick".into(), 1);
+		for _ in 0..RECORDINGS_AT_ONCE {
+			let job_id = Id::new();
+			cx.enqueue(CheckRecording { job_id }).await.unwrap();
+		}
+		become_all(&db, CheckRecording::NAME, "running").await;
+		let recheck = RecheckRecordings::NAME;
+		assert_eq!(ticks(&cx, recheck, start_recheck).await, [1, 1]);
+		// The next one starts once it has ended, however it did.
+		for (count, state) in (2..).zip(["done", "failed"]) {
+			become_all(&db, recheck, state).await;
+			assert_eq!(ticks(&cx, recheck, start_recheck).await, [count; 2]);
+		}
+		// The second pass over the payouts takes over from the first.
+		let payouts = SendPayouts::NAME;
+		assert_eq!(ticks(&cx, payouts, start_payouts).await, [1, 2]);
+	}
+
+	/// However many recordings wait, a worker still finds the work behind them.
+	#[tokio::test]
+	async fn a_long_wait_never_makes_a_long_line() {
+		let (db, _, action, person) = seeded("line up recordings").await;
+		let attempt = sent(&db, &action, person, "once").await;
+		for index in 0..20 {
+			// The first one failed before, so the sweep tries it again.
+			queued(
+				&db,
+				&attempt,
+				&format!("proof-{index}"),
+				i64::from(index == 0),
+			)
+			.await;
+		}
 		for _ in 0..2 {
-			let line = line().await;
+			let line = line(&db).await;
 			assert_eq!(line.len(), 16);
 			assert!(line.iter().all(|row| row.priority == RECORDING_PRIORITY));
 		}
@@ -1558,10 +2230,83 @@ mod tests {
 			.unwrap();
 		EvidenceVerificationJobRow::update()
 			.filter(|row| row.id.eq(first.id))
-			.set(|row| row.status, "completed")
+			.set(|row| row.status, "running")
 			.run(&db)
 			.await
 			.unwrap();
-		assert_eq!(line().await.len(), 17, "the next one takes its place");
+		assert_eq!(
+			line(&db).await.len(),
+			16,
+			"one being checked keeps its place"
+		);
+		let done = JobRow::query()
+			.filter(|row| row.key.eq(format!("check-recording:{}", first.id)))
+			.one(&db)
+			.await
+			.unwrap();
+		rpc::server::jobs::cancel(&db, done.id).await.unwrap();
+		assert_eq!(line(&db).await.len(), 17, "the next one takes its place");
+		assert_eq!(line(&db).await.len(), 17);
+	}
+
+	/// Attempts that only wait for the sweep don't hide one that was just sent.
+	#[tokio::test]
+	async fn a_new_recording_is_lined_up_behind_any_number_of_old_attempts() {
+		let (db, _, action, person) = seeded("line up behind old attempts").await;
+		for index in 0..201 {
+			sent(&db, &action, person, &format!("old-{index}")).await;
+		}
+		let attempt = sent(&db, &action, person, "new").await;
+		queued(&db, &attempt, "proof", 0).await;
+		assert_eq!(line(&db).await.len(), 1);
+	}
+
+	/// The person who sent it doesn't wait for the next sweep.
+	#[tokio::test]
+	async fn a_check_that_a_reviewer_overtook_settles_the_attempt() {
+		let (db, backend, action, person) = seeded("settle an overtaken check").await;
+		let attempt = sent(&db, &action, person, "once").await;
+		let requirement = verily_rewards::store::requirements(&action).unwrap()[0].id;
+		let job = queued(&db, &attempt, &requirement.to_string(), 0).await;
+		let email = leptoskit_db::Email::parse("grace@example.com").unwrap();
+		let reviewer = leptoskit_auth::ensure_verified_email_account(&db, &email)
+			.await
+			.unwrap();
+		NewEvidenceDecision {
+			evidence_id: job.evidence_id,
+			status: "rejected".into(),
+			verifier_type: "human-review".into(),
+			reason_code: "manual_review_rejected".into(),
+			summary: "Rejected".into(),
+			reviewed_by: Some(reviewer),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		assert!(check_recording_once(&db, &backend, job).await.unwrap());
+		let attempt = Attempt::get(&db, attempt.id).await.unwrap();
+		assert_eq!(attempt.status, "rejected");
+	}
+
+	/// A recording that nothing can check goes to a person at once.
+	#[tokio::test]
+	async fn a_check_that_can_never_run_hands_the_attempt_to_a_person() {
+		let (db, backend, action, person) = seeded("settle an impossible check").await;
+		let attempt = sent(&db, &action, person, "once").await;
+		let requirement = verily_rewards::store::requirements(&action).unwrap()[0].id;
+		let sent = queued(&db, &attempt, &requirement.to_string(), 0).await;
+		EvidenceVerificationJobRow::update()
+			.filter(|row| row.id.eq(sent.id))
+			.set(|row| row.status, "failed")
+			.run(&db)
+			.await
+			.unwrap();
+		let job = queued(&db, &attempt, "not-in-this-action", 0).await;
+		let id = job.id;
+		assert!(!check_recording_once(&db, &backend, job).await.unwrap());
+		let job = EvidenceVerificationJobRow::get(&db, id).await.unwrap();
+		assert_eq!(job.status, "failed");
+		let attempt = Attempt::get(&db, attempt.id).await.unwrap();
+		assert_eq!(attempt.status, "pending_review");
 	}
 }

@@ -21,6 +21,8 @@ use url::form_urlencoded::Serializer;
 use verily_backend::ActionRow;
 use verily_backend::Options;
 use verily_backend::schema::NewAccountClosureRow;
+use verily_backend::schema::NewAppeal;
+use verily_backend::schema::NewAppealResolutionRow;
 use verily_backend::schema::NewAttempt;
 use verily_backend::schema::NewModerationCaseRow;
 
@@ -313,7 +315,7 @@ async fn seed_private_attempt(app: &App, owner: Id<Account>) -> ActionRow {
 		.one(&db)
 		.await
 		.unwrap();
-	NewAttempt {
+	let attempt = NewAttempt {
 		action_id: action.id,
 		participant_id: owner,
 		period_key: "once".into(),
@@ -328,7 +330,49 @@ async fn seed_private_attempt(app: &App, owner: Id<Account>) -> ActionRow {
 	.insert(&db)
 	.await
 	.unwrap();
+	let appeal = NewAppeal {
+		attempt_id: attempt.id,
+		participant_id: owner,
+		reason: "private appeal".into(),
+		status: "upheld".into(),
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+	NewAppealResolutionRow {
+		appeal_id: appeal.id,
+		resolved_by: owner,
+		decision: "upheld".into(),
+		note: "private answer".into(),
+	}
+	.insert(&db)
+	.await
+	.unwrap();
 	action
+}
+
+/// The app shows people the answer to their appeal, in Me and on the action's
+/// page. Someone else wrote it, so an agent isn't given it from either.
+#[tokio::test]
+async fn an_agent_is_not_given_the_answer_to_an_appeal() {
+	let app = App::start(&config()).await;
+	let client = app.register(Some(BOTH)).await;
+	let ada = app.sign_in("ada@example.com").await;
+	let token = app
+		.token(&ada, &client, Some(BOTH), PROGRESS, RESOURCE)
+		.await;
+	let idp = app.host.idp.as_ref().unwrap();
+	let grant = idp.verify_access_token_for(&token, RESOURCE).await;
+	let owner = grant.unwrap().unwrap().account.unwrap();
+	let action = seed_private_attempt(&app, owner).await.id.to_string();
+	for (tool, arguments) in [
+		(DETAILS, json!({"action_id":action})),
+		(STATUSES, json!({})),
+	] {
+		let told = app.call(&token, tool, arguments).await.to_string();
+		assert!(told.contains(&action), "{told}");
+		assert!(!told.contains("private"), "{told}");
+	}
 }
 
 #[tokio::test]
@@ -563,4 +607,83 @@ async fn unsafe_auth_or_a_missing_provider_refuses_to_start() {
 		start(&missing),
 		Err(verily_backend::StartError::Idp(_))
 	));
+}
+
+/// The page that a browser gets for any address is no answer to an App.
+#[tokio::test]
+async fn an_app_that_gets_a_path_or_a_method_wrong_never_gets_the_page() {
+	let app = App::start(&config()).await;
+	let send = |method: &str, path: &str| {
+		Request::builder()
+			.method(method)
+			.uri(path)
+			.body(Body::empty())
+			.unwrap()
+	};
+	for path in [
+		"/api/v1/",
+		"/api/v1/action",
+		"/api/v1/actions/",
+		"/api/v1/actions/1/stop",
+		"/api/v1/confirmations.json",
+	] {
+		for method in ["GET", "POST", "DELETE"] {
+			assert_eq!(
+				app.json(send(method, path), StatusCode::NOT_FOUND).await,
+				json!({"error": "unknown_path", "message": "The API has no such path."}),
+				"{method} {path}"
+			);
+		}
+	}
+	for (method, path, allowed) in [
+		("DELETE", "/api/v1/actions", "GET,HEAD,POST"),
+		("POST", "/api/v1/actions/1", "GET,HEAD"),
+		("GET", "/api/v1/actions/1/publish", "POST"),
+		("GET", "/api/v1/actions/1/pause", "POST"),
+		("GET", "/api/v1/confirmations", "POST"),
+		("GET", "/api/v1/links/exchange", "POST"),
+		("GET", "/api/v1/verification-requests", "POST"),
+		("GET", "/api/v1/verification-requests/1/receipt", "POST"),
+	] {
+		let refused = StatusCode::METHOD_NOT_ALLOWED;
+		let response = app.send(send(method, path), refused).await;
+		assert_eq!(response.headers()[header::ALLOW], allowed, "{path}");
+		assert_eq!(
+			app.json(send(method, path), refused).await,
+			json!({
+				"error": "method_not_allowed",
+				"message": "This path takes the methods in the Allow header.",
+			})
+		);
+	}
+
+	// Nothing else changes.
+	for (method, path, status, kind) in [
+		(
+			"GET",
+			"/api/v1/health",
+			200,
+			Some("text/plain; charset=utf-8"),
+		),
+		("POST", "/api/v1/health", 405, None),
+		(
+			"GET",
+			"/.well-known/jwks.json",
+			200,
+			Some("application/json"),
+		),
+		("POST", "/.well-known/jwks.json", 405, None),
+		(
+			"GET",
+			"/api/v2/actions",
+			200,
+			Some("text/html; charset=utf-8"),
+		),
+		("GET", "/apps", 200, Some("text/html; charset=utf-8")),
+	] {
+		let status = StatusCode::from_u16(status).unwrap();
+		let response = app.send(send(method, path), status).await;
+		let found = response.headers().get(header::CONTENT_TYPE);
+		assert_eq!(found.map(|kind| kind.to_str().unwrap()), kind, "{path}");
+	}
 }

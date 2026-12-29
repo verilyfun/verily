@@ -2,7 +2,7 @@
 
 The Rust workspace replaces the Flutter app and Serverpod backend. The browser
 and native hosts share the `verily_app` Wasm guest. The workspace pins the
-published LeptosKit and `solana_kit_leptoskit` crates to `0.5.1` and
+published LeptosKit and `solana_kit_leptoskit` crates to `0.5.2` and
 [`mediapipe_core` to `0.3.0`](https://crates.io/crates/mediapipe_core/0.3.0).
 The Pina escrow program stays in a separate workspace under `programs/`.
 

@@ -23,6 +23,8 @@ pub const INK: Theme = Theme {
 		ink: hex(0x34_28_3F),
 		paper: hex(0xFF_FA_F0),
 		muted_ink: hex(0x73_66_78),
+		// Vermilion is never an error, so a mistake is ink and words.
+		error: INK_TONE.light,
 		marker: hex(0xF6_E8_AF),
 		accent: hex(0xD1_3F_22),
 		active: INK_TONE.light,
@@ -32,6 +34,7 @@ pub const INK: Theme = Theme {
 		ink: hex(0xFF_FA_F0),
 		paper: hex(0x29_23_31),
 		muted_ink: hex(0xB9_AC_BF),
+		error: INK_TONE.dark,
 		marker: hex(0x3B_32_20),
 		accent: hex(0xF2_85_6A),
 		active: INK_TONE.dark,
@@ -67,6 +70,24 @@ pub const APP: Theme = Theme {
 	roughness: 1.0,
 };
 
+const LIGHT_LAND: [Rgba; 2] = [hex(0x9C_C9_A0), hex(0x8E_C3_E4)];
+
+const DARK_LAND: [Rgba; 2] = [hex(0x3F_8A_5E), hex(0x3A_7F_B0)];
+
+/// The pen for a map, whose parks are green and whose water is blue in both
+/// appearances. The two are only ever tints under the streets.
+pub const MAP: Theme = Theme {
+	light: Palette {
+		washes: &LIGHT_LAND,
+		..APP.light
+	},
+	dark: Palette {
+		washes: &DARK_LAND,
+		..APP.dark
+	},
+	..APP
+};
+
 /// Plum ink, or paper on night: text and outlines.
 pub const INK_TONE: Tone = Tone {
 	light: hex(0x34_28_3F),
@@ -76,6 +97,12 @@ pub const INK_TONE: Tone = Tone {
 pub const PAPER: Tone = Tone {
 	light: hex(0xFF_FA_F0),
 	dark: hex(0x29_23_31),
+};
+/// The land on a map: one step up from the page, so its edge shows without a
+/// line.
+pub const LAND: Tone = Tone {
+	light: hex(0xF7_EF_DF),
+	dark: hex(0x39_2F_43),
 };
 /// Secondary text: muted ink, or muted paper on night.
 pub const MUTED_INK: Tone = Tone {

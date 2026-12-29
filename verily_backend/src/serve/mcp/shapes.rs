@@ -4,11 +4,13 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+use verily_api::ActionAvailability;
 use verily_api::AgentChange;
 use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
 use verily_api::DraftInput;
 use verily_api::ProofKind;
+use verily_api::WinLimit;
 use verily_verification::model_input;
 
 use super::refusals::require_terms;
@@ -117,7 +119,12 @@ pub(super) struct OpenAction {
 	pub radius_meters: i64,
 	pub proof_kinds: Vec<ProofKind>,
 	pub reward: Option<String>,
+	/// Zero when the reward is used up: completing the action pays nothing.
 	pub payouts_remaining: Option<i64>,
+	/// How often the person has won this reward, and the most one person can.
+	/// Once both are the same, completing the action pays them nothing. Null
+	/// without a reward, or when you may not read their progress.
+	pub win_limit: Option<WinLimit>,
 	pub closes_at: Option<String>,
 }
 
@@ -149,14 +156,44 @@ pub(super) struct MyAction {
 	pub rewarded: bool,
 }
 
+/// Where an action stands. People can start it only while it is `live`.
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ActionState {
 	Draft,
 	/// The person has to fund its reward before it can be published.
 	DraftNeedsFunding,
+	/// Published, but its opening date is still ahead.
+	NotYetOpen,
+	/// Published and open. If an App confirms it, that App can still be off.
 	Live,
 	Paused,
+	/// Its closing date has passed. It can't open again.
+	Closed,
+	/// It has every verified completion it takes. It can't open again.
+	Full,
+	Completed,
+	/// Verily has hidden it for safety, during a review or for good. Only this
+	/// person can see it, and its page in Verily tells them why.
+	Held,
+}
+
+impl ActionState {
+	/// `needs_funding` only matters for a draft.
+	pub const fn of(availability: ActionAvailability, needs_funding: bool) -> Self {
+		match availability {
+			ActionAvailability::Draft if needs_funding => Self::DraftNeedsFunding,
+			ActionAvailability::Draft => Self::Draft,
+			ActionAvailability::NotYetOpen => Self::NotYetOpen,
+			// `get_my_action` doesn't look at the App, so the list can't differ from it.
+			ActionAvailability::Open | ActionAvailability::AppUnavailable => Self::Live,
+			ActionAvailability::Paused => Self::Paused,
+			ActionAvailability::Closed => Self::Closed,
+			ActionAvailability::Full => Self::Full,
+			ActionAvailability::Completed => Self::Completed,
+			ActionAvailability::Held => Self::Held,
+		}
+	}
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -165,7 +202,7 @@ pub(super) struct MyActionDetail {
 	pub url: String,
 	/// Send this back beside the draft when you propose an edit.
 	pub revision: i64,
-	pub status: String,
+	pub state: ActionState,
 	pub verified_completions: i64,
 	pub draft: DraftInput,
 }

@@ -33,8 +33,10 @@ use leptoskit_skribble::SkribblePage;
 use crate::Navigation;
 use crate::Route;
 use crate::chrome;
+use crate::handoff;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::routes::r::request::valid_id;
 use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
@@ -73,21 +75,61 @@ pub(crate) fn page(navigation: &Navigation) -> Element {
 /// While the session query answers, announce the wait on the same paper.
 pub(crate) fn checking() -> Element {
 	let l10n = use_l10n();
+	paper(
+		View()
+			.class("flex flex-col items-center gap-4 pt-12 md:pt-24")
+			.role(Role::Status)
+			.child(verily_ink::lockup(48.0, Some(l10n.app_title())))
+			.child(chrome::Muted(l10n.sign_in_checking())),
+	)
+}
+
+/// Whether a failed session query leaves open who is signed in, such as when
+/// the server can't be reached or answers 502. The other codes say that nobody
+/// is, or that this build can't sign anyone in.
+pub(crate) fn is_unanswered(error: &ErrorResponse) -> bool {
+	!matches!(
+		error.error.as_str(),
+		"config" | "unsupported" | "signed_out" | "disabled" | "locked"
+	)
+}
+
+/// The session query failed, so nobody knows who this is. The device keeps
+/// its sign-in, and asking again is all it takes.
+pub(crate) fn unreachable(on_retry: impl Fn() + Send + Sync + 'static) -> Element {
+	let l10n = use_l10n();
+	paper(
+		View()
+			.class("w-full max-w-sm self-center flex flex-col gap-6 pt-12 md:pt-24")
+			.child(
+				View()
+					.class("items-center")
+					.child(verily_ink::lockup(48.0, Some(l10n.app_title()))),
+			)
+			.child(
+				View()
+					.class("flex flex-col gap-2")
+					.role(Role::Alert)
+					.child(chrome::Title(l10n.sign_in_unreachable_title()))
+					.child(chrome::Body(l10n.sign_in_unreachable_body())),
+			)
+			.child(
+				chrome::Primary::builder()
+					.label(l10n.dialog_retry())
+					.on_press(on_retry)
+					.build(),
+			),
+	)
+}
+
+fn paper(content: Element) -> Element {
 	SkribblePage::builder()
 		.theme(theme::PEN)
 		.class("flex flex-col flex-1")
 		.children(
 			Fragment::new().with(
 				chrome::Page::builder()
-					.children(
-						Fragment::new().with(
-							View()
-								.class("flex flex-col items-center gap-4 pt-12 md:pt-24")
-								.role(Role::Status)
-								.child(verily_ink::lockup(48.0, Some(l10n.app_title())))
-								.child(chrome::Muted(l10n.sign_in_checking())),
-						),
-					)
+					.children(Fragment::new().with(content))
 					.build(),
 			),
 		)
@@ -194,17 +236,57 @@ fn code_action(label: &str, working: bool, on_press: impl Fn() + Send + Sync + '
 		.on_press(on_press)
 }
 
-// Only a local partner request can replace the ordinary provider destination.
+/// Where a provider sends the person back to: the page that asked them to
+/// sign in, when the page says so and its address holds nothing but ids of
+/// Verily's own. Every other page ends at Do.
 fn provider_return(route: Option<Route>) -> String {
 	use leptoskit_router::Routable as _;
-	match route {
-		Some(Route::Link(link)) if link == crate::Link::default() || link.request().is_some() => {
-			Route::Link(link).href().as_str().to_owned()
+	route
+		.filter(|route| match route {
+			Route::Link(link) => *link == crate::Link::default() || link.request().is_some(),
+			Route::VerifyRequest(request) => request.valid(),
+			Route::Action(page) => valid_id(&page.action),
+			Route::EditAction(page) => valid_id(&page.action),
+			Route::CopyAction(page) => valid_id(&page.action),
+			Route::AppDetail(page) => valid_id(&page.app),
+			Route::Create | Route::NewAction | Route::Me | Route::Appeals | Route::Apps => true,
+			_ => false,
+		})
+		.map_or_else(
+			|| "/do".to_owned(),
+			|route| route.href().as_str().to_owned(),
+		)
+}
+
+/// What the person wanted when the page asked who they are. They stay on that
+/// page, so it's also what they see next.
+fn purpose(route: &Route, l10n: &L10n) -> Option<&'static str> {
+	Some(match route {
+		Route::Action(_) | Route::Capture(_) => l10n.sign_in_title_do_action(),
+		Route::Create | Route::NewAction | Route::EditAction(_) | Route::CopyAction(_) => {
+			l10n.sign_in_title_create_action()
 		}
-		Some(Route::VerifyRequest(request)) if request.valid() => {
-			Route::VerifyRequest(request).href().as_str().to_owned()
-		}
-		_ => "/do".to_owned(),
+		Route::Me | Route::Appeals => l10n.sign_in_title_private_history(),
+		Route::Apps | Route::AppDetail(_) => l10n.sign_in_title_manage_apps(),
+		Route::VerifyRequest(_) => l10n.sign_in_title_answer_request(),
+		Route::Link(_) => l10n.sign_in_title_link_app(),
+		_ => return None,
+	})
+}
+
+/// The way to a shared link's page in the app, where the person is probably
+/// signed in already. Nobody knows yet who they are, so it says nothing about
+/// the page.
+fn in_app(route: &Route) -> Option<Element> {
+	let shared = match route {
+		Route::Action(page) => valid_id(&page.action),
+		Route::VerifyRequest(request) => request.valid(),
+		_ => false,
+	};
+	if shared {
+		handoff::offer_app(route)
+	} else {
+		None
 	}
 }
 
@@ -229,7 +311,9 @@ fn form(navigation: Option<&Navigation>) -> Element {
 	let current = step.get();
 	let (title, label, value, action) = match current {
 		Step::Email => (
-			l10n.sign_in_email_title(),
+			navigation
+				.and_then(|nav| purpose(&nav.current(), &l10n))
+				.unwrap_or(l10n.sign_in_email_title()),
 			l10n.sign_in_email_label(),
 			email,
 			l10n.sign_in_send_code(),
@@ -413,6 +497,9 @@ fn form(navigation: Option<&Navigation>) -> Element {
 					}
 				})
 		});
+	let in_app = navigation
+		.filter(|_| current == Step::Email)
+		.and_then(|nav| in_app(&nav.current()));
 	let google = leptoskit::auth::client::use_providers()
 		.data()
 		.and_then(|list| list.into_iter().find(|p| p.id == "google"));
@@ -453,6 +540,7 @@ fn form(navigation: Option<&Navigation>) -> Element {
 							.children(back)
 							.child(verily_ink::lockup(48.0, Some(l10n.app_title()))),
 					)
+					.children(in_app)
 					.child(chrome::Card(
 						317,
 						Fragment::new().with(form).with(google_button),
@@ -481,6 +569,8 @@ mod tests {
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
+	use crate::handoff::Device;
+	use crate::partner_test::went_to;
 
 	fn signed_out(
 		nav: Navigation,
@@ -527,6 +617,127 @@ mod tests {
 		}
 		let [a, b] = [a, b].map(luminance);
 		(a.max(b) + 0.05) / (a.min(b) + 0.05)
+	}
+
+	#[test]
+	fn the_page_says_what_signing_in_is_for() {
+		for (path, title) in [
+			("/do", "Sign in with email"),
+			("/settings", "Sign in with email"),
+			("/actions/river", "Sign in to do this action"),
+			("/capture/walk/photo", "Sign in to do this action"),
+			("/create", "Sign in to post an action"),
+			("/actions/new", "Sign in to post an action"),
+			("/actions/river/edit", "Sign in to post an action"),
+			("/actions/river/copy", "Sign in to post an action"),
+			("/me", "Sign in to see your proof and payouts"),
+			("/appeals", "Sign in to see your proof and payouts"),
+			("/apps", "Sign in to manage your Verily Apps"),
+			("/apps/hiker", "Sign in to manage your Verily Apps"),
+			("/r/request", "Sign in to answer this request"),
+			("/link", "Sign in to link this app"),
+		] {
+			let nav = Navigation::new(crate::initial_route(path));
+			let route = nav.current();
+			let ui = signed_out(nav.clone(), Step::Email, send_code());
+			ui.find(&Finder::text(title)).unwrap();
+			ui.find(&button("Email me a code")).unwrap();
+			assert_eq!(nav.current(), route, "{path}");
+			// The next step is about the code.
+			let ui = signed_out(nav, Step::Code, send_code());
+			ui.find(&Finder::text("Sign in to Verily")).unwrap();
+		}
+	}
+
+	const OPEN_APP: &str = "Open the Verily app";
+
+	#[test]
+	fn a_phones_browser_offers_the_app_above_the_form() {
+		let _browser = handoff::on(Device::Browser);
+		for (path, link) in [
+			("/actions/river", "verily://actions/river"),
+			("/r/req_99?return_to=//elsewhere.test", "verily://r/req_99"),
+		] {
+			let nav = Navigation::new(crate::initial_route(path));
+			let here = nav.current();
+			let mut ui = signed_out(nav.clone(), Step::Email, send_code());
+			ui.find(&Finder::text(
+				"Have the Verily app on this phone? Open this page there.",
+			))
+			.unwrap();
+			let way = ui.find(&button(OPEN_APP)).unwrap().frame;
+			let address = Finder::aria_role(Role::TextBox, "Email");
+			assert!(way.height >= 44.0);
+			assert!(way.y + way.height <= ui.find(&address).unwrap().frame.y);
+			ui.tap(&button(OPEN_APP)).unwrap();
+			assert_eq!(went_to().as_deref(), Some(link));
+
+			// Without the app they stay here, and the form is as it was.
+			assert_eq!(nav.current(), here);
+			ui.enter_text(&address, "reader@example.test").unwrap();
+			let send = ui.find(&button("Email me a code")).unwrap();
+			assert_eq!(send.props.enabled, Some(true));
+			// The form's own button stays the only filled one.
+			let way = ui.find(&button(OPEN_APP)).unwrap();
+			assert_ne!(way.props.background, send.props.background);
+		}
+	}
+
+	#[test]
+	fn only_a_link_that_opens_in_the_app_is_offered_there() {
+		let offered = |device, route: &Route, step, width| {
+			let _device = handoff::on(device);
+			let mut ui = signed_out(Navigation::new(route.clone()), step, send_code());
+			ui.resize(width, 900.0).unwrap();
+			ui.pump();
+			let submit = match step {
+				Step::Email => "Email me a code",
+				Step::Code | Step::SecondFactor => "Sign in",
+			};
+			ui.find(&button(submit)).unwrap();
+			ui.find(&button(OPEN_APP)).is_ok()
+		};
+		let shared = [
+			crate::initial_route("/actions/river"),
+			crate::initial_route("/r/req_99"),
+		];
+		for route in &shared {
+			assert!(offered(Device::Browser, route, Step::Email, 390.0));
+			assert!(!offered(Device::Browser, route, Step::Email, 1200.0));
+			assert!(!offered(Device::Browser, route, Step::Code, 390.0));
+			assert!(!offered(Device::Browser, route, Step::SecondFactor, 390.0));
+			assert!(!offered(Device::Phone, route, Step::Email, 390.0));
+			assert!(!offered(Device::Desktop, route, Step::Email, 390.0));
+		}
+		for path in [
+			"/do",
+			"/sign-in",
+			"/settings",
+			"/capture/walk/photo",
+			"/create",
+			"/actions/new",
+			"/actions/river/edit",
+			"/actions/river/copy",
+			"/me",
+			"/apps/hiker",
+			"/link",
+		] {
+			let route = crate::initial_route(path);
+			assert!(
+				!offered(Device::Browser, &route, Step::Email, 390.0),
+				"{path}"
+			);
+		}
+		for id in ["../outside", "id?next=x", "//elsewhere.test", ""] {
+			let action = crate::Action { action: id.into() };
+			let request = crate::VerifyRequest { request: id.into() };
+			for route in [action.into(), request.into()] {
+				assert!(
+					!offered(Device::Browser, &route, Step::Email, 390.0),
+					"{id}"
+				);
+			}
+		}
 	}
 
 	#[test]
@@ -797,6 +1008,34 @@ mod tests {
 				request: request.into(),
 			});
 			assert_eq!(provider_return(Some(nav.current())), "/do");
+		}
+	}
+
+	#[test]
+	fn provider_returns_to_the_page_that_asked_them_to_sign_in() {
+		for path in [
+			"/actions/0198a1b2-6c3d-7e4f-8a90-b1c2d3e4f506",
+			"/actions/new",
+			"/actions/river/edit",
+			"/actions/river/copy",
+			"/create",
+			"/me",
+			"/appeals",
+			"/apps",
+			"/apps/hiker",
+		] {
+			let there = format!("{path}?return_to=//elsewhere.test");
+			assert_eq!(provider_return(Some(crate::initial_route(&there))), path);
+		}
+		// A capture belongs to the phone that opened it.
+		for path in ["/capture/walk/photo", "/reviews", "/nowhere"] {
+			assert_eq!(provider_return(Some(crate::initial_route(path))), "/do");
+		}
+		for action in ["../outside", "id?next=x", "//elsewhere.test", ""] {
+			let page = crate::Action {
+				action: action.into(),
+			};
+			assert_eq!(provider_return(Some(page.into())), "/do");
 		}
 	}
 

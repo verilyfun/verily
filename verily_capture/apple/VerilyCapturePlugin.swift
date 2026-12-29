@@ -13,7 +13,7 @@ import UIKit
 @MainActor
 public final class VerilyCapturePlugin: NSObject, NativePlugin {
     public let name = "verily-capture"
-    public let methods: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12]
+    public let methods: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13]
 
     private struct StoredCapture {
         let file: CaptureFile
@@ -52,6 +52,8 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
             return try await handleUploadCapture(data)
         case 9:
             return try handleDeleteCapture(data)
+        case 13:
+            return try soundLevel(data)
         default:
             throw PluginError.unavailable
         }
@@ -98,6 +100,8 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw PluginError.permissionDenied }
         guard !closed, !Task.isCancelled else { throw PluginError.cancelled }
         guard camera == nil, audioRecorder == nil, viewer == nil else { throw PluginError.busy }
+        // The person may have left while the phone asked for the microphone.
+        guard UIApplication.shared.applicationState != .background else { throw PluginError.cancelled }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default)
         try session.setActive(true)
@@ -110,6 +114,7 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         ]
         let file = CaptureFile(url: url)
         let recorder = try AVAudioRecorder(url: file.url, settings: settings)
+        recorder.isMeteringEnabled = true
         guard recorder.record(forDuration: Double(seconds)) else { throw PluginError.native }
         audioRecorder = recorder
         audioFile = file
@@ -118,6 +123,16 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         // A phone locks itself when nobody touches it, and that ends the recording.
         UIApplication.shared.isIdleTimerDisabled = true
         return Data()
+    }
+
+    /// How many decibels the loudest moment is below the loudest one possible.
+    private func soundLevel(_ data: Data) throws -> Data {
+        guard data.isEmpty, let audioRecorder else { throw PluginError.invalidArgument }
+        audioRecorder.updateMeters()
+        let peak = audioRecorder.peakPower(forChannel: 0)
+        var out = Data()
+        appendU32(&out, peak.isFinite ? UInt32(max(0, min(160, -peak))) : 160)
+        return out
     }
 
     private func handleStopAudio(_ data: Data) async throws -> Data {
@@ -172,52 +187,6 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         audioObservers.removeAll()
         audioRecorder = nil
         audioFile = nil
-    }
-
-    private func handleMotionTrace(_ data: Data) async throws -> Data {
-        var offset = 0
-        let durationMs = max(500, min(30_000, Int(try readU32(data, &offset))))
-        guard offset == data.count else { throw PluginError.invalidArgument }
-        let motion = CMMotionManager()
-        guard motion.isDeviceMotionAvailable else { throw PluginError.unavailable }
-        motion.deviceMotionUpdateInterval = 0.02
-        // Spread the 1,000 real samples over the recording. At 50 Hz,
-        // taking only the first 1,000 ends the trace at 19.98 seconds.
-        let sampleLimit = 1_000
-        let durationUs = Int64(durationMs) * 1_000
-        let bucketUs = durationUs / Int64(sampleLimit)
-        var rows: [[Int64]] = []
-        var startTime: TimeInterval?
-        motion.startDeviceMotionUpdates(to: .main) { motionData, _ in
-            guard let motionData else { return }
-            let startedAt = startTime ?? {
-                startTime = motionData.timestamp
-                return motionData.timestamp
-            }()
-            let elapsedUs = max(0, Int64((motionData.timestamp - startedAt) * 1_000_000))
-            guard elapsedUs < durationUs else { return }
-            if rows.count < sampleLimit && (rows.isEmpty || elapsedUs / bucketUs > rows.last![0] / bucketUs) {
-                let rotation = motionData.rotationRate
-                let acceleration = motionData.userAcceleration
-                let gravity = motionData.gravity
-                rows.append([
-                    elapsedUs,
-                    Int64((rotation.x * 1_000_000).rounded()),
-                    Int64((rotation.y * 1_000_000).rounded()),
-                    Int64((rotation.z * 1_000_000).rounded()),
-                    Int64(((acceleration.x + gravity.x) * 9.80665 * 1_000_000).rounded()),
-                    Int64(((acceleration.y + gravity.y) * 9.80665 * 1_000_000).rounded()),
-                    Int64(((acceleration.z + gravity.z) * 9.80665 * 1_000_000).rounded())
-                ])
-            }
-        }
-        defer { motion.stopDeviceMotionUpdates() }
-        try await Task.sleep(nanoseconds: UInt64(durationMs) * 1_000_000)
-        let jsonObj: [String: Any] = ["version": 1, "samples": rows]
-        let jsonData = try JSONSerialization.data(withJSONObject: jsonObj)
-        var out = Data()
-        appendBytes(&out, jsonData)
-        return out
     }
 
     private func handleUploadCapture(_ data: Data) async throws -> Data {
@@ -280,6 +249,59 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         appendI64(&out, digest.count)
         appendBytes(&out, Data(mimeType.utf8))
         appendU32(&out, durationMs)
+        return out
+    }
+}
+
+extension VerilyCapturePlugin {
+    private func handleMotionTrace(_ data: Data) async throws -> Data {
+        var offset = 0
+        let durationMs = max(500, min(30_000, Int(try readU32(data, &offset))))
+        guard offset == data.count else { throw PluginError.invalidArgument }
+        let motion = CMMotionManager()
+        guard motion.isDeviceMotionAvailable else { throw PluginError.unavailable }
+        motion.deviceMotionUpdateInterval = 0.02
+        // Spread the 1,000 real samples over the recording. At 50 Hz,
+        // taking only the first 1,000 ends the trace at 19.98 seconds.
+        let sampleLimit = 1_000
+        let durationUs = Int64(durationMs) * 1_000
+        let bucketUs = durationUs / Int64(sampleLimit)
+        var rows: [[Int64]] = []
+        var startTime: TimeInterval?
+        motion.startDeviceMotionUpdates(to: .main) { motionData, _ in
+            guard let motionData else { return }
+            let startedAt = startTime ?? {
+                startTime = motionData.timestamp
+                return motionData.timestamp
+            }()
+            let elapsedUs = max(0, Int64((motionData.timestamp - startedAt) * 1_000_000))
+            guard elapsedUs < durationUs else { return }
+            if rows.count < sampleLimit && (rows.isEmpty || elapsedUs / bucketUs > rows.last![0] / bucketUs) {
+                let rotation = motionData.rotationRate
+                let acceleration = motionData.userAcceleration
+                let gravity = motionData.gravity
+                rows.append([
+                    elapsedUs,
+                    Int64((rotation.x * 1_000_000).rounded()),
+                    Int64((rotation.y * 1_000_000).rounded()),
+                    Int64((rotation.z * 1_000_000).rounded()),
+                    Int64(((acceleration.x + gravity.x) * 9.80665 * 1_000_000).rounded()),
+                    Int64(((acceleration.y + gravity.y) * 9.80665 * 1_000_000).rounded()),
+                    Int64(((acceleration.z + gravity.z) * 9.80665 * 1_000_000).rounded())
+                ])
+            }
+        }
+        // Holding still can outlast the time a phone waits before it locks itself.
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            motion.stopDeviceMotionUpdates()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        try await Task.sleep(nanoseconds: UInt64(durationMs) * 1_000_000)
+        let jsonObj: [String: Any] = ["version": 1, "samples": rows]
+        let jsonData = try JSONSerialization.data(withJSONObject: jsonObj)
+        var out = Data()
+        appendBytes(&out, jsonData)
         return out
     }
 }

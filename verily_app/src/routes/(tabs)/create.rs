@@ -1,23 +1,32 @@
 //! The creator's notebook, `/create`: drafts, live/paused actions, appeals,
 //! and partner Verily Apps.
 
+use std::collections::HashMap;
+
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
-use leptoskit::query::use_mutation;
+use leptoskit::reactive::UpdateUntracked;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::availability;
 use crate::chrome;
+use crate::editor::make_copy;
+use crate::editor::post_action;
+use crate::editor::refresh;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::model::ActionAvailability;
 use crate::model::DraftRow;
 use crate::ops::GetAction;
 use crate::ops::GetDraft;
@@ -26,17 +35,26 @@ use crate::ops::PauseAction;
 use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
-use crate::routes::NewAction;
 use crate::routes::Route;
+use crate::routes::appeals::waiting_card;
+use crate::state::mutation;
+use crate::state::query_scope;
+use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;
+
+/// What each card offered when this visit last drew it.
+type Seen = HashMap<String, Option<bool>>;
 
 /// Drafts, live/paused actions, and links to creator tools.
 #[component]
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let rows = use_rpc_query(|| ListMyActions {});
-	let post = navigation.clone();
+	let rows = use_visit_query(ListMyActions {});
+	// Here, because a list's rows can't remember anything in a browser.
+	let seen = remember_keyed("hub.seen", Seen::new);
+	let waiting = waiting_card(navigation);
+	let none_waits = waiting.is_none();
 	let appeals = navigation.clone();
 	let apps = navigation.clone();
 	let navigation = navigation.clone();
@@ -58,12 +76,13 @@ pub fn Page(navigation: &Navigation) -> Element {
 							View().class("grow shrink basis-56 min-w-0").child(
 								chrome::Primary::builder()
 									.label(l10n.hub_post_action())
-									.on_press(move || post.navigate(NewAction))
+									.on_press(post_action(navigation.clone()))
 									.seed(301)
 									.build(),
 							),
 						),
 				)
+				.with(waiting)
 				.with(
 					View()
 						.child(
@@ -119,7 +138,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 								move |row| {
 									View()
 										.class("grow shrink basis-80 min-w-0")
-										.child(DraftCard(navigation.clone(), row))
+										.child(DraftCard(navigation.clone(), row, seen))
 								},
 							)
 							.class("flex flex-row flex-wrap items-start gap-3"),
@@ -128,7 +147,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 				.with(
 					View()
 						.class("flex flex-row flex-wrap items-start gap-6")
-						.child(
+						.children(none_waits.then(|| {
 							View()
 								.class("grow shrink basis-64 min-w-0 gap-3")
 								.child(chrome::Title(l10n.hub_appeals_heading()))
@@ -139,8 +158,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 										.on_press(move || appeals.navigate(Route::Appeals))
 										.seed(305)
 										.build(),
-								),
-						)
+								)
+						}))
 						.child(
 							View()
 								.class("grow shrink basis-64 min-w-0 gap-3")
@@ -159,15 +178,78 @@ pub fn Page(navigation: &Navigation) -> Element {
 		.build()
 }
 
+/// Where the server says that an action stands. Older answers only know what
+/// its creator did with it.
+fn state(row: &DraftRow) -> ActionAvailability {
+	row.availability.unwrap_or(if row.paused {
+		ActionAvailability::Paused
+	} else if row.live {
+		ActionAvailability::Open
+	} else {
+		ActionAvailability::Draft
+	})
+}
+
+/// Whether a card offers to pause its action, or else to publish it again.
+/// Nothing when neither would work or change anything.
+fn offered(row: &DraftRow) -> Option<bool> {
+	match state(row) {
+		// A draft is published where its creator can read all of it. The others
+		// never open again: a verified completion stays one, and a published
+		// action keeps its dates and its limit.
+		ActionAvailability::Draft
+		| ActionAvailability::Closed
+		| ActionAvailability::Full
+		| ActionAvailability::Completed => None,
+		// The server refuses to publish it until the review is over. It's live
+		// again then, unless its creator pauses it first.
+		ActionAvailability::Held => row.live.then_some(true),
+		ActionAvailability::Paused => Some(false),
+		ActionAvailability::Open
+		| ActionAvailability::NotYetOpen
+		| ActionAvailability::AppUnavailable => Some(true),
+	}
+}
+
+/// Whether its creator can still change what it says. A draft that's held back
+/// is one too. An action that's held once it was completed isn't: only what was
+/// published has an uptake.
+fn is_draft(row: &DraftRow) -> bool {
+	!row.live && !row.paused && state(row) != ActionAvailability::Completed && row.uptake.is_none()
+}
+
+/// Whether it's done for good, so running it once more takes a new one.
+fn is_over(row: &DraftRow) -> bool {
+	match state(row) {
+		ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed => {
+			true
+		}
+		ActionAvailability::Draft => row.closed_for_good,
+		_ => false,
+	}
+}
+
 /// One of the creator's actions, with how it's going and what it needs next.
 #[component]
-fn DraftCard(navigation: Navigation, row: DraftRow) -> Element {
-	draft_card(navigation, row, mutation_scope::<PauseAction>())
+fn DraftCard(navigation: Navigation, row: DraftRow, seen: RwSignal<Seen>) -> Element {
+	draft_card(navigation, row, seen, mutation_scope::<PauseAction>())
+}
+
+/// Why an action can't be paused or published, when that comes down to where it
+/// stands.
+fn refusal(code: &str, l10n: &L10n) -> Option<&'static str> {
+	Some(match code {
+		"safetyHold" => l10n.editor_safety_hold(),
+		"actionNotPublished" => l10n.editor_not_published(),
+		"appUnavailable" => l10n.editor_app_unavailable(),
+		_ => return None,
+	})
 }
 
 fn draft_card(
 	navigation: Navigation,
 	row: DraftRow,
+	seen: RwSignal<Seen>,
 	pause: MutationScope<PauseAction, DraftRow, FnError>,
 ) -> Element {
 	let l10n = use_l10n();
@@ -178,28 +260,66 @@ fn draft_card(
 	let reward_id = row.id.clone();
 	let manage = navigation.clone();
 	let pause_id = row.id.clone();
-	let is_paused = row.paused;
-	let pause = use_mutation(pause.with_on_success_async(move |args| async move {
-		// Its page says whether it's paused, too.
-		let page = GetAction {
-			action_id: args.variables.action_id,
-		};
-		drop(
-			args.client
-				.invalidate_query(&query_scope::<GetAction>(), &page.into()),
-		);
-		args.client
-			.invalidate_scope(&query_scope::<ListMyActions>())
-			.await;
-		// The editor shows the same status.
-		drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
-	}));
-	let status = if row.paused {
-		l10n.hub_status_paused()
-	} else if row.live {
-		l10n.hub_status_live()
+	let offer = offered(&row);
+	let copy = is_over(&row).then(|| make_copy(navigation.clone(), row.id.clone()));
+	let details = if is_draft(&row) {
+		l10n.hub_edit()
 	} else {
-		l10n.hub_status_draft()
+		l10n.hub_details()
+	};
+	let pause = mutation(
+		&format!("hub.{}.pause", row.id),
+		pause
+			.with_on_success_async(move |args| async move {
+				// Its page says whether it's paused, too.
+				let page = GetAction {
+					action_id: args.variables.action_id,
+				};
+				drop(
+					args.client
+						.invalidate_query(&query_scope::<GetAction>(), &page.into()),
+				);
+				args.client
+					.invalidate_scope(&query_scope::<ListMyActions>())
+					.await;
+				// The editor shows the same status.
+				drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
+			})
+			.with_on_error(move |args| {
+				// The action may not stand where this list says any more.
+				if refusal(args.error.message(), &l10n).is_some() {
+					refresh(&args.client);
+				}
+			}),
+	);
+	// The call is remembered for the whole session. A refusal is about the action
+	// as it was, so it's over with the visit, or once the action has changed.
+	let before = seen.try_update_untracked(|seen| seen.insert(row.id.clone(), offer));
+	if before != Some(Some(offer)) && pause.is_error() {
+		pause.reset();
+	}
+	let label = match pause.variables().filter(|_| pause.is_pending()) {
+		Some(sent) if sent.paused => l10n.hub_pausing(),
+		Some(_) => l10n.hub_publishing(),
+		None if offer == Some(false) => l10n.hub_publish(),
+		None => l10n.hub_pause(),
+	};
+	// Only while the button still offers what was refused: the action can
+	// change in the editor, too.
+	let refused = pause
+		.error()
+		.filter(|_| {
+			pause
+				.variables()
+				.is_some_and(|sent| offer == Some(sent.paused))
+		})
+		.map(|error| {
+			chrome::Body(refusal(error.message(), &l10n).unwrap_or(l10n.error_generic()))
+				.role(AriaRole::Alert)
+		});
+	let status = match state(&row) {
+		ActionAvailability::AppUnavailable => l10n.hub_status_app_unavailable().to_owned(),
+		state => availability::standing(state, row.opens_at_unix, &l10n),
 	};
 	let reward = row.rewarded.then(|| {
 		if row.funded {
@@ -232,7 +352,7 @@ fn draft_card(
 					.class(theme::ROW)
 					.child(
 						chrome::Quiet::builder()
-							.label(l10n.hub_edit())
+							.label(details)
 							.on_press(move || {
 								navigation.navigate(EditAction { action: id.clone() })
 							})
@@ -250,21 +370,27 @@ fn draft_card(
 							.seed(seed + 6)
 							.build()
 					}))
-					.children((row.live || row.paused).then(|| {
-						let label = if is_paused {
-							l10n.hub_publish()
-						} else {
-							l10n.hub_pause()
-						};
+					.children(offer.map(|paused| {
+						if pause.is_pending() {
+							return chrome::Waiting(label, false);
+						}
 						chrome::Quiet::builder()
 							.label(label)
-							.disabled(pause.is_pending())
 							.on_press(move || {
-								pause.mutate(PauseAction {
-									action_id: pause_id.clone(),
-									paused: !is_paused,
-								});
+								if !pause.is_pending() {
+									pause.mutate(PauseAction {
+										action_id: pause_id.clone(),
+										paused,
+									});
+								}
 							})
+							.seed(seed + 3)
+							.build()
+					}))
+					.children(copy.map(|copy| {
+						chrome::Quiet::builder()
+							.label(l10n.hub_copy())
+							.on_press(copy)
 							.seed(seed + 3)
 							.build()
 					}))
@@ -279,21 +405,28 @@ fn draft_card(
 							.seed(seed + 5)
 							.build(),
 					),
-			),
+			)
+			.with(refused),
 	)
 }
 
 #[cfg(test)]
 mod tests {
+	use std::sync::{Arc, Mutex};
+
 	use super::*;
-	use leptoskit::native::Role as AriaRole;
+	use leptoskit::query::QueryClient;
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::CopyAction;
+	use crate::model::ActionAvailability;
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
 	use crate::model::PayoutsTaken;
+	use crate::ops::CountWaitingAppeals;
+	use crate::partner_test::{Visit, any_action, assert_one_request_per_press, button, tester};
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
 		DraftRow {
@@ -304,6 +437,9 @@ mod tests {
 			has_escrow: false,
 			live: uptake.is_some(),
 			paused: false,
+			availability: None,
+			closed_for_good: false,
+			opens_at_unix: None,
 			uptake,
 		}
 	}
@@ -378,6 +514,235 @@ mod tests {
 			.unwrap();
 	}
 
+	#[test]
+	fn appeals_that_wait_move_above_the_actions_and_say_how_many() {
+		let appeals = || query_scope::<CountWaitingAppeals>();
+		let mut page = Visit::open(Route::Create, |client| answers(client, false));
+		let y = |page: &Visit, finder: &Finder| page.ui.find(finder).unwrap().frame.y;
+		let actions = Finder::text("Your actions");
+		// Before the server says anything, with none, and with some.
+		for (count, says) in [
+			(None, None),
+			(Some(0), None),
+			(Some(1), Some("1 appeal is waiting for your answer")),
+			(Some(2), Some("2 appeals are waiting for your answer")),
+			(Some(0), None),
+		] {
+			if let Some(count) = count {
+				let asked = CountWaitingAppeals {};
+				page.client.set_query_data(&appeals(), asked.into(), count);
+				page.ui.pump();
+			}
+			assert_eq!(page.state("Open appeals").len(), 1, "{count:?}");
+			let above = y(&page, &button("Open appeals")) < y(&page, &actions);
+			assert_eq!(above, says.is_some(), "{count:?}");
+			let usual = usize::from(says.is_none());
+			assert_eq!(page.shows("Appeals on your actions"), usual, "{count:?}");
+			for sentence in [
+				"1 appeal is waiting for your answer",
+				"2 appeals are waiting for your answer",
+			] {
+				let shown = usize::from(says == Some(sentence));
+				assert_eq!(page.shows(sentence), shown, "{count:?}: {sentence}");
+			}
+		}
+	}
+
+	/// Which changes the only card on the screen has a button for.
+	fn changes(ui: &WidgetTester) -> Vec<&'static str> {
+		let has = |name: &&str| ui.find(&button(name)).is_ok();
+		["Pause", "Publish"].into_iter().filter(has).collect()
+	}
+
+	#[test]
+	fn a_card_says_where_its_action_stands_and_offers_only_what_works() {
+		use ActionAvailability::{
+			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
+		};
+		const HELD: &str = "We've hidden this action for safety. Its page says why.";
+		const PAUSE: &[&str] = &["Pause"];
+		const PUBLISH: &[&str] = &["Publish"];
+
+		// What its creator did with it, and where the server says it stands.
+		for (live, paused, stands, says, offers) in [
+			(false, false, Draft, "Draft", &[][..]),
+			(true, false, Open, "Live", PAUSE),
+			(
+				true,
+				false,
+				NotYetOpen,
+				"Opens 26 December, 21:00 UTC",
+				PAUSE,
+			),
+			(false, true, Paused, "Paused", PUBLISH),
+			// Neither change would open it again, or close it any further.
+			(true, false, Closed, "Ended", &[]),
+			(false, true, Closed, "Ended", &[]),
+			(true, false, Full, "This action is full", &[]),
+			(false, true, Full, "This action is full", &[]),
+			(false, false, Completed, "Ended", &[]),
+			// It would be live again after the review. Publishing is refused.
+			(true, false, Held, HELD, PAUSE),
+			(false, true, Held, HELD, &[]),
+			(false, false, Held, HELD, &[]),
+			(
+				true,
+				false,
+				AppUnavailable,
+				"Its App can't confirm it",
+				PAUSE,
+			),
+		] {
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			let (mut ui, _) = screen(vec![DraftRow {
+				live,
+				paused,
+				availability: Some(stands),
+				opens_at_unix: Some(1_798_318_800),
+				..row("bridge", None)
+			}]);
+			assert_eq!(changes(&ui), offers, "{stands:?}, paused: {paused}");
+			for width in [320.0, 390.0, 1200.0] {
+				ui.resize(width, 2400.0).unwrap();
+				ui.pump();
+				let title = ui.find(&Finder::text("Visit the bridge")).unwrap().frame;
+				let line = ui.find(&Finder::text(says)).unwrap().frame;
+				assert!(title.y + title.height <= line.y, "{stands:?}: {line:?}");
+				assert!(line.x >= 16.0 && line.x + line.width <= width - 16.0);
+			}
+		}
+	}
+
+	/// How often the only card on the screen has "Edit", "Details" and "Make a
+	/// copy".
+	fn opens_or_copies(ui: &WidgetTester) -> [usize; 3] {
+		["Edit", "Details", "Make a copy"].map(|name| ui.find_all(&button(name)).len())
+	}
+
+	#[test]
+	fn only_a_draft_is_edited_and_only_what_is_over_is_copied_from_here() {
+		use ActionAvailability::{
+			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
+		};
+		for (live, paused, stands, offers) in [
+			(false, false, Draft, [1, 0, 0]),
+			(true, false, Open, [0, 1, 0]),
+			(true, false, NotYetOpen, [0, 1, 0]),
+			(false, true, Paused, [0, 1, 0]),
+			(true, false, AppUnavailable, [0, 1, 0]),
+			(true, false, Closed, [0, 1, 1]),
+			(false, true, Closed, [0, 1, 1]),
+			(true, false, Full, [0, 1, 1]),
+			(false, true, Full, [0, 1, 1]),
+			(false, false, Completed, [0, 1, 1]),
+			(true, false, Held, [0, 1, 0]),
+			(false, true, Held, [0, 1, 0]),
+			// Its creator can still change it while it's under review.
+			(false, false, Held, [1, 0, 0]),
+		] {
+			let (mut ui, navigation) = screen(vec![DraftRow {
+				live,
+				paused,
+				availability: Some(stands),
+				..row("bridge", None)
+			}]);
+			assert_eq!(
+				opens_or_copies(&ui),
+				offers,
+				"{stands:?}, live: {live}, paused: {paused}"
+			);
+			let action = || "bridge".to_owned();
+			for (name, opens) in [
+				("Edit", Route::EditAction(EditAction { action: action() })),
+				(
+					"Details",
+					Route::EditAction(EditAction { action: action() }),
+				),
+				(
+					"Make a copy",
+					Route::CopyAction(CopyAction { action: action() }),
+				),
+			] {
+				let Ok(found) = ui.find(&button(name)) else {
+					continue;
+				};
+				let frame = found.frame;
+				assert!(frame.height >= 44.0 && frame.x + frame.width <= 304.0);
+				ui.tap(&button(name)).unwrap();
+				assert_eq!(navigation.current(), opens, "{stands:?}");
+				assert!(navigation.back());
+				ui.pump();
+			}
+		}
+	}
+
+	/// Its dates are fixed and its reward may have ended, so only a new action is
+	/// left. It stays that way once the money is back.
+	#[test]
+	fn a_draft_that_closed_for_good_is_copied_from_here() {
+		use ActionAvailability::{Draft, Held};
+
+		for (stands, closed_for_good, has_escrow, offers) in [
+			(Draft, true, true, [1, 0, 1]),
+			(Draft, true, false, [1, 0, 1]),
+			// This one waits to be published.
+			(Draft, false, true, [1, 0, 0]),
+			// Like every other action that's under review.
+			(Held, true, true, [1, 0, 0]),
+		] {
+			let (mut ui, navigation) = screen(vec![DraftRow {
+				availability: Some(stands),
+				closed_for_good,
+				has_escrow,
+				..row("bridge", None)
+			}]);
+			let case = format!("{stands:?}, {closed_for_good}, {has_escrow}");
+			assert_eq!(opens_or_copies(&ui), offers, "{case}");
+			assert!(changes(&ui).is_empty(), "{case}");
+			if offers[2] == 1 {
+				ui.tap(&button("Make a copy")).unwrap();
+				let copy = CopyAction {
+					action: "bridge".into(),
+				};
+				assert_eq!(navigation.current(), copy.into(), "{case}");
+			}
+		}
+	}
+
+	/// The answer calls both of them held.
+	#[test]
+	fn a_completed_action_that_is_held_is_not_edited_like_a_draft() {
+		for (uptake, offers) in [(None, [1, 0, 0]), (Some(uptake(2, 1)), [0, 1, 0])] {
+			let (ui, _) = screen(vec![DraftRow {
+				live: false,
+				availability: Some(ActionAvailability::Held),
+				..row("bridge", uptake)
+			}]);
+			assert_eq!(opens_or_copies(&ui), offers, "{uptake:?}");
+		}
+	}
+
+	/// It only knows what the creator did with the action, so the card says and
+	/// offers what it always did.
+	#[test]
+	fn an_answer_from_an_older_server_is_read_as_before() {
+		for (live, paused, says, offers) in [
+			(false, false, "Draft", &[][..]),
+			(true, false, "Live", &["Pause"]),
+			(false, true, "Paused", &["Publish"]),
+		] {
+			let older = serde_json::json!({
+				"id": "bridge", "title": "Visit the bridge", "rewarded": false,
+				"funded": false, "live": live, "paused": paused,
+			});
+			let (ui, _) = screen(vec![serde_json::from_value(older).unwrap()]);
+			assert!(ui.find(&Finder::text(says)).is_ok(), "{says}");
+			assert_eq!(changes(&ui), offers, "{says}");
+			let draft = usize::from(!live && !paused);
+			assert_eq!(opens_or_copies(&ui), [draft, 1 - draft, 0], "{says}");
+		}
+	}
+
 	/// The action's page keeps what it read for a while, and says there whether
 	/// the action is paused.
 	#[test]
@@ -389,12 +754,10 @@ mod tests {
 			let page = |id: &str| GetAction {
 				action_id: id.into(),
 			};
-			let read: ActionDetail = serde_json::from_value(serde_json::json!({
-				"id": "", "title": "", "summary": "", "creator": "", "place_name": "",
-				"radius_meters": 0, "proofs": [], "reward_label": "", "rewarded": false,
-				"funded": false, "paused": paused,
-			}))
-			.unwrap();
+			let read = ActionDetail {
+				paused,
+				..any_action()
+			};
 			let pages = query_scope::<GetAction>();
 			let client = owner.with(|| {
 				shared.provide();
@@ -419,7 +782,7 @@ mod tests {
 							(saved.live, saved.paused) = (!change.paused, change.paused);
 							std::future::ready(Ok::<_, FnError>(saved))
 						});
-						draft_card(navigation.clone(), shown, server)
+						draft_card(navigation.clone(), shown, RwSignal::default(), server)
 					})
 				},
 				390.0,
@@ -497,5 +860,164 @@ mod tests {
 				})
 			);
 		}
+	}
+
+	fn answers(client: &QueryClient, paused: bool) {
+		let rows = ["bridge", "gate"].map(|id| DraftRow {
+			live: !paused,
+			paused,
+			..row(id, Some(uptake(0, 0)))
+		});
+		client.set_query_data(
+			&query_scope::<ListMyActions>(),
+			ListMyActions {}.into(),
+			rows.into(),
+		);
+	}
+
+	const FAILED: &str = "Something went wrong. Try again in a moment.";
+
+	#[test]
+	fn one_press_pauses_or_publishes_once_and_says_so_until_the_answer() {
+		assert_one_request_per_press::<PauseAction>(
+			|| Visit::open(Route::Create, |client| answers(client, false)),
+			&["Pause"],
+			"Pausing…",
+			FAILED,
+		);
+		assert_one_request_per_press::<PauseAction>(
+			|| Visit::open(Route::Create, |client| answers(client, true)),
+			&["Publish"],
+			"Publishing…",
+			FAILED,
+		);
+	}
+
+	#[test]
+	fn an_action_whose_app_is_off_says_what_to_do_about_it() {
+		let mut ui = tester(|| {
+			let paused = DraftRow {
+				paused: true,
+				..row("bridge", None)
+			};
+			let server = MutationScope::new(|_: PauseAction| {
+				let refusal = FnError::Invalid("appUnavailable".into());
+				std::future::ready(Err::<DraftRow, _>(refusal))
+			});
+			let navigation = Navigation::new(Route::Create);
+			let seen = remember_keyed("hub.seen", Seen::new);
+			draft_card(navigation, paused, seen, server)
+		});
+		ui.tap(&button("Publish")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		let said = "The App that confirms this action is turned off or has no webhook \
+			address. Check it under Your Apps, or post a new action with another App.";
+		ui.find(&Finder::aria_role(AriaRole::Alert, said)).unwrap();
+		assert!(ui.find_all(&Finder::text(FAILED)).is_empty());
+	}
+
+	#[test]
+	fn an_action_that_stands_elsewhere_by_now_is_read_again() {
+		for (code, says, again) in [
+			(
+				"actionNotPublished",
+				"This action isn't live, so there's nothing to pause or restart.",
+				true,
+			),
+			(
+				"safetyHold",
+				"We've hidden this action for safety, so it can't go live. Its page says why.",
+				true,
+			),
+			("private diagnostic", FAILED, false),
+		] {
+			let queries = Arc::new(Mutex::new(None::<QueryClient>));
+			let known = queries.clone();
+			let mut ui = tester(move || {
+				known.lock().unwrap().get_or_insert_with(|| {
+					let client = use_query_client();
+					answers(&client, false);
+					client
+				});
+				let server = MutationScope::new(move |_: PauseAction| {
+					let refusal = FnError::Server(code.into());
+					std::future::ready(Err::<DraftRow, _>(refusal))
+				});
+				let live = DraftRow {
+					live: true,
+					..row("bridge", None)
+				};
+				let seen = remember_keyed("hub.seen", Seen::new);
+				draft_card(Navigation::new(Route::Create), live, seen, server)
+			});
+			ui.tap(&button("Pause")).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			let said = Finder::aria_role(AriaRole::Alert, says);
+			assert_eq!(ui.find_all(&said).len(), 1, "{code}: {}", ui.tree());
+			let client = queries.lock().unwrap().clone().unwrap();
+			let list =
+				client.get_query_state(&query_scope::<ListMyActions>(), &ListMyActions {}.into());
+			assert_eq!(list.unwrap().meta.is_invalidated, again, "{code}");
+		}
+	}
+
+	#[test]
+	fn a_refusal_goes_once_the_action_changed_some_other_way() {
+		let mut page = Visit::open(Route::Create, |client| answers(client, true));
+		page.press("Publish", 0);
+		page.answer();
+		assert_eq!(page.shows(FAILED), 1);
+		answers(&page.client, false);
+		page.ui.pump();
+		assert_eq!((page.state("Pause").len(), page.shows(FAILED)), (2, 0));
+		// It was paused again since, and nobody has pressed anything here.
+		answers(&page.client, true);
+		page.ui.pump();
+		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (2, 0));
+	}
+
+	/// The answer that comes next says why, and there's nothing left to press.
+	#[test]
+	fn a_refusal_goes_once_the_change_is_not_offered_any_more() {
+		let stands = |client: &QueryClient, availability| {
+			let paused = DraftRow {
+				paused: true,
+				availability: Some(availability),
+				..row("bridge", Some(uptake(0, 0)))
+			};
+			client.set_query_data(
+				&query_scope::<ListMyActions>(),
+				ListMyActions {}.into(),
+				vec![paused],
+			);
+		};
+		let mut page = Visit::open(Route::Create, |_| {});
+		stands(&page.client, ActionAvailability::Paused);
+		page.ui.pump();
+		page.press("Publish", 0);
+		page.answer();
+		assert_eq!(page.shows(FAILED), 1);
+		stands(&page.client, ActionAvailability::Held);
+		page.ui.pump();
+		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (0, 0));
+		// The review is over, and nobody has pressed anything since.
+		stands(&page.client, ActionAvailability::Paused);
+		page.ui.pump();
+		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (1, 0));
+	}
+
+	#[test]
+	fn a_refusal_is_not_repeated_on_the_next_visit() {
+		let mut page = Visit::open(Route::Create, |client| answers(client, true));
+		page.press("Publish", 0);
+		page.answer();
+		assert_eq!(page.shows(FAILED), 1);
+		// She publishes it in the editor and pauses it there, all while the hub
+		// is out of sight.
+		page.leave();
+		page.enter();
+		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (2, 0));
 	}
 }

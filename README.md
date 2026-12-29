@@ -23,6 +23,10 @@ the design system (built with `leptoskit_skribble` and `verily_ink`), and
 [`docs/`](docs) for how verification, evidence storage, escrow, provenance, and
 the LeptosKit architecture work.
 
+To post an action that pays people, follow
+[Create a rewarded action](docs/create-a-rewarded-action.md). It covers the app,
+the API, and agents.
+
 ## Stack
 
 <!-- {=verilyStack} -->
@@ -154,20 +158,17 @@ devenv shell docs:check
 | `test:kit`          | `cargo check --bin verily-kit`, every root workspace crate suite, doc tests, and Rust doctests                                                          |
 | `test:escrow`       | `verily_escrow` unit + doctest suites, SBF build, Pina IDL refresh, and Mollusk SPL Token suite                                                         |
 | `docs:check`        | Opt-in (also run by `lint:all`): `mdt check` against `templates/` plus `cargo test --test docs --locked`                                                |
-| `test:postgres`     | Opt-in: runs the backend tests that `cargo test` skips against PostGIS 3.7 on PostgreSQL 19 (start it with `devenv up`)                                 |
+| `test:postgres`     | Opt-in: runs the backend and rewards tests that `cargo test` skips against PostGIS 3.7 on PostgreSQL 19 (start it with `devenv up`)                     |
 | `test:server-image` | Opt-in: builds `Dockerfile` (`linux/amd64`), boots it against PostGIS 3.7 on PostgreSQL 19, checks `/healthz`, `/readyz`                                |
 
 <!-- {/verilyCheckLanes} -->
 
-## Deploying
-
-A merge to `main` deploys Verily to LeptosKit Cloud once its checks pass. See
-[Deploying to LeptosKit Cloud](docs/deploying.md) for the secrets, the deploy
-token, domains and rollbacks.
-
 ## Production container
 
-LeptosKit Cloud builds this image. To build it yourself:
+Pushing a protected stable `vX.Y.Z` tag on `main` deploys Verily to LeptosKit
+Cloud production once its preflight checks pass. See
+[Deploying to LeptosKit Cloud](docs/deploying.md) for the release guards,
+environment credentials, and prerequisites.
 
 ```bash
 docker build --platform linux/amd64 -t verily-kit .

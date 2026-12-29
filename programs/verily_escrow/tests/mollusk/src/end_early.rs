@@ -5,9 +5,13 @@ use solana_pubkey::Pubkey;
 use verily_escrow::EscrowEnded;
 use verily_escrow::EscrowError;
 
+use crate::close::SERVER_CREATOR;
+use crate::close::decode_transaction;
 use crate::harness::DAY;
 use crate::harness::Harness;
 use crate::harness::START;
+use crate::open::assert_written;
+use crate::release::released_by_the_server;
 
 /// An opened escrow.
 fn opened() -> Harness {
@@ -127,4 +131,32 @@ fn an_account_that_is_not_an_escrow_is_rejected() {
 	harness
 		.process(&end.instruction())
 		.assert_err(ProgramError::InvalidAccountOwner);
+}
+
+/// The transaction `verily_rewards` builds for a creator's wallet, whole. The
+/// server's own tests pin that it still builds exactly this.
+const SERVER_TRANSACTION: &str = include_str!("end_early_transaction.b64");
+/// The escrow after the server's release and this early end, which the
+/// server's tests read.
+const USED_ESCROW: &str = include_str!("used_escrow.b64");
+
+#[test]
+fn the_servers_transaction_ends_the_escrow_now() {
+	let (signers, instructions) = decode_transaction(SERVER_TRANSACTION);
+	assert_eq!(signers, [SERVER_CREATOR], "only the creator signs");
+	let mut harness = released_by_the_server();
+	let before = harness.escrow_state();
+	let now = START + 2 * DAY;
+	harness.set_time(now);
+	let (result, logs) = harness.process_transaction(&instructions);
+	assert!(
+		result.program_result.is_ok(),
+		"transaction failed; logs:\n{}",
+		logs.join("\n")
+	);
+	let state = harness.escrow_state();
+	assert!(now < before.expires_at);
+	assert_eq!(state.expires_at, now);
+	assert_eq!(state.refund_after, now + i64::from(before.refund_delay));
+	assert_written(&harness, &harness.escrow, USED_ESCROW);
 }

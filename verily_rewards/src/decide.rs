@@ -6,14 +6,14 @@
 use solana_kit_associated_token_account::{AssociatedTokenSeeds, SYSTEM_PROGRAM, TOKEN_PROGRAM};
 use solana_kit_core::Address;
 use solana_kit_core::crypto::find_program_address;
-use verily_shared::{ActionAuthoringProblem, RewardPoolStatus};
+use verily_shared::{ActionAuthoringProblem, RewardPoolStatus, RewardTermsDraft};
 
 use crate::gateway::{EscrowSnapshot, RawAccount};
 
 /// Account discriminator for `RewardEscrow`.
 pub const ESCROW_DISCRIMINATOR: u8 = 1;
-/// Schema version of the 435-byte layout.
-pub const ESCROW_SCHEMA_VERSION: u8 = 1;
+/// Schema version of the 435-byte layout. The program counts them from 0.
+pub const ESCROW_SCHEMA_VERSION: u8 = 0;
 /// Packed size of a reward escrow account.
 pub const ESCROW_ACCOUNT_LEN: usize = 435;
 /// SPL token account size.
@@ -21,17 +21,17 @@ pub const TOKEN_ACCOUNT_LEN: usize = 165;
 /// SPL mint account size.
 pub const MINT_ACCOUNT_LEN: usize = 82;
 /// The most payouts one escrow can hold.
-pub const MAX_PAYOUTS: u16 = 2_048;
-/// One payout is at most 1,000,000 USDC atoms.
-pub const MAX_AMOUNT_PER_PAYOUT_ATOMS: i64 = 1_000_000_000_000;
+pub const MAX_PAYOUTS: u16 = RewardTermsDraft::MAX_PAYOUTS;
+/// One payout is at most 1,000,000 USDC.
+pub const MAX_AMOUNT_PER_PAYOUT_ATOMS: i64 = RewardTermsDraft::MAX_AMOUNT_PER_PAYOUT_ATOMS;
 /// Wins one account can take from one pool.
-pub const MAX_WINS_PER_ACCOUNT: i64 = 365;
+pub const MAX_WINS_PER_ACCOUNT: i64 = RewardTermsDraft::MAX_WINS_PER_ACCOUNT;
 /// Shortest refund delay, in days.
-pub const MIN_REFUND_DELAY_DAYS: i64 = 3;
+pub const MIN_REFUND_DELAY_DAYS: i64 = RewardTermsDraft::MIN_REFUND_DELAY_DAYS;
 /// Longest refund delay, in days.
-pub const MAX_REFUND_DELAY_DAYS: i64 = 30;
-pub(crate) const MIN_REFUND_DELAY_SECONDS: u32 = 3 * 24 * 60 * 60;
-pub(crate) const MAX_REFUND_DELAY_SECONDS: u32 = 30 * 24 * 60 * 60;
+pub const MAX_REFUND_DELAY_DAYS: i64 = RewardTermsDraft::MAX_REFUND_DELAY_DAYS;
+pub(crate) const MIN_REFUND_DELAY_SECONDS: u32 = MIN_REFUND_DELAY_DAYS as u32 * 24 * 60 * 60;
+pub(crate) const MAX_REFUND_DELAY_SECONDS: u32 = MAX_REFUND_DELAY_DAYS as u32 * 24 * 60 * 60;
 const RELEASED_BITMAP_LEN: usize = 256;
 
 const CREATOR: usize = 2;
@@ -419,6 +419,15 @@ pub fn vault_state(
 	}
 }
 
+/// The account an escrow left at its address.
+///
+/// Anyone can send lamports there, which leaves an empty account that the
+/// system program owns. That is not an escrow.
+#[must_use]
+pub fn opened(account: Option<&RawAccount>) -> Option<&RawAccount> {
+	account.filter(|account| account.owner != SYSTEM_PROGRAM || !account.data.is_empty())
+}
+
 /// Compares a finalized account with the pool row.
 pub fn inspect_funding(
 	expected: &ExpectedEscrow,
@@ -544,7 +553,7 @@ pub enum EscrowState {
 /// A pool's escrow at one finalized slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenEscrow {
-	/// The account, already matched with the pool.
+	/// The account, already found to be the pool's or its creator's.
 	pub escrow: DecodedEscrow,
 	/// Atoms in the vault, which is what a close returns.
 	pub balance: u64,
@@ -593,12 +602,10 @@ pub enum EscrowUnknown {
 /// caught up with the funding, or that lost the account.
 pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown> {
 	let snapshot = &input.snapshot;
-	let account = match &snapshot.escrow {
-		// Anyone can send lamports to the address of a closed escrow, which
-		// leaves an empty account that the system program owns.
-		Some(account) if account.owner != SYSTEM_PROGRAM || !account.data.is_empty() => account,
-		_ if close_was_possible(input) => return Ok(EscrowState::Closed),
-		_ => return Err(EscrowUnknown::Implausible),
+	let account = match opened(snapshot.escrow.as_ref()) {
+		Some(account) => account,
+		None if close_was_possible(input) => return Ok(EscrowState::Closed),
+		None => return Err(EscrowUnknown::Implausible),
 	};
 	let escrow = decode_escrow(&account.data).ok_or(EscrowUnknown::Mismatch)?;
 	if account.owner != input.expected.program
@@ -613,19 +620,7 @@ pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown>
 	{
 		return Err(EscrowUnknown::Mismatch);
 	}
-	let VaultState::Payable(balance) = vault_state(
-		input.escrow_address,
-		escrow.mint,
-		escrow.vault,
-		snapshot.vault.as_ref(),
-	) else {
-		return Err(EscrowUnknown::Mismatch);
-	};
-	let open = Box::new(OpenEscrow {
-		escrow,
-		balance,
-		unix_time: snapshot.unix_time,
-	});
+	let open = Box::new(open_escrow(input.escrow_address, escrow, snapshot)?);
 	// A release is recorded at `confirmed`, so a finalized count may trail it.
 	// Once the bitmap is final it cannot: this is another escrow, opened at the
 	// same address after the pool's own was closed.
@@ -633,6 +628,55 @@ pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown>
 		return Err(EscrowUnknown::Mismatch);
 	}
 	Ok(EscrowState::Open(open))
+}
+
+/// Reads the escrow that `creator` has at `escrow_address`, whatever its terms.
+///
+/// `None` is an account the program didn't write for them there, or none at
+/// all. The program lets `creator` end and close any other, by its own dates
+/// and from the vault it names.
+///
+/// # Errors
+///
+/// Returns [`EscrowUnknown::Mismatch`] when its vault can't pay.
+pub fn inspect_creators_escrow(
+	program: &Address,
+	creator: &Address,
+	escrow_address: Address,
+	snapshot: &EscrowSnapshot,
+) -> Result<Option<OpenEscrow>, EscrowUnknown> {
+	let own = opened(snapshot.escrow.as_ref())
+		.filter(|account| account.owner == *program)
+		.and_then(|account| decode_escrow(&account.data))
+		.filter(|escrow| {
+			escrow.creator == *creator
+				&& self::escrow_address(program, creator, &escrow.pool_id)
+					== Some((escrow_address, escrow.bump))
+				&& count_matches_bitmap(escrow)
+		});
+	own.map(|escrow| open_escrow(escrow_address, escrow, snapshot))
+		.transpose()
+}
+
+/// `escrow` with what its vault holds, at the slot `snapshot` was read.
+fn open_escrow(
+	escrow_address: Address,
+	escrow: DecodedEscrow,
+	snapshot: &EscrowSnapshot,
+) -> Result<OpenEscrow, EscrowUnknown> {
+	match vault_state(
+		escrow_address,
+		escrow.mint,
+		escrow.vault,
+		snapshot.vault.as_ref(),
+	) {
+		VaultState::Payable(balance) => Ok(OpenEscrow {
+			escrow,
+			balance,
+			unix_time: snapshot.unix_time,
+		}),
+		VaultState::Frozen | VaultState::Unusable => Err(EscrowUnknown::Mismatch),
+	}
 }
 
 /// Whether the escrow counts exactly the payouts its bitmap has set.
@@ -1249,6 +1293,48 @@ mod tests {
 		assert!(!open_at(decoded.expires_at - 1, &first).can_close());
 		let all = paid(&decoded, &[0, 1]);
 		assert!(open_at(decoded.expires_at - 1, &all).can_close());
+	}
+
+	/// The Mollusk suite runs the server's close against the built program for
+	/// each of these cases.
+	#[test]
+	fn a_close_is_expected_exactly_when_the_program_makes_one() {
+		let (_, decoded, _) = sample();
+		// It ended the moment `read_at` says that it was funded.
+		let ended = moved(&decoded, -86_400);
+		for (released, seconds, closes) in
+			include!("../../programs/verily_escrow/tests/mollusk/src/close_rule.rs")
+		{
+			let now = ended.expires_at + seconds;
+			let indexes: Vec<u16> = (0..released).collect();
+			let open = open_at(now, &paid(&ended, &indexes));
+			assert_eq!(open.can_close(), closes, "{released} {seconds}");
+
+			let gone = inspect_escrow(&EscrowInput {
+				reserved: released,
+				..read_at(now, None)
+			});
+			let expected = if closes {
+				Ok(EscrowState::Closed)
+			} else {
+				Err(EscrowUnknown::Implausible)
+			};
+			assert_eq!(gone, expected, "{released} {seconds}");
+		}
+	}
+
+	#[test]
+	fn the_limits_are_the_ones_the_program_was_tested_with() {
+		assert_eq!(
+			(
+				MAX_PAYOUTS,
+				MAX_AMOUNT_PER_PAYOUT_ATOMS,
+				MIN_REFUND_DELAY_SECONDS,
+				MAX_REFUND_DELAY_SECONDS,
+			),
+			include!("../../programs/verily_escrow/tests/mollusk/src/server_limits.rs"),
+			"the Mollusk suite compares this file with the program"
+		);
 	}
 
 	#[test]

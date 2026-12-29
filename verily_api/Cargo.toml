@@ -11,6 +11,7 @@ description = "Records Verily's screens send to verily_backend and get back."
 schemars = { version = "1.2", features = ["semver1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+verily_shared = { path = "../verily_shared" }
 
 [lints.rust]
 unsafe_code = "forbid"

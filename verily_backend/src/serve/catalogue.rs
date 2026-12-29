@@ -5,10 +5,10 @@ pub(crate) mod schedule;
 mod uptake;
 
 use std::collections::HashMap;
+use std::slice::from_ref;
 
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
-use leptoskit_db::Connection;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Tx;
@@ -23,16 +23,22 @@ use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
 use verily_api::ActionMapPin;
+use verily_api::ActionUptake;
+use verily_api::AttemptStatus;
+use verily_api::CATALOGUE_PAGE;
+use verily_api::CardProof;
 use verily_api::DraftInput;
 use verily_api::DraftRow;
 use verily_api::DraftSaved;
 use verily_api::DraftSchedule;
 use verily_api::DraftStatus;
 use verily_api::MapCell;
+use verily_api::NEARBY_METERS;
 use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
 use verily_api::PublishOutcome;
+use verily_api::WinLimit;
 use verily_rewards::Rewards;
 use verily_rewards::RewardsError;
 use verily_rewards::ops::into_rpc;
@@ -51,30 +57,36 @@ use verily_shared::RewardPoolStatus;
 use verily_shared::RewardSummary;
 use verily_verification::model_input;
 
+use super::Backend;
 use super::amount_label;
+use super::attempts::is_finished;
+use super::attempts::owned_attempt;
+use super::attempts::status_of;
+use super::attempts::video_target;
 use super::backend;
 use super::db;
-use super::external::confirming_app;
+use super::external::unconfirmable;
 use super::me;
+use super::moderation::held_targets;
 use super::moderation::is_action_safety_held;
 use super::moderation::require_not_held;
 use super::name;
 use super::parse_id;
+use super::progress;
 use super::proof_kind;
+use super::quick_task;
 use super::require_active;
 use super::requirements;
 use crate::schema::Account;
 use crate::schema::ActionPlace;
+use crate::schema::Attempt;
 use crate::schema::NewActionPlace;
+use crate::schema::PLACEHOLDER_NAME;
 use crate::schema::search_point;
 
-/// The most actions one catalogue page shows.
-const PAGE: usize = 50;
 /// How many live actions a catalogue read looks at before filtering: the
 /// closest ones for Nearby, and otherwise the newest.
 const SCAN: u64 = 500;
-/// Nearby search looks this far from the coarsened point.
-const NEARBY_METERS: f64 = 25_000.0;
 /// The most proofs one action asks for.
 const MAX_PROOFS: usize = 5;
 /// The widest circle an action's place may draw.
@@ -96,12 +108,8 @@ pub async fn list_available_actions(
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &row.action, viewer.uuid())
 			.await
 			.map_err(into_rpc)?;
-		cards.push(card(
-			&row.action,
-			row.place.as_ref(),
-			&row.requirements,
-			&opportunity,
-		));
+		let mine = progress::current_attempt(cx.db(), viewer, &row.action, Utc::now()).await?;
+		cards.push(card(&row, &opportunity, mine.as_ref()));
 	}
 	Ok(cards)
 }
@@ -176,7 +184,7 @@ async fn available(
 			cell,
 			distance,
 		});
-		if found.len() == PAGE {
+		if found.len() == CATALOGUE_PAGE {
 			break;
 		}
 	}
@@ -270,10 +278,13 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let is_creator = action.creator_id == viewer.uuid();
-	let held = is_action_safety_held(cx.db(), &action.id.to_string()).await?;
-	if action.status == name(&ActionDefinitionStatus::Private)
-		|| (!is_creator && (held || action.status == name(&ActionDefinitionStatus::Draft)))
-	{
+	let now = Utc::now();
+	let availability = standings(cx.db(), from_ref(&action), now).await?[&action.id];
+	let creators_only = matches!(
+		availability,
+		ActionAvailability::Draft | ActionAvailability::Held
+	);
+	if action.status == name(&ActionDefinitionStatus::Private) || (creators_only && !is_creator) {
 		return Err(rpc::Error::not_found("notFound"));
 	}
 	let requirements = requirements(&action)?;
@@ -281,32 +292,33 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, viewer.uuid())
 		.await
 		.map_err(into_rpc)?;
-	let now = Utc::now();
 	let offered = offered_reward(&opportunity, now);
 	let (rewarded, funded) = reward_state(&opportunity, now);
 	let schedule = schedule::read(&opportunity);
-	let mut availability = availability(&action, now);
-	if held {
-		availability = ActionAvailability::Held;
-	} else if availability == ActionAvailability::Open
-		&& requirements
-			.iter()
-			.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
-	{
-		match confirming_app(cx.db(), &action, &requirements).await {
-			Ok(_) => {}
-			Err(error) if error.message() == "appProofUnavailable" => {
-				availability = ActionAvailability::AppUnavailable;
-			}
-			Err(error) => return Err(error),
-		}
-	}
 	let uptake = if is_creator {
-		let counts = uptake::counts(cx.db(), viewer, Some(action.id)).await?;
+		let counts = uptake::counts(cx.db(), viewer, [action.id]).await?;
 		uptake::of(&opportunity, &counts)
 	} else {
 		None
 	};
+	let mine = progress::current_attempt(cx.db(), viewer, &action, now).await?;
+	let proofs = proof_needs(cx.db(), backend, mine.as_ref(), &requirements, now).await?;
+	let mine = match &mine {
+		Some(attempt) => {
+			let mut answers =
+				progress::appeal_answers(cx.db(), std::slice::from_ref(attempt)).await?;
+			let answer = answers.remove(&attempt.id);
+			Some(progress::attempt_row(cx.db(), attempt, Some(&action), answer).await?)
+		}
+		None => None,
+	};
+	let again_at = mine
+		.as_ref()
+		.filter(|mine| mine.status != AttemptStatus::CollectingEvidence)
+		// Nobody knows when it can be done again while it can't be done now.
+		.filter(|_| availability == ActionAvailability::Open)
+		.and_then(|_| progress::next_period(&action, now))
+		.map(|again| again.to_rfc3339());
 	Ok(ActionDetail {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -316,36 +328,95 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 			.as_ref()
 			.map(|place| place.place_name.clone())
 			.unwrap_or_default(),
-		radius_meters: place.as_ref().map_or(0, |place| place.radius_meters),
-		proofs: requirements
-			.iter()
-			.map(|requirement| {
-				let kind = proof_kind(requirement.kind);
-				ProofNeed {
-					id: requirement.id.to_string(),
-					kind,
-					title: requirement.title.clone(),
-					live: kind.needs_live_capture(),
-					// Only the creator's words to people. What the proof is
-					// checked against never leaves the server.
-					instructions: Some(requirement.instructions.trim())
-						.filter(|text| !text.is_empty())
-						.map(ToOwned::to_owned),
-				}
-			})
-			.collect(),
+		radius_meters: place.as_ref().map_or(0, ActionPlace::pin_radius),
+		proofs,
 		reward_label: reward_label(offered),
 		rewarded,
 		funded,
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 		payouts_remaining: offered.map(|reward| reward.payouts_remaining),
+		win_limit: offered.map(|reward| WinLimit {
+			won: reward.my_wins,
+			most: reward.max_wins_per_account,
+		}),
 		viewer_is_creator: is_creator,
 		availability: Some(availability),
 		opens_at: schedule.opens_at,
 		closes_at: schedule.closes_at,
 		recurrence: Some(schedule.recurrence),
 		uptake,
+		mine,
+		again_at,
 	})
+}
+
+/// What the action asks for, with what the server already has for `mine`.
+async fn proof_needs(
+	connection: &impl Read,
+	backend: &Backend,
+	mine: Option<&Attempt>,
+	requirements: &[ActionRequirementView],
+	now: chrono::DateTime<Utc>,
+) -> rpc::Result<Vec<ProofNeed>> {
+	let mut proofs = Vec::with_capacity(requirements.len());
+	for requirement in requirements {
+		let sent = match mine {
+			Some(attempt) => is_finished(connection, backend, attempt, requirement, now).await?,
+			None => false,
+		};
+		proofs.push(proof_need(requirement, sent));
+	}
+	Ok(proofs)
+}
+
+/// What one proof asks a person to do: the creator's words to people, a
+/// movement's target, and what a quick check looks for. How those are measured,
+/// and the prompt a model gets, never leave the server.
+fn proof_need(requirement: &ActionRequirementView, sent: bool) -> ProofNeed {
+	let kind = proof_kind(requirement.kind);
+	let (movement_kind, target_repetitions) = video_target(requirement);
+	ProofNeed {
+		id: requirement.id.to_string(),
+		kind,
+		title: requirement.title.clone(),
+		live: kind.needs_live_capture(),
+		instructions: Some(requirement.instructions.trim())
+			.filter(|text| !text.is_empty())
+			.map(ToOwned::to_owned),
+		sent,
+		movement_kind,
+		target_repetitions,
+		motion: phone_motion(requirement),
+		quick_check: requirement
+			.local_check
+			.as_ref()
+			.map(|check| verily_api::QuickCheckFor {
+				task: quick_task(check.task),
+				label: check.label.clone(),
+			}),
+	}
+}
+
+/// What the person's own attempt asks for in one step, so that the capture
+/// screen can say it. An App's private action has no page that would.
+pub async fn get_proof_step(
+	cx: &rpc::QueryCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> rpc::Result<ProofNeed> {
+	let participant = me(cx.context())?;
+	let backend = backend(cx.context())?;
+	let attempt = owned_attempt(cx.db(), participant, &attempt_id).await?;
+	let requirement_id = parse_id(&requirement_id)?;
+	let action = ActionRow::get(cx.db(), attempt.action_id)
+		.await
+		.map_err(db)?;
+	let requirement = requirements(&action)?
+		.into_iter()
+		.find(|requirement| requirement.id == requirement_id)
+		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+	let sent = is_finished(cx.db(), backend, &attempt, &requirement, Utc::now()).await?;
+	Ok(proof_need(&requirement, sent))
 }
 
 /// Loads one of the creator's own actions into an editable [`DraftInput`].
@@ -416,25 +487,42 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	let counts = uptake::counts(cx.db(), creator, None).await?;
+	let counts = uptake::counts(cx.db(), creator, actions.iter().map(|action| action.id)).await?;
+	let standings = standings(cx.db(), &actions, Utc::now()).await?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
 			.await
 			.map_err(into_rpc)?;
-		let (rewarded, funded) = reward_state(&opportunity, Utc::now());
-		rows.push(DraftRow {
-			id: action.id.to_string(),
-			title: action.title.clone(),
-			rewarded,
-			funded,
-			has_escrow: has_escrow(&opportunity),
-			live: action.status == name(&ActionDefinitionStatus::Active),
-			paused: action.status == name(&ActionDefinitionStatus::Paused),
-			uptake: uptake::of(&opportunity, &counts),
-		});
+		let availability = standings[&action.id];
+		let uptake = uptake::of(&opportunity, &counts);
+		rows.push(draft_row(action, &opportunity, availability, uptake));
 	}
 	Ok(rows)
+}
+
+/// One of the creator's own actions, as their list and a pause answer it.
+fn draft_row(
+	action: ActionRow,
+	opportunity: &ActionOpportunity,
+	availability: ActionAvailability,
+	uptake: Option<ActionUptake>,
+) -> DraftRow {
+	let now = Utc::now();
+	let (rewarded, funded) = reward_state(opportunity, now);
+	DraftRow {
+		id: action.id.to_string(),
+		rewarded,
+		funded,
+		has_escrow: has_escrow(opportunity),
+		live: action.status == name(&ActionDefinitionStatus::Active),
+		paused: action.status == name(&ActionDefinitionStatus::Paused),
+		availability: Some(availability),
+		closed_for_good: closed_for_good(opportunity, now),
+		opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
+		uptake,
+		title: action.title,
+	}
 }
 
 /// Pauses or resumes one of the creator's own published actions.
@@ -465,18 +553,9 @@ pub async fn pause_action(
 	let opportunity = store::opportunity(cx.tx(), &backend.rewards, &action, creator.uuid())
 		.await
 		.map_err(into_rpc)?;
-	let (rewarded, funded) = reward_state(&opportunity, Utc::now());
-	Ok(DraftRow {
-		id: action.id.to_string(),
-		title: action.title,
-		rewarded,
-		funded,
-		has_escrow: has_escrow(&opportunity),
-		live: action.status == name(&ActionDefinitionStatus::Active),
-		paused: action.status == name(&ActionDefinitionStatus::Paused),
-		// The list asks again after a pause, which doesn't change any count.
-		uptake: None,
-	})
+	let availability = standings(cx.tx(), from_ref(&action), Utc::now()).await?[&action.id];
+	// The list asks again after a pause, which doesn't change any count.
+	Ok(draft_row(action, &opportunity, availability, None))
 }
 
 /// Saves a new draft, or replaces the version of the creator's own that they
@@ -484,19 +563,22 @@ pub async fn pause_action(
 ///
 /// Saving never funds anything: a reward becomes a draft pool that still has to
 /// be escrowed and read back from chain state.
-pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result<DraftSaved> {
+///
+/// A form without a draft yet sends the id it chose for one as `new_id`. When
+/// the answer to its first save gets lost, it sends that save again, and the id
+/// leads to the draft that is already there. One that says anything else is
+/// refused like any other save: it can be older than what is stored, and only a
+/// revision would tell.
+pub async fn save_action(
+	cx: &rpc::MutationCx,
+	draft: DraftInput,
+	new_id: Option<String>,
+) -> rpc::Result<DraftSaved> {
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
 	require_active(cx.tx(), creator).await?;
-	let existing = match draft
-		.id
-		.as_deref()
-		.map(str::trim)
-		.filter(|id| !id.is_empty())
-	{
-		Some(id) => Some(owned_action(cx.tx(), creator, parse_id(id)?).await?),
-		None => None,
-	};
+	let (existing, new_id) =
+		saved_before(cx.tx(), creator, draft.id.as_deref(), new_id.as_deref()).await?;
 	let previous = existing
 		.as_ref()
 		.map(requirements)
@@ -509,13 +591,13 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 	{
 		let stored = stored_draft(cx.tx(), &backend.rewards, action).await?;
 		// Pressed again after the first answer got lost: it's what is stored.
-		if !stored.status.is_draft() || !same_contents(&draft, &stored, &previous, decimals) {
-			return Err(rpc::Error::conflict("revisionConflict"));
+		if stored.status.is_draft() && same_contents(&draft, &stored, &previous, decimals) {
+			return Ok(DraftSaved {
+				id: action.id.to_string(),
+				revision: action.revision,
+			});
 		}
-		return Ok(DraftSaved {
-			id: action.id.to_string(),
-			revision: action.revision,
-		});
+		return Err(rpc::Error::conflict("revisionConflict"));
 	}
 	let content = DraftContent::parse(&draft, decimals, &previous)?;
 	if let Some(app) = content
@@ -532,15 +614,21 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 				.schedule
 				.unwrap_or_else(|| schedule::legacy(DraftSchedule::default()));
 			let request = content.request(action_key(&content.title), schedule)?;
-			store::create_action(
+			store::create_action_with_id(
 				cx.tx(),
 				&backend.rewards,
+				new_id.unwrap_or_else(Id::new),
 				creator.uuid(),
 				&display_name,
 				&request,
 			)
 			.await
-			.map_err(into_rpc)?
+			.map_err(|error| match error {
+				// The same form's other save made the draft since it was looked
+				// for. Running again finds it.
+				RewardsError::Conflict(_) => rpc::Error::Contended,
+				error => into_rpc(error),
+			})?
 		}
 		Some(action) => {
 			// An older editor only knows the amount. Keep the stored window and
@@ -580,6 +668,30 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 		id: saved.id.to_string(),
 		revision: saved.revision,
 	})
+}
+
+/// The creator's own action that a save is about, if it's stored already. When
+/// the draft names none, the id its form chose comes back too.
+async fn saved_before(
+	tx: &Tx,
+	creator: Id<AuthAccount>,
+	id: Option<&str>,
+	new_id: Option<&str>,
+) -> rpc::Result<(Option<ActionRow>, Option<Id<ActionRow>>)> {
+	if let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) {
+		let action = owned_action(tx, creator, parse_id(id)?).await?;
+		return Ok((Some(action), None));
+	}
+	let Some(new_id) = new_id else {
+		return Ok((None, None));
+	};
+	let new_id = Id::from_uuid(parse_id(new_id)?);
+	if ActionRow::find(tx, new_id).await.map_err(db)?.is_none() {
+		return Ok((None, Some(new_id)));
+	}
+	// The id is taken, so what's there has to be theirs.
+	let action = owned_action(tx, creator, new_id.uuid()).await?;
+	Ok((Some(action), Some(new_id)))
 }
 
 /// Whether saving `sent` would store what `stored` already says.
@@ -996,7 +1108,8 @@ fn format_atoms_plain(atoms: i64, decimals: i64) -> String {
 	format!("{whole}.{}", digits.trim_end_matches('0'))
 }
 
-/// A key the creator never sees: the title's letters and a random suffix.
+/// The title's letters and a random suffix. An App's server names the action by
+/// it, so the creator finds it on the page of the App that confirms the action.
 fn action_key(title: &str) -> String {
 	let mut slug = String::new();
 	for character in title.chars().flat_map(char::to_lowercase) {
@@ -1038,7 +1151,7 @@ pub(super) async fn owned_action(
 }
 
 pub(crate) async fn display_name(
-	connection: &impl Connection,
+	connection: &impl Read,
 	account: Id<AuthAccount>,
 ) -> Result<String, rpc::Error> {
 	Ok(Account::query()
@@ -1047,7 +1160,7 @@ pub(crate) async fn display_name(
 		.await
 		.map_err(db)?
 		.map_or_else(
-			|| "Verily member".to_owned(),
+			|| PLACEHOLDER_NAME.to_owned(),
 			|account| account.display_name,
 		))
 }
@@ -1078,14 +1191,19 @@ pub(super) fn accepts_proof(action: &ActionRow, now: chrono::DateTime<Utc>) -> b
 fn within_limits(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
 	action.opens_at.is_none_or(|opens| opens <= now)
 		&& action.closes_at.is_none_or(|closes| closes > now)
-		&& action
-			.max_verified_completions
-			.is_none_or(|limit| action.verified_completions < limit)
+		&& !is_full(action)
+}
+
+/// Whether it has every verified completion its creator asked for.
+pub(super) fn is_full(action: &ActionRow) -> bool {
+	action
+		.max_verified_completions
+		.is_some_and(|limit| action.verified_completions >= limit)
 }
 
 /// Whether the action can be started, or the most lasting reason it can't. A
 /// closed action isn't called paused, because resuming it wouldn't open it.
-fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
+pub(super) fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
 	let is = |status| action.status == name(&status);
 	if is(ActionDefinitionStatus::Completed) {
 		ActionAvailability::Completed
@@ -1093,10 +1211,7 @@ fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailab
 		ActionAvailability::Draft
 	} else if action.closes_at.is_some_and(|closes| closes <= now) {
 		ActionAvailability::Closed
-	} else if action
-		.max_verified_completions
-		.is_some_and(|limit| action.verified_completions >= limit)
-	{
+	} else if is_full(action) {
 		ActionAvailability::Full
 	} else if is(ActionDefinitionStatus::Paused) {
 		ActionAvailability::Paused
@@ -1105,6 +1220,36 @@ fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailab
 	} else {
 		ActionAvailability::Open
 	}
+}
+
+/// Where each of these actions stands for its page and its creator's list. A hold
+/// for safety comes first, then what [`availability`] says, and only what would
+/// be open waits for its App.
+async fn standings(
+	connection: &impl Read,
+	actions: &[ActionRow],
+	now: chrono::DateTime<Utc>,
+) -> rpc::Result<HashMap<Id<ActionRow>, ActionAvailability>> {
+	let ids = actions.iter().map(|action| action.id.to_string());
+	let held = held_targets(connection, "action", ids).await.map_err(db)?;
+	let stands = |action: &ActionRow| {
+		if held.contains(&action.id.to_string()) {
+			ActionAvailability::Held
+		} else {
+			availability(action, now)
+		}
+	};
+	let mut standings: HashMap<_, _> = actions
+		.iter()
+		.map(|action| (action.id, stands(action)))
+		.collect();
+	let open = actions
+		.iter()
+		.filter(|action| standings[&action.id] == ActionAvailability::Open);
+	for action in unconfirmable(connection, open).await? {
+		standings.insert(action, ActionAvailability::AppUnavailable);
+	}
+	Ok(standings)
 }
 
 fn matches_filter(filter: &ActionFilter, requirements: &[ActionRequirementView]) -> bool {
@@ -1116,18 +1261,31 @@ fn matches_filter(filter: &ActionFilter, requirements: &[ActionRequirementView])
 	match filter {
 		ActionFilter::All | ActionFilter::Nearby => true,
 		ActionFilter::Place => has(ActionRequirementKind::Location),
-		ActionFilter::Movement => has(ActionRequirementKind::Motion),
+		ActionFilter::Movement => {
+			has(ActionRequirementKind::Motion) || requirements.iter().any(counts_reps)
+		}
 		ActionFilter::VenueCode => has(ActionRequirementKind::QrCode),
 		ActionFilter::Apps => has(ActionRequirementKind::ExternalApp),
 	}
 }
 
-fn card(
-	action: &ActionRow,
-	place: Option<&ActionPlace>,
-	requirements: &[ActionRequirementView],
-	opportunity: &ActionOpportunity,
-) -> ActionCard {
+fn card(row: &Available, opportunity: &ActionOpportunity, mine: Option<&Attempt>) -> ActionCard {
+	let Available {
+		action,
+		requirements,
+		..
+	} = row;
+	let place = row.place.as_ref();
+	let mut proofs = Vec::new();
+	for requirement in requirements {
+		let proof = CardProof {
+			kind: proof_kind(requirement.kind),
+			counts_reps: counts_reps(requirement),
+		};
+		if !proofs.contains(&proof) {
+			proofs.push(proof);
+		}
+	}
 	ActionCard {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -1135,13 +1293,23 @@ fn card(
 		place_name: place
 			.map(|place| place.place_name.clone())
 			.unwrap_or_default(),
-		radius_meters: place.map_or(0, |place| place.radius_meters),
+		radius_meters: place.map_or(0, ActionPlace::pin_radius),
 		proof_count: i64::try_from(requirements.len()).unwrap_or(i64::MAX),
-		reward_label: reward_label(offered_reward(opportunity, Utc::now())),
+		// A card can't say that none is left, or that this person has won the most
+		// they can, as the action's page does.
+		reward_label: reward_label(offered_reward(opportunity, Utc::now()).filter(|reward| {
+			reward.payouts_remaining > 0 && reward.my_wins < reward.max_wins_per_account
+		})),
+		proofs,
+		mine: mine.map(|attempt| status_of(&attempt.status)),
 	}
 }
 
-/// The reward someone doing the action can still earn at `now`, or nothing.
+fn counts_reps(requirement: &ActionRequirementView) -> bool {
+	video_target(requirement).0.is_some()
+}
+
+/// The reward that runs at `now`, or nothing. It can have no payouts left.
 /// Its escrow was read from chain state, and it has not ended: proof that
 /// arrives after `expires_at` is never paid, so it must not be advertised.
 fn offered_reward(
@@ -1193,6 +1361,19 @@ fn has_escrow(opportunity: &ActionOpportunity) -> bool {
 			RewardPoolStatus::Funded | RewardPoolStatus::Ended
 		)
 	})
+}
+
+/// Whether it's a draft that has closed and keeps that date, because its reward
+/// was funded. What became of the reward since doesn't matter.
+fn closed_for_good(opportunity: &ActionOpportunity, now: chrono::DateTime<Utc>) -> bool {
+	opportunity.status == ActionDefinitionStatus::Draft
+		&& opportunity.closes_at.is_some_and(|closes| closes <= now)
+		&& opportunity.reward.as_ref().is_some_and(|reward| {
+			!matches!(
+				reward.status,
+				RewardPoolStatus::Draft | RewardPoolStatus::AwaitingFunding
+			)
+		})
 }
 
 /// Snap even a custom client's search to the public grid.

@@ -9,17 +9,19 @@ use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
-use leptoskit_db::Column as _;
 use leptoskit_db::Connection;
 use leptoskit_db::Db;
+use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
+use leptoskit_db::Table as _;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use serde_json::json;
 use sha2::Digest as _;
 use sha2::Sha256;
+use uuid::Uuid;
 use verily_api::AttemptStatus;
 use verily_api::VerificationRequestAnswer;
 use verily_api::VerificationRequestCapture;
@@ -40,10 +42,12 @@ use super::Backend;
 use super::apps::ACCOUNT_CHECK;
 use super::apps::check_accounts;
 use super::apps::in_use;
+use super::apps::keys_work;
 use super::apps::random_token;
 use super::apps::registered_return;
 use super::apps::return_registered;
 use super::apps::unsafe_display_char;
+use super::attempts::decision_history;
 use super::attempts::evidence_for;
 use super::attempts::settle;
 use super::attempts::status_name;
@@ -58,6 +62,7 @@ use super::require_active;
 use super::requirements;
 use crate::events;
 use crate::schema::Attempt;
+use crate::schema::Evidence;
 use crate::schema::NewAttempt;
 use crate::schema::VerificationRequestRow;
 use crate::schema::VerilyAppLinkRow;
@@ -65,6 +70,9 @@ use crate::schema::VerilyAppRow;
 
 /// Requests one person may accept from one App in an hour.
 const ACCEPTANCES_PER_HOUR: u64 = 20;
+
+/// Requests the expiry sweep reads at once.
+const EXPIRY_PAGE: u32 = 200;
 
 /// How long the code in an App's return link works.
 const CODE_LIFETIME: Duration = Duration::minutes(5);
@@ -323,6 +331,23 @@ async fn attempt_of(
 		.map_err(db)
 }
 
+/// Whether the App that asked for this attempt can still fetch its result. If
+/// not, nobody should be asked for any more proof.
+pub(super) async fn app_still_asks(connection: &impl Read, attempt: &Attempt) -> rpc::Result<bool> {
+	let Some(request) = VerificationRequestRow::query()
+		.filter(|row| row.attempt_id.eq(Some(attempt.id)))
+		.first(connection)
+		.await
+		.map_err(db)?
+	else {
+		return Ok(false);
+	};
+	let app = VerilyAppRow::get(connection, request.app_id)
+		.await
+		.map_err(db)?;
+	keys_work(connection, &app).await.map_err(db)
+}
+
 /// The private action's rules: the proof itself, and the optional check-in.
 async fn steps(
 	connection: &impl Read,
@@ -365,6 +390,17 @@ async fn progress(
 	})
 }
 
+/// Whether a check-in came from outside the place.
+async fn outside(connection: &impl Read, evidence: &Evidence) -> rpc::Result<bool> {
+	let decisions = decision_history(evidence.id)
+		.all(connection)
+		.await
+		.map_err(db)?;
+	Ok(decisions
+		.iter()
+		.any(|decision| decision.reason_code == "outside_geofence"))
+}
+
 async fn view(
 	connection: &impl Read,
 	request: &VerificationRequestRow,
@@ -386,15 +422,17 @@ async fn view(
 				&& let Some(attempt) = attempt
 			{
 				let (proof, place) = steps(connection, &attempt).await?;
-				let place = match place {
-					Some(rule) if evidence_for(connection, &attempt, &rule).await?.is_none() => {
-						Some(rule.id.to_string())
-					}
-					_ => None,
+				let (place, outside_place) = match place {
+					Some(rule) => match evidence_for(connection, &attempt, &rule).await? {
+						Some(sent) => (None, outside(connection, &sent).await?),
+						None => (Some(rule.id.to_string()), false),
+					},
+					None => (None, false),
 				};
 				capture = Some(VerificationRequestCapture {
 					attempt_id: attempt.id.to_string(),
 					place,
+					outside_place,
 					proof: proof.id.to_string(),
 				});
 			}
@@ -682,36 +720,65 @@ async fn expire(
 pub(crate) async fn run_expiry_sweep(db: &Db, backend: &Backend) -> rpc::Result<usize> {
 	let system = db.system("expire verification requests");
 	let now = Utc::now();
-	// Proof that waits for a person is not late, so it is not listed.
-	let due = Statement::new(
-		"SELECT r.id FROM verification_requests r
-		 LEFT JOIN attempts t ON t.id = r.attempt_id
-		 WHERE r.expires_at <= $1 AND (r.status = 'open'
-			OR (r.status = 'accepted' AND t.status = 'collecting_evidence'))
-		 ORDER BY r.expires_at LIMIT 200",
-		vec![Value::Timestamp(now)],
+	let mut ended = 0;
+	let mut after = (DateTime::UNIX_EPOCH, Uuid::nil());
+	// Page by page, because a request on a safety hold stays in the list and
+	// would otherwise hide the later ones.
+	loop {
+		let page = due_requests(&system, now, after).await?;
+		let Some(last) = page.last() else {
+			return Ok(ended);
+		};
+		after = (last.expires_at, last.id.uuid());
+		for request in page {
+			let id = request.id;
+			let outcome = async {
+				let tx = system.begin_serializable().await?;
+				let request = VerificationRequestRow::get(&tx, id).await?;
+				let was = request.status.clone();
+				let request = expire_if_due(&tx, backend, request, now).await?;
+				tx.commit().await?;
+				Ok::<_, rpc::Error>(request.status != was)
+			}
+			.await;
+			match outcome {
+				Ok(changed) => ended += usize::from(changed),
+				Err(error) => tracing::warn!(%error, request_id = %id, "request not expired"),
+			}
+		}
+	}
+}
+
+/// The next requests that are due, after the one with this deadline and id.
+/// Proof that waits for a person is not late, so it is not listed.
+async fn due_requests(
+	db: &Db,
+	now: DateTime<Utc>,
+	(deadline, id): (DateTime<Utc>, Uuid),
+) -> Result<Vec<VerificationRequestRow>, DbError> {
+	Statement::new(
+		format!(
+			"SELECT r.{} FROM verification_requests r
+			 LEFT JOIN attempts t ON t.id = r.attempt_id
+			 WHERE r.expires_at <= $1
+				AND (r.expires_at > $2 OR (r.expires_at = $2 AND r.id > $3))
+				AND (r.status = 'open'
+					OR (r.status = 'accepted' AND t.status = 'collecting_evidence'))
+			 ORDER BY r.expires_at, r.id LIMIT {EXPIRY_PAGE}",
+			VerificationRequestRow::COLUMNS.join(", r.")
+		),
+		vec![
+			Value::Timestamp(now),
+			Value::Timestamp(deadline),
+			Value::Uuid(id),
+		],
 	)
 	.reads::<VerificationRequestRow>()
 	.reads::<Attempt>()
-	.fetch(&system)
-	.await?;
-	let mut ended = 0;
-	for id in due.into_iter().flatten() {
-		let id =
-			Id::<VerificationRequestRow>::from_value(id).map_err(leptoskit_db::DbError::from)?;
-		let outcome = async {
-			let tx = system.begin_serializable().await?;
-			let request = VerificationRequestRow::get(&tx, id).await?;
-			let was = request.status.clone();
-			let request = expire_if_due(&tx, backend, request, now).await?;
-			tx.commit().await?;
-			Ok::<_, rpc::Error>(request.status != was)
-		}
-		.await;
-		match outcome {
-			Ok(changed) => ended += usize::from(changed),
-			Err(error) => tracing::warn!(%error, request_id = %id, "request not expired"),
-		}
-	}
-	Ok(ended)
+	.fetch(db)
+	.await?
+	.into_iter()
+	.map(VerificationRequestRow::from_values)
+	.collect::<Result<_, _>>()
+	.map_err(DbError::from)
 }

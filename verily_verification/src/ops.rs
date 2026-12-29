@@ -58,7 +58,9 @@ impl Verification<AttestationUnavailable> {
 	/// In production (`is_production = true`), OpenRouter mode fails closed
 	/// unless `VERILY_OPENROUTER_PROMPT_INJECTION_GUARD=block`,
 	/// `VERILY_OPENROUTER_PROMPT_INJECTION_GUARD_CONFIRMED=true`, and
-	/// `VERILY_OPENROUTER_REQUIRE_ZDR=true` are all confirmed.
+	/// `VERILY_OPENROUTER_REQUIRE_ZDR=true` are all confirmed, and a
+	/// verification service of the deployment's own unless
+	/// `VERILY_MEDIA_VERIFIER_APPROVED=true`.
 	pub fn from_env(
 		environment: &std::collections::HashMap<String, String>,
 		is_production: bool,
@@ -70,12 +72,11 @@ impl Verification<AttestationUnavailable> {
 			.get("VERILY_OPENROUTER_API_KEY")
 			.map(String::as_str);
 		let config = VerifierConfig::from_resolved(environment, token, openrouter_key)?;
-		crate::openrouter_http::check_production_ai_deployment(&config, environment, is_production)
-			.map_err(|_| {
-				crate::config::ConfigError::Invalid(
-					"production AI verifier requires confirmed blocking prompt-injection guard and ZDR",
-				)
-			})?;
+		crate::openrouter_http::check_production_ai_deployment(
+			&config,
+			environment,
+			is_production,
+		)?;
 		let signature_mode = match environment
 			.get("VERILY_CAPTURE_SIGNATURE_MODE")
 			.map(|v| v.trim().to_ascii_lowercase())
@@ -192,6 +193,25 @@ impl<A: AndroidAttestation> Verification<A> {
 			return crate::openrouter::screen_without_model(proof);
 		}
 		crate::openrouter::verify(&self.config, proof, provider, budget)
+	}
+
+	/// Same as [`Self::assess_media_with`] for a deployment with a verification
+	/// service of its own, which also needs to know which bytes it must judge.
+	pub fn assess_stored_media_with(
+		&self,
+		proof: &crate::openrouter::MediaProof<'_>,
+		stored: &crate::cloud_verifier::StoredMedia<'_>,
+		provider: &mut impl crate::openrouter::Provider,
+		budget: &mut impl crate::openrouter::Budget,
+	) -> crate::openrouter::Outcome {
+		match self.config.mode {
+			VerifierMode::Cloud => {
+				crate::cloud_verifier::verify(&self.config, proof, stored, provider, budget)
+			}
+			VerifierMode::ManualReview | VerifierMode::OpenRouter => {
+				self.assess_media_with(proof, provider, budget)
+			}
+		}
 	}
 
 	pub fn verify_android_capture(

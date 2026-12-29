@@ -29,6 +29,7 @@ use leptoskit::rpc::client::call_with;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::handoff;
 use crate::l10n::use_l10n;
 use crate::model::VerificationRequestAnswer;
 use crate::model::VerificationRequestCapture;
@@ -52,18 +53,23 @@ pub struct VerifyRequest {
 	pub request: String,
 }
 
+/// Whether an id from a link looks like one of Verily's own.
+pub(crate) fn valid_id(id: &str) -> bool {
+	(1..=128).contains(&id.len())
+		&& id
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl VerifyRequest {
 	pub(crate) fn valid(&self) -> bool {
-		(1..=128).contains(&self.request.len())
-			&& self
-				.request
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+		valid_id(&self.request)
 	}
 }
 
 /// Capturing for an accepted request creates a continuation. It stays in this
-/// session and follows each capture on the same attempt back to the request.
+/// session and leads from that capture back to the request, which says what
+/// comes next.
 #[derive(Clone, Copy)]
 pub(crate) struct Journey(RwSignal<Option<(Route, VerifyRequest)>>);
 
@@ -89,16 +95,6 @@ impl Journey {
 			.try_get_untracked()?
 			.filter(|(expected, _)| expected == from)
 			.map(|(_, request)| request)
-	}
-
-	pub(crate) fn advance(self, from: &Route, to: &Route) {
-		if let Some(request) = self.request(from) {
-			let follows = matches!(
-				(from, to),
-				(Route::Capture(a), Route::Capture(b)) if a.attempt == b.attempt
-			);
-			self.0.set(follows.then(|| (to.clone(), request)));
-		}
 	}
 }
 
@@ -451,7 +447,11 @@ fn choices(
 		(VerificationRequestState::Accepted, Some(steps)) => View()
 			.class("gap-6")
 			.child(chrome::Title(l10n.verify_request_proof_title(app)))
-			.child(next_step(item, steps, capture))
+			.child(if handoff::captures() {
+				next_step(item, steps, capture)
+			} else {
+				in_the_app(item)
+			})
 			.child(chrome::Quiet(
 				l10n.verify_request_decline_instead(),
 				move || choose(Choice::Decline),
@@ -607,18 +607,30 @@ fn consent(
 		.child(chrome::Muted(l10n.verify_request_time_left(
 			i64::try_from(left.max(1)).unwrap_or(i64::MAX),
 		)))
-		.child(chrome::Primary(
-			l10n.verify_request_accept(),
-			move || accept(Choice::Accept),
-			false,
-			seed + 3,
-		))
+		// Nobody else can answer once someone accepts, so that waits for the app.
+		.child(if handoff::captures() {
+			chrome::Primary(
+				l10n.verify_request_accept(),
+				move || accept(Choice::Accept),
+				false,
+				seed + 3,
+			)
+		} else {
+			in_the_app(item)
+		})
 		.child(chrome::Quiet(
 			l10n.verify_request_decline(),
 			move || choose(Choice::Decline),
 			false,
 			seed + 4,
 		))
+}
+
+/// The same request, where its proof can be captured.
+fn in_the_app(item: &VerificationRequestView) -> Element {
+	handoff::LiveProof(Route::VerifyRequest(VerifyRequest {
+		request: item.id.clone(),
+	}))
 }
 
 /// What to capture now. The optional check-in comes first, because the
@@ -662,15 +674,17 @@ fn next_step(
 		);
 	}
 	let proof = steps.proof.clone();
+	let place = if steps.outside_place {
+		Some(l10n.verify_request_place_not_confirmed(app))
+	} else if steps.place.is_some() {
+		Some(l10n.verify_request_place_skipped(app))
+	} else {
+		None
+	};
 	chrome::Card(
 		seed,
 		Fragment::new()
-			.with(
-				steps
-					.place
-					.is_some()
-					.then(|| chrome::Muted(l10n.verify_request_place_skipped(app))),
-			)
+			.with(place.map(chrome::Muted))
 			.with(chrome::Title(l10n.verify_request_step_media(kind)))
 			.with(chrome::Body(l10n.verify_request_step_media_body()))
 			.with(chrome::Primary(
@@ -685,6 +699,7 @@ fn next_step(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::handoff::Device;
 	use crate::partner_test::{button, tester};
 
 	fn view(state: VerificationRequestState) -> VerificationRequestView {
@@ -702,6 +717,7 @@ mod tests {
 				VerificationRequestCapture {
 					attempt_id: "attempt-1".into(),
 					place: Some("place-1".into()),
+					outside_place: false,
 					proof: "proof-1".into(),
 				}
 			}),
@@ -818,6 +834,21 @@ mod tests {
 	}
 
 	#[test]
+	fn someone_outside_the_place_hears_it_before_they_go_on() {
+		let mut item = view(VerificationRequestState::Accepted);
+		let steps = item.capture.as_mut().unwrap();
+		steps.place = None;
+		steps.outside_place = true;
+		let ui = tester(move || choices(&item, |_| {}, |_| {}));
+		shows(
+			&ui,
+			&["Verily couldn't confirm you're inside their place. Hiker will see that."],
+		);
+		assert!(ui.find(&button("Open the camera")).is_ok());
+		assert!(!ui.tree().contains("Skipped"));
+	}
+
+	#[test]
 	fn a_location_request_captures_its_place_as_the_proof() {
 		let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 		let seen = opened.clone();
@@ -905,9 +936,10 @@ mod tests {
 	}
 
 	#[test]
-	fn only_captures_on_the_same_attempt_keep_the_continuation() {
+	fn only_the_capture_it_opened_leads_back_to_the_request() {
 		crate::test_runtime::install();
 		leptoskit::reactive::Owner::new().with(|| {
+			provide_context(crate::state::Store::default());
 			let capture = |attempt: &str, step: &str| {
 				Route::Capture(Capture {
 					attempt: attempt.into(),
@@ -922,12 +954,51 @@ mod tests {
 			track(&first);
 			let journey = Journey::current();
 			journey.0.set(Some((first.clone(), request.clone())));
-			journey.advance(&first, &second);
+			track(&first);
+			assert_eq!(journey.request(&first), Some(request));
+			assert_eq!(journey.request(&second), None);
+			track(&second);
 			assert_eq!(journey.request(&first), None);
-			assert_eq!(journey.request(&second), Some(request));
-			let unrelated = capture("two", "photo");
-			journey.advance(&second, &unrelated);
-			assert_eq!(journey.request(&unrelated), None);
 		});
+	}
+
+	#[test]
+	fn a_browser_leads_to_the_app_and_still_takes_a_no() {
+		let _browser = handoff::on(Device::Browser);
+		for (state, refuse) in [
+			(VerificationRequestState::Open, "Decline"),
+			(VerificationRequestState::Accepted, "Cancel this request"),
+		] {
+			let item = view(state);
+			let answers = std::sync::Arc::new(std::sync::Mutex::new(0));
+			let sent = answers.clone();
+			let mut ui = tester(move || {
+				let sent = sent.clone();
+				choices(
+					&item,
+					move |choice| {
+						assert!(choice == Choice::Decline);
+						*sent.lock().unwrap() += 1;
+					},
+					|step| panic!("{step} can't be captured here"),
+				)
+			});
+			shows(
+				&ui,
+				&["You take the proof live, in the Verily app on your phone."],
+			);
+			for label in [
+				"Accept and start",
+				"Share my location",
+				"Continue without it",
+				"Open the camera",
+			] {
+				assert!(ui.find(&button(label)).is_err(), "{label}");
+			}
+			ui.tap(&button("Open the Verily app")).unwrap();
+			assert_eq!(*answers.lock().unwrap(), 0);
+			ui.tap(&button(refuse)).unwrap();
+			assert_eq!(*answers.lock().unwrap(), 1);
+		}
 	}
 }

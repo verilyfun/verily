@@ -1,12 +1,14 @@
 //! Apps write their creator's actions: create or edit a draft, publish it, and
-//! pause it, under the same rules as the app's own editor.
+//! pause it, under the same rules as the app's own editor. They read them back
+//! in the same shape, which changes nothing.
 //!
 //! An App only ever touches an action bound to itself. A key its creator uses
-//! for anything else is taken, and publishing or pausing anything else is not
-//! found, exactly like an action that does not exist. Every refusal is a
+//! for anything else is taken, and reading, publishing or pausing anything else
+//! is not found, exactly like an action that does not exist. Every refusal is a
 //! stable code and a message for the App's developer that never repeats what
 //! they sent. `docs/platform.md` is the contract.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use chrono::Datelike as _;
@@ -14,20 +16,23 @@ use chrono::SecondsFormat;
 use chrono::Utc;
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::body::Body;
-use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::extract::Path;
+use leptoskit_axum::axum::extract::Query;
 use leptoskit_axum::axum::extract::State;
 use leptoskit_axum::axum::extract::rejection::PathRejection;
+use leptoskit_axum::axum::extract::rejection::QueryRejection;
 use leptoskit_axum::axum::http::HeaderMap;
+use leptoskit_axum::axum::http::HeaderValue;
 use leptoskit_axum::axum::http::StatusCode;
+use leptoskit_axum::axum::http::header;
 use leptoskit_axum::axum::response::IntoResponse;
 use leptoskit_axum::axum::response::Response;
+use leptoskit_db::Db;
 use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Tx;
 use leptoskit_rpc as rpc;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
@@ -51,11 +56,17 @@ use verily_shared::Timestamp;
 use verily_verification::model_input;
 use verily_verification::model_input::ModelInputError;
 
+use super::ANSWER_WAIT;
+use super::ATTEMPTS;
 use super::HttpState;
 use super::authenticate_app;
+use super::begin_until;
 use super::confirmation;
 use super::confirmation::Budget;
-use super::confirmation::problem;
+use super::in_time;
+use super::refusal;
+use super::refusal::Refusal;
+use super::refusal::required;
 use super::wait_for_winner;
 use crate::schema::VerilyAppRow;
 use crate::serve::active_owner;
@@ -66,21 +77,14 @@ use crate::serve::external::bound_rule;
 use crate::serve::is_action_safety_held;
 use crate::serve::name;
 
-/// How often a write that loses to another transaction is run from the start.
-const WRITE_ATTEMPTS: u32 = 3;
-
-/// The longest title in the bytes the store counts, which a script of
-/// three-byte letters fills before it reaches 120 characters.
-const TITLE_BYTES: usize = 160;
-
 /// `POST /api/v1/actions`: a draft under a new key, or an edit of the App's
 /// own draft under a key it already used.
 pub(super) async fn create(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
 	body: Body,
-) -> Response {
-	answer(&state, &headers, body, |body| {
+) -> Result<Response, Failure> {
+	answer(state, headers, body, |body| {
 		Ok(Command::Save(Box::new(Draft::parse(body)?)))
 	})
 	.await
@@ -92,8 +96,8 @@ pub(super) async fn publish(
 	id: Result<Path<Uuid>, PathRejection>,
 	headers: HeaderMap,
 	body: Body,
-) -> Response {
-	answer(&state, &headers, body, |body| {
+) -> Result<Response, Failure> {
+	answer(state, headers, body, |body| {
 		Ok(Command::Publish(Target::parse(id, body)?))
 	})
 	.await
@@ -105,45 +109,75 @@ pub(super) async fn pause(
 	id: Result<Path<Uuid>, PathRejection>,
 	headers: HeaderMap,
 	body: Body,
-) -> Response {
-	answer(&state, &headers, body, |body| {
+) -> Result<Response, Failure> {
+	answer(state, headers, body, |body| {
 		Ok(Command::Pause(Target::parse(id, body)?))
 	})
 	.await
 }
 
-/// One write, read from its request and ready to run.
+/// `GET /api/v1/actions/{id}`: one of the App's own actions as it stands.
+pub(super) async fn read(
+	State(state): State<Arc<HttpState>>,
+	id: Result<Path<Uuid>, PathRejection>,
+	headers: HeaderMap,
+) -> Response {
+	answer_read(state, headers, || {
+		let Path(id) = id.map_err(|_| not_found())?;
+		Ok(Command::Read(id))
+	})
+	.await
+}
+
+/// `GET /api/v1/actions?actionKey=…`: the App's own action under that key, in
+/// a list that is empty when it has none.
+pub(super) async fn find(
+	State(state): State<Arc<HttpState>>,
+	query: Result<Query<FindFields>, QueryRejection>,
+	headers: HeaderMap,
+) -> Response {
+	answer_read(state, headers, || {
+		let Query(fields) = query.map_err(|_| {
+			Refusal::invalid_field(
+				"The query takes each of these parameters once, and only: actionKey.",
+			)
+		})?;
+		Ok(Command::Find(slug("actionKey", fields.action_key)?))
+	})
+	.await
+}
+
+/// One request, checked and ready to run.
 enum Command {
 	Save(Box<Draft>),
 	Publish(Target),
 	Pause(Target),
+	Read(Uuid),
+	Find(String),
 }
 
-/// Why a write did not happen.
-enum Failure {
-	/// An answer the App can act on.
-	Refused(Box<Response>),
-	/// Another request was in the way, and the same write can succeed.
+/// Why a request was not carried out.
+pub(super) enum Failure {
+	/// The answer, which running it again doesn't change.
+	Refused(Refusal),
+	/// Another request was in the way, and the same request can succeed.
 	Contended,
-	/// A fault of the server's own, which belongs in its log.
-	Unexpected(rpc::Error),
 }
 
-fn refused(status: StatusCode, code: &str, message: &str) -> Failure {
-	Failure::Refused(Box::new(problem(status, code, message)))
+fn refused(
+	status: StatusCode,
+	code: &'static str,
+	message: impl Into<Cow<'static, str>>,
+) -> Failure {
+	Failure::Refused(Refusal::new(status, code, message))
 }
 
-fn unprocessable(code: &str, message: &str) -> Failure {
+fn unprocessable(code: &'static str, message: impl Into<Cow<'static, str>>) -> Failure {
 	refused(StatusCode::UNPROCESSABLE_ENTITY, code, message)
 }
 
-fn invalid(message: &str) -> Failure {
-	unprocessable("invalid_request", message)
-}
-
-/// Names a wrong field and the rule it breaks, never its value.
 fn wrong(field: &str, rule: &str) -> Failure {
-	invalid(&format!("{field} {rule}."))
+	Failure::Refused(Refusal::wrong(field, rule))
 }
 
 fn not_found() -> Failure {
@@ -180,23 +214,37 @@ impl From<rpc::Error> for Failure {
 				"reward_not_funded",
 				"This action's reward is not funded. Its creator funds it in the Verily app before it can go live.",
 			),
+			"rewardEndsBeforeOpening" => unprocessable(
+				"reward_ends_before_opening",
+				"This draft's reward has to end at least an hour after the action opens. Send an earlier opensAt, or ask its creator to change or end the reward in the Verily app.",
+			),
+			"rewardAfterClosing" => unprocessable(
+				"reward_after_closing",
+				"This action has already closed, so nobody can earn its reward. Send a later closesAt. Once the reward is funded that date is fixed: ask its creator to end the reward in the Verily app, and use a new actionKey.",
+			),
 			"rewardTermsLocked" => unprocessable(
 				"reward_terms_locked",
-				"Funding this draft's reward has started, so its terms are fixed. Publish it, or use a new actionKey.",
+				"Funding this draft's reward has started, so it can't be updated. If no money was locked, it unlocks by itself after a while, or sooner if its creator opens the draft in Verily a few minutes later. Otherwise publish it, or use a new actionKey.",
 			),
 			"invalidTimeZone" => wrong(
 				"timeZone",
 				"must be an IANA time zone, such as Europe/London",
 			),
 			"invalidActionWindow" => wrong("closesAt", "must be after opensAt"),
-			_ => Self::Unexpected(error),
+			_ => Self::Refused(Refusal::failed(&error)),
 		}
+	}
+}
+
+impl From<Refusal> for Failure {
+	fn from(refusal: Refusal) -> Self {
+		Self::Refused(refusal)
 	}
 }
 
 impl From<DbError> for Failure {
 	fn from(error: DbError) -> Self {
-		rpc::Error::from(error).into()
+		super::database_error(error).into()
 	}
 }
 
@@ -207,17 +255,11 @@ impl From<RewardsError> for Failure {
 }
 
 impl From<StatusCode> for Failure {
-	/// Authentication and the budget answer with a bare status. A key that is
-	/// missing, wrong, revoked, or an inactive App's gets the same answer.
+	/// What authentication and the budget couldn't do.
 	fn from(status: StatusCode) -> Self {
 		match status {
-			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => refused(
-				StatusCode::UNAUTHORIZED,
-				"invalid_credentials",
-				"Send a valid, active app key as a Bearer token.",
-			),
 			StatusCode::SERVICE_UNAVAILABLE => Self::Contended,
-			_ => Self::Unexpected(rpc::Error::server("the app could not be authenticated")),
+			status => Self::Refused(status.into()),
 		}
 	}
 }
@@ -225,79 +267,108 @@ impl From<StatusCode> for Failure {
 impl IntoResponse for Failure {
 	fn into_response(self) -> Response {
 		match self {
-			Self::Refused(response) => *response,
-			Self::Contended => problem(
-				StatusCode::SERVICE_UNAVAILABLE,
-				"unavailable",
-				"Verily is busy. Retry the same request.",
-			),
-			Self::Unexpected(error) => {
-				tracing::error!(?error, "a partner action write failed");
-				problem(
-					StatusCode::INTERNAL_SERVER_ERROR,
-					"internal_error",
-					"The request was not completed. Retry it.",
-				)
-			}
+			Self::Refused(refusal) => refusal,
+			Self::Contended => Refusal::unavailable(),
 		}
+		.into_response()
 	}
 }
 
-/// Charges the App, reads its request, and runs the write until it commits.
+/// Charges the App and checks its clock, before anything else it sent.
 ///
-/// The slot is spent before the body is read, so a request the App gets wrong
-/// still counts, and before the write loop, so a retried write never charges
-/// a second one.
-async fn answer(
+/// The slot is spent first, so a request the App gets wrong still counts, and
+/// outside the loop in [`run`], so a retried one never charges a second.
+async fn admit(
 	state: &HttpState,
+	db: &Db,
 	headers: &HeaderMap,
+) -> Result<Id<VerilyAppRow>, Failure> {
+	let refusal = match confirmation::consume(db, &state.charging, headers).await? {
+		Budget::Limited(retry_after) => confirmation::rate_limited(retry_after),
+		Budget::Charged(_) if !confirmation::fresh_timestamp(headers) => {
+			Refusal::invalid_timestamp()
+		}
+		Budget::Charged(app) => return Ok(app),
+	};
+	Err(refusal.into())
+}
+
+/// Answers a write, whose body is read only once the App is admitted.
+async fn answer(
+	state: Arc<HttpState>,
+	headers: HeaderMap,
 	body: Body,
 	parse: impl FnOnce(&[u8]) -> Result<Command, Failure>,
-) -> Response {
+) -> Result<Response, Failure> {
 	let db = state.db.system("write an action for its creator's app");
-	match confirmation::consume(&db, headers).await {
-		Ok(Budget::Charged) => {}
-		Ok(Budget::Limited(retry_after)) => return confirmation::rate_limited(retry_after),
-		Err(status) => return Failure::from(status).into_response(),
-	}
-	if !confirmation::fresh_timestamp(headers) {
-		return confirmation::invalid_timestamp();
-	}
-	if !confirmation::json_content_type(headers) {
-		return problem(
-			StatusCode::UNSUPPORTED_MEDIA_TYPE,
-			"unsupported_media_type",
-			"Send the body as application/json.",
-		);
-	}
-	let Ok(bytes) = to_bytes(body, confirmation::MAX_BODY_BYTES).await else {
-		return confirmation::payload_too_large();
-	};
-	let command = match parse(&bytes) {
-		Ok(command) => command,
-		Err(failure) => return failure.into_response(),
-	};
-	for attempt in 0..WRITE_ATTEMPTS {
-		wait_for_winner(attempt).await;
-		let written = async {
-			let tx = db.begin_serializable().await?;
-			let answer = write(&tx, &state.backend.0.rewards, headers, &command).await?;
-			tx.commit().await?;
-			Ok::<_, Failure>(answer)
-		}
-		.await;
-		match written {
-			Ok(answer) => return answer.into_response(),
-			Err(Failure::Contended) => {}
-			Err(failure) => return failure.into_response(),
-		}
-	}
-	Failure::Contended.into_response()
+	let app = admit(&state, &db, &headers).await?;
+	refusal::check_content_type(&headers)?;
+	let command = parse(&refusal::read_body(body).await?)?;
+	Ok(run(state, db, headers, app, command).await)
 }
 
-/// Runs one write and reads back the action the commit will keep. A failure
-/// drops the caller's transaction, so nothing of the write survives.
-async fn write(
+/// Answers a read. It has no body, so one that is sent anyway stays unread.
+///
+/// No cache may keep the answer. It is for one App and can change at any time,
+/// and a cache may store even a 404 unless it is told not to.
+async fn answer_read(
+	state: Arc<HttpState>,
+	headers: HeaderMap,
+	parse: impl FnOnce() -> Result<Command, Failure>,
+) -> Response {
+	let db = state.db.system("read an action for its creator's app");
+	let admitted = admit(&state, &db, &headers).await;
+	let mut response = match admitted.and_then(|app| Ok((app, parse()?))) {
+		Ok((app, command)) => run(state, db, headers, app, command).await,
+		Err(failure) => failure.into_response(),
+	};
+	response
+		.headers_mut()
+		.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	response
+}
+
+/// Runs one admitted request from the start until it commits, when it's its turn
+/// among the App's others.
+async fn run(
+	state: Arc<HttpState>,
+	db: Db,
+	headers: HeaderMap,
+	app: Id<VerilyAppRow>,
+	command: Command,
+) -> Response {
+	let answer = |end| async move {
+		for attempt in 0..ATTEMPTS {
+			wait_for_winner(attempt).await;
+			let Some(_turn) = state.answering.next(app, end).await else {
+				break;
+			};
+			let done = async {
+				let Some(tx) = begin_until(&db, end).await? else {
+					return Err(Failure::Contended);
+				};
+				let answer = perform(&tx, &state.backend.0.rewards, &headers, &command).await?;
+				tx.commit().await?;
+				Ok::<_, Failure>(answer)
+			}
+			.await;
+			match done {
+				Ok(answer) => return answer.into_response(),
+				Err(Failure::Contended) => {}
+				Err(failure) => return failure.into_response(),
+			}
+		}
+		Failure::Contended.into_response()
+	};
+	in_time(ANSWER_WAIT, answer).await.unwrap_or_else(|_| {
+		tracing::warn!("a partner action request was not answered in time");
+		Failure::Contended.into_response()
+	})
+}
+
+/// Performs one request and reads back the action the commit will keep. A
+/// failure drops the caller's transaction, so nothing of a write survives.
+async fn perform(
 	tx: &Tx,
 	rewards: &Rewards,
 	headers: &HeaderMap,
@@ -310,9 +381,44 @@ async fn write(
 		Command::Save(draft) => draft.save(tx, rewards, &app).await?,
 		Command::Publish(target) => (StatusCode::OK, target.publish(tx, rewards, &app).await?),
 		Command::Pause(target) => (StatusCode::OK, target.pause(tx, &app).await?),
+		Command::Read(id) => (StatusCode::OK, own_action(tx, &app, *id).await?.id),
+		Command::Find(key) => {
+			let actions = match keyed_action(tx, &app, key).await? {
+				Some(action) if bound(&action, &app)? => vec![view(&action)?],
+				_ => Vec::new(),
+			};
+			return Ok((StatusCode::OK, Json(json!({"actions": actions}))));
+		}
 	};
 	let action = ActionRow::get(tx, id).await?;
-	Ok((status, Json(view(&action)?)))
+	Ok((status, Json(json!({"action": view(&action)?}))))
+}
+
+/// The action the App's creator keeps under `key`, whoever verifies it.
+async fn keyed_action(
+	tx: &Tx,
+	app: &VerilyAppRow,
+	key: &str,
+) -> Result<Option<ActionRow>, DbError> {
+	ActionRow::query()
+		.filter(|row| row.creator_id.eq(app.owner_id.uuid()) & row.action_key.eq(key.to_owned()))
+		.first(tx)
+		.await
+}
+
+/// The App's own action, or not found: anyone else's looks like no action.
+async fn own_action(tx: &Tx, app: &VerilyAppRow, id: Uuid) -> Result<ActionRow, Failure> {
+	let action = ActionRow::query()
+		.filter(|row| {
+			row.id.eq(Id::<ActionRow>::from_uuid(id)) & row.creator_id.eq(app.owner_id.uuid())
+		})
+		.first(tx)
+		.await?
+		.ok_or_else(not_found)?;
+	if !bound(&action, app)? {
+		return Err(not_found());
+	}
+	Ok(action)
 }
 
 /// An action as an App sees it: what the App declared, and where it stands.
@@ -331,7 +437,7 @@ fn view(action: &ActionRow) -> Result<Value, RewardsError> {
 			})
 		})
 		.collect();
-	Ok(json!({"action": {
+	Ok(json!({
 		"id": action.id.to_string(),
 		"actionKey": action.action_key,
 		"revision": action.revision,
@@ -344,7 +450,7 @@ fn view(action: &ActionRow) -> Result<Value, RewardsError> {
 		"closesAt": instant(action.closes_at),
 		"publishedAt": instant(action.published_at),
 		"requirements": requirements,
-	}}))
+	}))
 }
 
 /// Whether `app` is the one that verifies `action`.
@@ -356,9 +462,7 @@ fn bound(action: &ActionRow, app: &VerilyAppRow) -> rpc::Result<bool> {
 	}
 }
 
-/// The fields of `POST /api/v1/actions`. Each stays untyped until it is
-/// checked, so a wrong one is answered by name instead of by a parser that
-/// quotes it.
+/// The fields of `POST /api/v1/actions`, as they came.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DraftFields {
@@ -385,33 +489,18 @@ struct RequirementFields {
 	verification: Option<Value>,
 }
 
+/// The query of `GET /api/v1/actions`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct FindFields {
+	action_key: Option<Value>,
+}
+
 /// The fields of publish and pause.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TargetFields {
 	expected_revision: Option<Value>,
-}
-
-/// Reads a body as one JSON object. A list is refused before serde can take
-/// its items for the fields in order.
-fn object<T: DeserializeOwned>(body: &[u8], accepted: &str) -> Result<T, Failure> {
-	let malformed = || Failure::Refused(Box::new(confirmation::invalid_json()));
-	if !body.trim_ascii_start().starts_with(b"{") {
-		return Err(malformed());
-	}
-	serde_json::from_slice(body).map_err(|error| {
-		if error.is_data() {
-			invalid(&format!(
-				"The body takes each of these fields once, and only: {accepted}."
-			))
-		} else {
-			malformed()
-		}
-	})
-}
-
-fn required(field: &str, value: Option<Value>) -> Result<Value, Failure> {
-	value.ok_or_else(|| wrong(field, "is required"))
 }
 
 /// Text a person or a model may read later: bounded, trimmed, and refused
@@ -440,24 +529,28 @@ fn safe(
 		ModelInputError::Length => wrong(field, "has the wrong length"),
 		ModelInputError::Unsafe => unprocessable(
 			"unsafe_text",
-			&format!("{field} has text that cannot be used. Rephrase it."),
+			format!("{field} has text that cannot be used. Rephrase it."),
 		),
 	})
 }
 
-/// A key is a slug, but a slug can still spell an instruction.
+/// A key to store. A slug can still spell an instruction.
 fn key(field: &str, value: Option<Value>) -> Result<String, Failure> {
+	safe(
+		field,
+		&slug(field, value)?,
+		model_input::validate_short_copy,
+	)
+}
+
+/// A key as it has to be written, whether or not one like it can be stored.
+fn slug(field: &str, value: Option<Value>) -> Result<String, Failure> {
 	let value = required(field, value)?;
-	let key = value
+	value
 		.as_str()
 		.filter(|key| confirmation::valid_action_key(key))
-		.ok_or_else(|| {
-			wrong(
-				field,
-				"must be 3 to 64 lowercase letters, digits, or hyphens, and start and end with a letter or digit",
-			)
-		})?;
-	safe(field, key, model_input::validate_short_copy)
+		.map(str::to_owned)
+		.ok_or_else(|| wrong(field, confirmation::ACTION_KEY_RULE))
 }
 
 fn whole(field: &str, value: &Value, maximum: i64) -> Result<i64, Failure> {
@@ -477,16 +570,10 @@ fn whole(field: &str, value: &Value, maximum: i64) -> Result<i64, Failure> {
 fn instant(field: &str, value: Option<Value>) -> Result<Option<String>, Failure> {
 	value
 		.map(|value| {
-			confirmation::event_time(value)
-				.ok()
+			confirmation::event_time(&value)
 				.filter(|at| (0..=9999).contains(&at.year()))
 				.map(|at| at.to_rfc3339())
-				.ok_or_else(|| {
-					wrong(
-						field,
-						"must be an RFC 3339 date-time with an offset, such as 2026-10-21T09:00:00Z",
-					)
-				})
+				.ok_or_else(|| wrong(field, confirmation::TIME_RULE))
 		})
 		.transpose()
 }
@@ -499,18 +586,12 @@ struct Draft {
 
 impl Draft {
 	fn parse(body: &[u8]) -> Result<Self, Failure> {
-		let fields: DraftFields = object(
+		let fields: DraftFields = refusal::fields(
 			body,
 			"actionKey, title, description, recurrence, timeZone, maxVerifiedCompletions, opensAt, closesAt, requirements",
 		)?;
 		let action_key = key("actionKey", fields.action_key)?;
 		let title = text("title", fields.title, 120, model_input::validate_short_copy)?;
-		if title.len() > TITLE_BYTES {
-			return Err(wrong(
-				"title",
-				&format!("must be at most {TITLE_BYTES} bytes of UTF-8"),
-			));
-		}
 		let description = text(
 			"description",
 			fields.description,
@@ -577,11 +658,7 @@ impl Draft {
 		app: &VerilyAppRow,
 	) -> Result<(StatusCode, Id<ActionRow>), Failure> {
 		let owner = app.owner_id.uuid();
-		let key = self.request.action_key.clone();
-		let existing = ActionRow::query()
-			.filter(|row| row.creator_id.eq(owner) & row.action_key.eq(key))
-			.first(tx)
-			.await?;
+		let existing = keyed_action(tx, app, &self.request.action_key).await?;
 		if let Some(action) = &existing {
 			if !bound(action, app)? {
 				return Err(refused(
@@ -659,7 +736,8 @@ impl Draft {
 		.map_err(|error| match error {
 			// The App's own fields already passed tighter limits than the
 			// store's, so only the kept terms can be wrong: they ran out.
-			RewardsError::Authoring(ActionAuthoringProblem::InvalidRequest) if rewarded => invalid(
+			RewardsError::Authoring(ActionAuthoringProblem::InvalidRequest) if rewarded => unprocessable(
+				"invalid_request",
 				"The reward on this draft ends too soon to save. Its creator changes the end date in the Verily app.",
 			),
 			error => error.into(),
@@ -737,27 +815,12 @@ struct Target {
 impl Target {
 	fn parse(id: Result<Path<Uuid>, PathRejection>, body: &[u8]) -> Result<Self, Failure> {
 		let Path(id) = id.map_err(|_| not_found())?;
-		let fields: TargetFields = object(body, "expectedRevision")?;
+		let fields: TargetFields = refusal::fields(body, "expectedRevision")?;
 		let revision = required("expectedRevision", fields.expected_revision)?;
 		Ok(Self {
 			id,
 			expected_revision: whole("expectedRevision", &revision, 1 << 31)?,
 		})
-	}
-
-	async fn action(&self, tx: &Tx, app: &VerilyAppRow) -> Result<ActionRow, Failure> {
-		let action = ActionRow::query()
-			.filter(|row| {
-				row.id.eq(Id::<ActionRow>::from_uuid(self.id))
-					& row.creator_id.eq(app.owner_id.uuid())
-			})
-			.first(tx)
-			.await?
-			.ok_or_else(not_found)?;
-		if !bound(&action, app)? {
-			return Err(not_found());
-		}
-		Ok(action)
 	}
 
 	async fn publish(
@@ -766,7 +829,7 @@ impl Target {
 		rewards: &Rewards,
 		app: &VerilyAppRow,
 	) -> Result<Id<ActionRow>, Failure> {
-		let action = self.action(tx, app).await?;
+		let action = own_action(tx, app, self.id).await?;
 		let live = action.status == name(&ActionDefinitionStatus::Active);
 		// Publishing raises the revision, so an App that never heard the first
 		// answer repeats the revision before the live one.
@@ -785,7 +848,7 @@ impl Target {
 			return Err(refused(
 				StatusCode::CONFLICT,
 				"invalid_state",
-				"This action is held for a safety review and cannot go live.",
+				"Verily has hidden this action for safety, so it cannot go live. Its page in Verily tells its creator why.",
 			));
 		}
 		if !live {
@@ -805,7 +868,7 @@ impl Target {
 			{
 				return Err(unprocessable(
 					"reward_ended",
-					"This action's reward has ended, so it would go live without one. Its creator can still publish it in the Verily app.",
+					"This action's reward has ended, so it would go live without one. Its creator can still publish it in the Verily app, unless it has closed. Then post a new action.",
 				));
 			}
 		}
@@ -813,7 +876,7 @@ impl Target {
 	}
 
 	async fn pause(&self, tx: &Tx, app: &VerilyAppRow) -> Result<Id<ActionRow>, Failure> {
-		let mut action = self.action(tx, app).await?;
+		let mut action = own_action(tx, app, self.id).await?;
 		if action.revision != self.expected_revision {
 			return Err(revision_conflict());
 		}
@@ -829,5 +892,18 @@ impl Target {
 		action.updated_at = Utc::now();
 		action.save(tx).await?;
 		Ok(action.id)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn an_unreachable_database_is_worth_another_try() {
+		let Failure::Refused(refusal) = DbError::Connection("refused".into()).into() else {
+			panic!("the request would run again here, with nothing to reach");
+		};
+		assert_eq!(refusal, Refusal::unavailable());
 	}
 }

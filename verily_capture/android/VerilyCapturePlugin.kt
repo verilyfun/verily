@@ -60,6 +60,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.log10
+import kotlin.math.roundToInt
 
 /**
  * Verily live capture plugin for Android (`"verily-capture"`).
@@ -73,7 +75,7 @@ class VerilyCapturePlugin(
     context: Context,
 ) : NativePlugin {
     override val name: String = "verily-capture"
-    override val methods: IntArray = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+    override val methods: IntArray = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
 
     private val hostContext = context
     private val appContext = context.applicationContext
@@ -128,6 +130,7 @@ class VerilyCapturePlugin(
             8 -> handleUploadCapturedFile(bytes)
             9 -> handleDiscardCapturedFile(bytes)
             12 -> pollMovement(bytes, activeVideo?.tracking?.frames)
+            13 -> soundLevel(bytes)
             else -> throw PluginException(PluginException.UNAVAILABLE)
         }
     }
@@ -168,18 +171,19 @@ class VerilyCapturePlugin(
 
     private suspend fun handleCapturePhoto(payload: ByteArray): ByteArray {
         val reader = WireReader(payload)
-        val facing = reader.readU32()
+        val wanted = reader.readU32()
         reader.finish()
-        if (facing !in 0..1) throw PluginException(PluginException.INVALID_ARGUMENT)
+        if (wanted !in 0..1) throw PluginException(PluginException.INVALID_ARGUMENT)
         requirePermission(Manifest.permission.CAMERA)
         val provider = cameraProvider()
+        val facing = facingOnThisPhone(wanted) { provider.hasCamera(selectorFor(it)) }
         val outputFile = File(captureDir, "photo_${UUID.randomUUID()}.jpg")
         val imageCapture =
             ImageCapture
                 .Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .build()
-        val selector = if (facing == 1) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+        val selector = selectorFor(facing)
         return captureMedia(outputFile, "image/jpeg") {
             bindCamera<Unit>(provider, selector, CameraViewfinder.Mode.PHOTO, imageCapture).use { session ->
                 imageCapture.takePicture(
@@ -204,12 +208,12 @@ class VerilyCapturePlugin(
 
     private suspend fun handleStartVideo(payload: ByteArray): ByteArray {
         val reader = WireReader(payload)
-        val facing = reader.readU32()
+        val wanted = reader.readU32()
         val maxDurationSeconds = reader.readU32()
         val cameraSessionId = reader.readU32()
         val audioFlag = reader.readU32()
         reader.finish()
-        if (facing !in 0..1 || maxDurationSeconds !in 1..300 || cameraSessionId !in 0..2 || audioFlag !in 0..1) {
+        if (wanted !in 0..1 || maxDurationSeconds !in 1..300 || cameraSessionId !in 0..2 || audioFlag !in 0..1) {
             throw PluginException(PluginException.INVALID_ARGUMENT)
         }
         val recordAudio = audioFlag == 1
@@ -217,6 +221,7 @@ class VerilyCapturePlugin(
         requirePermission(Manifest.permission.CAMERA)
         if (recordAudio) requirePermission(Manifest.permission.RECORD_AUDIO)
         val provider = cameraProvider()
+        val facing = facingOnThisPhone(wanted) { provider.hasCamera(selectorFor(it)) }
         val bitRate = longVideoBitRate(maxDurationSeconds, usualVideoBitRate(appContext, facing))
         val recorder =
             Recorder
@@ -226,7 +231,7 @@ class VerilyCapturePlugin(
                 .build()
         val videoCapture = VideoCapture.withOutput(recorder)
         val tracking = if (cameraSessionId == 0) null else MovementTracking(appContext, includeBall = cameraSessionId == 2)
-        val selector = if (facing == 1) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+        val selector = selectorFor(facing)
         val file = File(captureDir, "video_${UUID.randomUUID()}.mp4")
         val session = bindCamera<Unit>(provider, selector, CameraViewfinder.Mode.VIDEO, videoCapture, tracking)
         val events = RecordingEvents(session.result)
@@ -356,6 +361,20 @@ class VerilyCapturePlugin(
         return ByteArray(0)
     }
 
+    /** How many decibels the loudest moment since the last call is below the loudest one possible. */
+    private fun soundLevel(payload: ByteArray): ByteArray {
+        val recorder = activeAudioRecorder
+        if (payload.isNotEmpty() || recorder == null) throw PluginException(PluginException.INVALID_ARGUMENT)
+        val loudest =
+            try {
+                recorder.maxAmplitude
+            } catch (error: RuntimeException) {
+                throw PluginException(PluginException.NATIVE, error)
+            }
+        val below = if (loudest > 0) 20 * log10(Short.MAX_VALUE.toDouble() / loudest) else 160.0
+        return WireWriter().apply { writeU32(below.roundToInt().coerceIn(0, 160)) }.toByteArray()
+    }
+
     private suspend fun handleStopAudio(payload: ByteArray): ByteArray {
         if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
         val recorder = activeAudioRecorder ?: throw nothingToStop()
@@ -399,7 +418,7 @@ class VerilyCapturePlugin(
         activeAudioFile = null
     }
 
-    /** A phone locks itself when nobody touches it, and that ends a sound recording. */
+    /** A phone locks itself when nobody touches it, and that ends what it's recording or measuring. */
     private fun keepScreenOn(on: Boolean) {
         val window = (hostContext as? Activity)?.window ?: return
         if (on) {
@@ -519,9 +538,12 @@ class VerilyCapturePlugin(
         manager.registerListener(listener, gyro, SensorManager.SENSOR_DELAY_GAME)
         manager.registerListener(listener, accel, SensorManager.SENSOR_DELAY_GAME)
         try {
+            // Holding still can outlast the time a phone waits before it locks itself.
+            keepScreenOn(true)
             delay(durationMs.toLong())
         } finally {
             manager.unregisterListener(listener)
+            keepScreenOn(false)
         }
         val json =
             buildString {
@@ -825,6 +847,18 @@ internal fun longVideoBitRate(
     val rate = (100L * 1024 * 1024 * 8 / seconds).toInt() - audio
     return rate.takeIf { usual == null || it < usual }
 }
+
+/**
+ * The camera someone asked for, or the other one on a phone that has only
+ * that: 1 is the front camera and 0 the back one.
+ */
+internal fun facingOnThisPhone(
+    wanted: Int,
+    has: (Int) -> Boolean,
+): Int = if (!has(wanted) && has(1 - wanted)) 1 - wanted else wanted
+
+private fun selectorFor(facing: Int): CameraSelector =
+    if (facing == 1) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
 
 /** What the phone gives a 720p video from this camera, if it says so. */
 @Suppress("DEPRECATION") // The replacement needs Android 12.

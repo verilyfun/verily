@@ -37,6 +37,7 @@ use super::Backend;
 use super::attempts::evidence_for;
 use super::attempts::live_word;
 use super::attempts::open_attempt;
+use super::attempts::unused_window;
 use super::backend;
 use super::db;
 use super::me;
@@ -91,10 +92,12 @@ pub async fn request_media_upload(
 
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
+	let window = unused_window(cx.tx(), &attempt, &requirement_key, now).await?;
 	let same = same_recording(
 		recordings(cx.tx(), attempt.id, &requirement_key).await?,
 		media.content_type,
 		byte_length,
+		window.map(|window| window.opened_at),
 		now,
 	)?;
 	// Proof without the live word is refused later, so refuse it before the
@@ -171,10 +174,16 @@ pub async fn request_media_upload(
 
 /// The recording this request sends again, if it is one, while the proof still
 /// has a URL left.
+///
+/// A new recording can have the size of one that was given up in an earlier
+/// window. That one's reservation is too old to become proof, so only what was
+/// reserved since the window `opened` counts. The server set both times, so
+/// they need no tolerance for the phone's clock.
 fn same_recording(
 	recordings: Vec<EvidenceUploadReservationRow>,
 	content_type: &str,
 	byte_length: i64,
+	opened: Option<DateTime<Utc>>,
 	now: DateTime<Utc>,
 ) -> rpc::Result<Option<EvidenceUploadReservationRow>> {
 	if recordings.iter().any(|row| is_being_checked(row, now)) {
@@ -187,6 +196,7 @@ fn same_recording(
 		row.confirmed_at.is_none()
 			&& row.mime_type == content_type
 			&& row.max_byte_length == byte_length
+			&& opened.is_none_or(|opened| row.created_at >= opened)
 			&& !is_expired(row, now)
 	}))
 }
@@ -487,9 +497,11 @@ fn is_being_checked(row: &EvidenceUploadReservationRow, now: DateTime<Utc>) -> b
 		.is_some_and(|started| started > now - Duration::minutes(CHECK_LEASE_MINUTES))
 }
 
-/// Past this, the cleanup sweep may already have deleted the bytes.
-fn is_expired(row: &EvidenceUploadReservationRow, now: DateTime<Utc>) -> bool {
-	row.created_at < now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS)
+/// Whether it is too late to use a recording that never became proof. That is
+/// an hour before the cleanup sweep may delete it, so an upload, a check or a
+/// submission that starts in time still finds its bytes.
+pub(super) fn is_expired(row: &EvidenceUploadReservationRow, now: DateTime<Utc>) -> bool {
+	row.created_at + Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS) - Duration::hours(1) < now
 }
 
 const fn media_kind(kind: ActionRequirementKind) -> Option<MediaEvidenceKind> {

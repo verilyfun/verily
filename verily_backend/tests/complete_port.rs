@@ -96,6 +96,7 @@ async fn templates_draft_edit_pause_and_spatial_nearby_work() {
 					longitude: Some(-0.1367),
 					..DraftInput::blank()
 				},
+				new_id: None,
 			},
 		)
 		.await
@@ -220,6 +221,7 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 					longitude: None,
 					..DraftInput::blank()
 				},
+				new_id: None,
 			},
 		)
 		.await
@@ -295,6 +297,14 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 		.await
 		.unwrap();
 	assert!(receipt.stored);
+	let proof = verily_backend::Evidence::query()
+		.one(&world.db.system("read what was measured"))
+		.await
+		.unwrap();
+	assert_eq!(
+		proof.measurement.as_deref(),
+		Some(r#"{"kind":"venue_code"}"#)
+	);
 
 	// Reusing the same single-use venue code fails with conflict.
 	let other = world.person("other@example.com").await;
@@ -381,6 +391,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 					longitude: None,
 					..DraftInput::blank()
 				},
+				new_id: None,
 			},
 		)
 		.await
@@ -471,7 +482,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 	assert_eq!(my_appeals[0].status, AppealStatus::Pending);
 
 	let review_appeals = world
-		.call(&reviewer.identity, ListReviewAppeals {})
+		.call(&reviewer.identity, ListReviewAppeals { after: None })
 		.await
 		.unwrap();
 	assert_eq!(review_appeals.len(), 1);
@@ -507,6 +518,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 			&reviewer.identity,
 			ReviewModerationCase {
 				case_id: report.id,
+				seen_status: report.status,
 				new_status: "held".into(),
 				note: "Holding pending review.".into(),
 			},
@@ -698,6 +710,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 				longitude: None,
 				..DraftInput::blank()
 			},
+			new_id: None,
 		},
 	)
 	.await
@@ -1309,6 +1322,7 @@ async fn an_unlinked_app_hears_nothing_and_retention_respects_appeals() {
 				longitude: None,
 				..DraftInput::blank()
 			},
+			new_id: None,
 		},
 	)
 	.await
@@ -1565,6 +1579,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				longitude: Some(-0.1278),
 				..DraftInput::blank()
 			},
+			new_id: None,
 		},
 	)
 	.await
@@ -1603,6 +1618,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				longitude: Some(-74.0060),
 				..DraftInput::blank()
 			},
+			new_id: None,
 		},
 	)
 	.await
@@ -1848,6 +1864,7 @@ async fn venue_code_is_single_use_across_participants_with_fresh_windows() {
 				longitude: None,
 				..DraftInput::blank()
 			},
+			new_id: None,
 		},
 	)
 	.await

@@ -16,12 +16,11 @@ use leptoskit::query::MutationScope;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::CallOptions;
 use leptoskit::rpc::client::call_with;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::editor::post_action;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::VerilyAppRow;
@@ -29,13 +28,17 @@ use crate::ops::CreateApp;
 use crate::ops::ListMyApps;
 use crate::routes::AppDetail;
 use crate::routes::Navigation;
-use crate::routes::NewAction;
 use crate::state::mutation;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_visit_query;
 use crate::theme;
 
-/// Derives a URL-safe slug from an app display name. The server takes at most
-/// 64 characters, fewer than it takes for the name.
+/// The most characters the server takes for a name.
+const NAME_LENGTH: usize = 80;
+
+/// The slug to wish for: what a name has of Latin letters and digits, at most
+/// the 64 the server takes. It picks another if this one is empty or taken.
 fn slug_from_name(name: &str) -> String {
 	let mut out = String::new();
 	let mut prev_dash = false;
@@ -56,7 +59,7 @@ fn slug_from_name(name: &str) -> String {
 #[component]
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let apps = use_rpc_query(|| ListMyApps {});
+	let apps = use_visit_query(ListMyApps {});
 	let navigation = navigation.clone();
 	chrome::Page::builder()
 		.children(
@@ -165,7 +168,7 @@ where
 	}
 	let name = remember("apps.create.name", String::new);
 	let webhook = remember("apps.create.webhook", String::new);
-	let name_required = remember("apps.create.name_required", || false);
+	let name_problem = remember("apps.create.name_problem", || None::<&'static str>);
 	// Only the visit owns the reveal. The mutation cache gets no credentials
 	// and a late response writes to a disposed signal after navigation.
 	let scope = MutationScope::new(move |input| {
@@ -181,6 +184,13 @@ where
 		}
 	})
 	.with_retry(false)
+	.with_on_error(|args| {
+		// The answer to an earlier press can get lost. Its App is there, so
+		// the list below has to show it.
+		if args.error.message() == DUPLICATE_NAME {
+			drop(args.client.invalidate_scope(&query_scope::<ListMyApps>()));
+		}
+	})
 	.with_on_success_async(|args| async move {
 		args.client
 			.invalidate_scope(&query_scope::<ListMyApps>())
@@ -188,13 +198,11 @@ where
 	});
 	let register = mutation("apps.create.register", scope);
 	let pending = register.is_pending();
-	let error = if name_required.get() {
-		Some(l10n.apps_name_required())
-	} else {
+	let error = name_problem.get().or_else(|| {
 		register
 			.error()
 			.map(|error| refusal(l10n, &error, l10n.apps_register_failed()))
-	};
+	});
 	chrome::Card(
 		707,
 		Fragment::new()
@@ -206,7 +214,7 @@ where
 					.value(name.get())
 					.on_change(move |next| {
 						name.set(next.to_owned());
-						name_required.set(false);
+						name_problem.set(None);
 					})
 					.disabled(pending)
 					.seed(709)
@@ -222,7 +230,6 @@ where
 					.seed(711)
 					.build(),
 			)
-			.with(webhook_preview(&webhook.get()))
 			.with(chrome::Muted(l10n.apps_webhook_optional()))
 			.with(chrome::Primary(
 				l10n.apps_register(),
@@ -231,8 +238,9 @@ where
 						return;
 					}
 					let trimmed = name.get().trim().to_owned();
-					if trimmed.is_empty() {
-						name_required.set(true);
+					let problem = check_name(l10n, &trimmed);
+					name_problem.set(problem);
+					if problem.is_some() {
 						return;
 					}
 					let url = webhook.get();
@@ -242,7 +250,6 @@ where
 						name: trimmed,
 						webhook_url: (!url.is_empty()).then(|| url.to_owned()),
 					});
-					name_required.set(false);
 				},
 				pending,
 				713,
@@ -309,7 +316,7 @@ fn next_steps(navigation: Navigation, app_id: String, name: &str) -> Element {
 			.with(chrome::Body(l10n.apps_next_body(l10n.do_proof_app())))
 			.with(chrome::Primary(
 				l10n.hub_post_action(),
-				move || navigation.navigate(NewAction),
+				post_action(navigation),
 				false,
 				723,
 			))
@@ -327,11 +334,37 @@ fn next_steps(navigation: Navigation, app_id: String, name: &str) -> Element {
 	)
 }
 
+/// What is wrong with an App's trimmed name, if anything.
+pub(super) fn check_name(l10n: L10n, name: &str) -> Option<&'static str> {
+	if name.is_empty() {
+		Some(l10n.apps_name_required())
+	} else if name.chars().count() > NAME_LENGTH {
+		Some(l10n.apps_name_too_long())
+	} else {
+		None
+	}
+}
+
+/// The server's code for a name that another App of this creator has.
+const DUPLICATE_NAME: &str = "duplicateAppName";
+
 /// The words for a change the server refused, when it said what to correct.
 pub(super) fn refusal(l10n: L10n, error: &FnError, otherwise: &'static str) -> &'static str {
 	match error.message() {
 		"invalidWebhookUrl" => l10n.apps_webhook_invalid(),
 		"invalidRedirectUri" => l10n.apps_redirect_invalid(),
+		DUPLICATE_NAME => l10n.apps_name_taken(),
+		"secretChanged" => l10n.apps_secret_changed(),
+		"safetyHold" => l10n.apps_test_held(),
+		"tooManyTests" => l10n.apps_test_limit(),
+		"webhookMissing" => l10n.apps_delivery_no_webhook(),
+		"webhookSecretMissing" => l10n.apps_delivery_no_secret(),
+		"webhooksUnavailable" => l10n.apps_delivery_unavailable(),
+		"keyLimit" => l10n.apps_key_limit(),
+		"duplicateRedirectUri" => l10n.apps_redirect_duplicate(),
+		"appInactive" => l10n.apps_revoked_notice(),
+		// The key or the address, on a page that was open for a while.
+		"notFound" => l10n.error_not_found(),
 		_ => otherwise,
 	}
 }
@@ -403,22 +436,17 @@ pub(super) fn selectable_code(value: String, label: &str) -> Element {
 }
 
 /// A credential shown once, with a button that copies it.
-pub(super) fn copyable_code(value: String, label: &str, copy: &str, seed: i64) -> Element {
+pub(crate) fn copyable_code(value: String, label: &str, copy: &str, seed: i64) -> Element {
 	View()
 		.class(theme::STACK)
 		.child(selectable_code(value.clone(), label))
-		.child(chrome::CopyButton(value, copy, seed))
-}
-
-pub(super) fn webhook_preview(raw: &str) -> Option<Element> {
-	let url = raw.trim();
-	(!url.is_empty()).then(|| selectable_code(url.to_owned(), use_l10n().apps_webhook_label()))
+		.child(chrome::CopyButton(value, copy, None, seed))
 }
 
 #[cfg(test)]
 mod tests {
-	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::{Arc, Mutex};
 
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
@@ -571,6 +599,111 @@ mod tests {
 	}
 
 	#[test]
+	fn the_webhook_address_is_only_in_its_field() {
+		const URL: &str = "https://hiker.example/verily";
+		test_runtime::install();
+		let navigation = Navigation::new(Route::Apps);
+		let mut ui = tester(move || registration(navigation.clone(), |_| std::future::pending()));
+		let field = Finder::aria_role(AriaRole::TextBox, "Webhook address");
+		ui.enter_text(&field, URL).unwrap();
+		ui.pump();
+		let field = ui.find(&field).unwrap();
+		assert_eq!(field.props.value.as_deref(), Some(URL));
+		assert!(ui.find_all(&Finder::text(URL)).is_empty());
+	}
+
+	#[test]
+	fn a_name_without_a_latin_letter_is_sent_as_typed() {
+		test_runtime::install();
+		let navigation = Navigation::new(Route::Apps);
+		let mut ui = tester(move || {
+			registration(navigation.clone(), |input| {
+				assert_eq!((input.name.as_str(), input.slug.as_str()), ("日本語", ""));
+				std::future::ready(Ok(Credentials {
+					name: input.name,
+					..credentials()
+				}))
+			})
+		});
+		ui.resize(390.0, 1800.0).unwrap();
+		ui.enter_text(&Finder::label("App name"), " 日本語 ")
+			.unwrap();
+		ui.tap(&button("Register App")).unwrap();
+		test_runtime::settle();
+		ui.pump();
+		ui.tap(&button("I've saved both")).unwrap();
+		ui.pump();
+		assert!(ui.find(&Finder::text("日本語 is registered")).is_ok());
+	}
+
+	#[test]
+	fn a_name_over_80_characters_is_explained_and_never_sent() {
+		let too_long = Finder::text("Keep the name to 80 characters or fewer.");
+		let submit = button("Register App");
+		test_runtime::install();
+		// One, three, and four bytes each.
+		for letter in ["a", "腹", "𠮷"] {
+			let navigation = Navigation::new(Route::Apps);
+			let calls = Arc::new(AtomicUsize::new(0));
+			let seen = calls.clone();
+			let mut ui = tester(move || {
+				let seen = seen.clone();
+				registration(navigation.clone(), move |_| {
+					seen.fetch_add(1, Ordering::SeqCst);
+					std::future::pending()
+				})
+			});
+			ui.resize(390.0, 1800.0).unwrap();
+			let field = Finder::label("App name");
+			ui.enter_text(&field, letter.repeat(81)).unwrap();
+			ui.tap(&submit).unwrap();
+			test_runtime::settle();
+			ui.pump();
+			assert_eq!(calls.load(Ordering::SeqCst), 0, "{letter}: sent");
+			assert_eq!(ui.find_all(&too_long).len(), 1, "{letter}: not explained");
+
+			ui.enter_text(&field, format!(" {} ", letter.repeat(80)))
+				.unwrap();
+			ui.pump();
+			assert!(ui.find_all(&too_long).is_empty());
+			ui.tap(&submit).unwrap();
+			test_runtime::settle();
+			assert_eq!(calls.load(Ordering::SeqCst), 1, "{letter}: not sent");
+		}
+	}
+
+	/// The answer to an earlier press can get lost, and its App isn't in the
+	/// list yet.
+	#[test]
+	fn a_name_the_creator_already_uses_is_explained_and_the_list_is_read_again() {
+		let key = || (query_scope::<ListMyApps>(), ListMyApps {}.into());
+		test_runtime::install();
+		let navigation = Navigation::new(Route::Apps);
+		let client = Arc::new(Mutex::new(None));
+		let seen = client.clone();
+		let mut ui = tester(move || {
+			*seen.lock().unwrap() = Some(use_query_client());
+			registration(navigation.clone(), |_| {
+				std::future::ready(Err(FnError::Server("duplicateAppName".into())))
+			})
+		});
+		ui.resize(390.0, 1800.0).unwrap();
+		let client = client.lock().unwrap().clone().unwrap();
+		let (scope, args) = key();
+		client.set_query_data(&scope, args, Vec::new());
+		ui.enter_text(&Finder::label("App name"), "My Demo")
+			.unwrap();
+		ui.tap(&button("Register App")).unwrap();
+		test_runtime::settle();
+		ui.pump();
+		let words = Finder::text("You already have an App with this name.");
+		assert_eq!(ui.find_all(&words).len(), 1, "{}", ui.tree());
+		let (scope, args) = key();
+		let list = client.get_query_state(&scope, &args).unwrap();
+		assert!(list.meta.is_invalidated);
+	}
+
+	#[test]
 	fn a_refused_webhook_address_is_explained() {
 		let ui = register(|| Err(FnError::Invalid("invalidWebhookUrl".into())));
 		assert!(ui.tree().contains("Use an https address"));
@@ -590,6 +723,10 @@ mod tests {
 						name: name.into(),
 						slug: slug_from_name(name),
 						webhook_url: None,
+						webhook_signed: true,
+						signing_secret_state: None,
+						signing_secret_version: None,
+						previous_secret_until_unix: None,
 						active: name == "Hiker",
 						key_prefix: String::new(),
 						keys: Vec::new(),
@@ -608,6 +745,38 @@ mod tests {
 				app: "sunrise-run-club".into()
 			})
 		);
+	}
+
+	/// This page keeps its own values, apart from the forms for actions.
+	#[test]
+	fn the_first_action_for_an_app_leaves_the_saved_draft_alone() {
+		test_runtime::install();
+		let shared = crate::Shared::new();
+		let navigation = Navigation::new(Route::Apps);
+		let (session, page) = (shared.clone(), navigation.clone());
+		let mut ui = tester(move || {
+			session.provide();
+			let shown = crate::route(&session, &page);
+			if page.current() == Route::Apps {
+				let registered = remember("apps.create.once", || None::<Registered>);
+				if registered.get().is_none() {
+					registered.set(Some(Registered::Next {
+						app_id: "my-demo-id".into(),
+						name: "My Demo".into(),
+					}));
+				}
+			}
+			shown
+		});
+		let forms = shared.cache.lock().unwrap().state.clone();
+		let saved = forms.signal("editor.new.0.saved", || None::<String>);
+		saved.set(Some("river".into()));
+		ui.resize(390.0, 6000.0).unwrap();
+		ui.pump();
+		ui.tap(&button("Post an action")).unwrap();
+		ui.pump();
+		assert_eq!(navigation.current(), Route::NewAction);
+		assert!(ui.find(&Finder::text("New action")).is_ok());
 	}
 
 	#[test]

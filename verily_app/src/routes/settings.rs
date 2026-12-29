@@ -21,11 +21,11 @@ use leptoskit::query::now_ms;
 #[cfg(any(feature = "android", feature = "ios"))]
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::use_rpc_query;
 
 use crate::agents;
 use crate::agents::Access;
 use crate::chrome;
+use crate::creator_name;
 #[cfg(any(feature = "android", feature = "ios"))]
 use crate::host;
 use crate::l10n::L10n;
@@ -41,6 +41,7 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::state::mutation;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::theme;
 
 fn can_close_account(confirmation: &str, pending: bool) -> bool {
@@ -121,6 +122,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 					View()
 						.class(theme::STACK)
 						.child(chrome::Title(l10n.settings_account_title()))
+						.child(creator_name::settings())
 						.child(chrome::Body(l10n.settings_sign_out_subtitle()))
 						.child(
 							chrome::Quiet::builder()
@@ -501,9 +503,9 @@ mod tests {
 	#[test]
 	fn only_live_requests_wait_and_each_opens_its_own_page() {
 		use leptoskit::rpc::client::Args;
-		use leptoskit::rpc::client::query_scope;
 
 		use crate::model::AgentRequestView;
+		use crate::state::query_scope;
 
 		let request = |id: &str, title: &str, status, expires_at_unix| AgentRequestView {
 			id: id.into(),
@@ -514,6 +516,7 @@ mod tests {
 			change: None,
 			action_id: None,
 			outcome: None,
+			reward_ended: false,
 			created_at_unix: 0,
 			expires_at_unix,
 		};

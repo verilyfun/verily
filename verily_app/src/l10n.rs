@@ -43,6 +43,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Add a wallet`
 	fn action_add_wallet(&self) -> &'static str;
+	/// Instead of Start, once someone finished today's attempt at a daily action. date is actionDateTime.
+	///
+	/// `You can do it again from {date}`
+	fn action_again_at(&self, date: &str) -> String;
 	/// Explains an App-confirmed step and what Verily does and does not check.
 	///
 	/// `{appName} confirms this step itself. Give it your link code so it knows it's you. Verily doesn't check the act, only that {appName} said so.`
@@ -139,10 +143,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The closing date has passed: {date}`
 	fn action_closing_date_passed(&self, date: &str) -> String;
+	/// Creator panel: why nobody can start a published action whose App can't confirm it, and what to do. An App that was revoked can't be turned on again. The button hubCopy is right below.
+	///
+	/// `Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.`
+	fn action_creator_app_unavailable(&self) -> &'static str;
 	/// Why nobody can start a finished action, shown to everyone beside Start.
 	///
 	/// `It's finished.`
 	fn action_creator_completed(&self) -> &'static str;
+	/// Creator panel: copies the address of the action's page, to send to people.
+	///
+	/// `Copy link`
+	fn action_creator_copy_link(&self) -> &'static str;
 	/// Creator panel: draft status.
 	///
 	/// `It's a draft, so nobody can see it yet.`
@@ -151,9 +163,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit`
 	fn action_creator_edit(&self) -> &'static str;
-	/// Tells the creator beside Start that a safety review hides their action. Never says who reported it or why.
+	/// Tells the creator beside Start that their action is hidden for safety, during a review or for good. safetyState on the same page says which.
 	///
-	/// `We're reviewing this action for safety, so people can't see it right now.`
+	/// `We've hidden this action for safety, so nobody can start it.`
 	fn action_creator_held(&self) -> &'static str;
 	/// Creator panel: live status.
 	///
@@ -189,12 +201,16 @@ pub trait Messages: Send + Sync {
 	fn action_finishing(&self) -> &'static str;
 	/// Explains when a funded reward can be paid without implying a wallet is required to start.
 	///
-	/// `Spots go to approved proofs. See Me for wallet setup.`
+	/// `Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me.`
 	fn action_funded_proof_check(&self) -> &'static str;
 	/// Shown when the device could not produce the integrity proof the server requires.
 	///
 	/// `This phone couldn't vouch for the capture. Check your phone is up to date, then try again.`
 	fn action_integrity_unavailable(&self) -> &'static str;
+	/// Says when a link code is needed, above the button that shows it.
+	///
+	/// `If {appName} asks for a code, get it here.`
+	fn action_link_code_ask(&self, app_name: &str) -> String;
 	/// Explains what to do with the link code.
 	///
 	/// `Paste this into {appName} so it can confirm you.`
@@ -207,15 +223,19 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Copy code`
 	fn action_link_code_copy(&self) -> &'static str;
-	/// Explains that exchanging the link code gives the app the participant's Verily account ID.
+	/// The link code didn't load.
 	///
-	/// `When {appName} uses this code, it gets your Verily account ID.`
+	/// `We couldn't get your code. Try again.`
+	fn action_link_code_failed(&self) -> &'static str;
+	/// Explains that each App gets a code of its own that says nothing else about the participant.
+	///
+	/// `This code is only for {appName}. It doesn't show your Verily account, email, proof or payouts.`
 	fn action_link_code_privacy(&self, app_name: &str) -> String;
 	/// Opens the participant's link code for an App.
 	///
 	/// `Show my link code`
 	fn action_link_code_show(&self) -> &'static str;
-	/// Title of the link code dialog.
+	/// Title above the link code.
 	///
 	/// `Your code for {appName}`
 	fn action_link_code_title(&self, app_name: &str) -> String;
@@ -323,6 +343,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Not done yet`
 	fn action_proof_state_open(&self) -> &'static str;
+	/// Accessible state of a step whose proof the server has.
+	///
+	/// `Sent`
+	fn action_proof_state_sent(&self) -> &'static str;
 	/// Accessible state of a step being captured or sent.
 	///
 	/// `Sending`
@@ -643,6 +667,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Open this link in your browser to continue.`
 	fn app_link_browser(&self) -> &'static str;
+	/// Shown above the choice to link an App when the App was renamed while the page was open. The new name is on screen.
+	///
+	/// `This app has a new name. Check it, then choose again.`
+	fn app_link_changed(&self) -> &'static str;
 	/// Declines the link and returns to the App.
 	///
 	/// `Don't link`
@@ -691,6 +719,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You've tried to link with {app} many times. Try again later.`
 	fn app_link_rate_limited_body(&self, app: &str) -> String;
+	/// The person asked the same App for a link many times in an hour.
+	///
+	/// `Too many tries for now`
+	fn app_link_rate_limited_title(&self) -> &'static str;
 	/// The browser is opening the registered address.
 	///
 	/// `Returning to the app…`
@@ -703,6 +735,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `If you agree, {app} gets an ID just for this app. Linking keeps your Verily account ID private.`
 	fn app_link_shares_subject(&self, app: &str) -> String;
+	/// Under 'Slopper isn't available': the App was switched off after the page opened.
+	///
+	/// `It can't link accounts at the moment. Nothing was shared.`
+	fn app_link_unavailable_body(&self) -> &'static str;
+	/// Title over appLinkUnavailableBody when the App was switched off before the page opened, so its name isn't known.
+	///
+	/// `This app isn't available`
+	fn app_link_unavailable_title(&self) -> &'static str;
 	/// The one-line promise of the product.
 	///
 	/// `Do it, prove it, get paid.`
@@ -711,18 +751,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily`
 	fn app_title(&self) -> &'static str;
+	/// Heading above what the person who decided an appeal wrote to the one who sent it, on the action's page, in Me and on the appeals page. Never say who that was.
+	///
+	/// `The answer`
+	fn appeal_answer_heading(&self) -> &'static str;
 	/// Accepts an appeal.
 	///
 	/// `Accept`
 	fn appeals_accept(&self) -> &'static str;
-	/// Explains accepting an appeal.
+	/// Explains accepting an appeal when nobody earns a reward by it, or when that isn't sure.
 	///
 	/// `Accepting counts the proof as verified.`
 	fn appeals_accept_body(&self) -> &'static str;
+	/// Shown instead of appealsAcceptBody when accepting an appeal would earn its sender a payout. It's sent once they've linked a wallet, so don't say that it's paid at once.
+	///
+	/// `Accepting counts the proof as verified, and they earn {amount} from the action's reward.`
+	fn appeals_accept_reward(&self, amount: &str) -> String;
 	/// Title of the accept confirmation.
 	///
 	/// `Accept this appeal?`
 	fn appeals_accept_title(&self) -> &'static str;
+	/// Above the list of appeals after one was accepted, because its card is gone by then. The proof can still wait for one of Verily's reviewers, so don't say that it's verified or paid.
+	///
+	/// `You accepted the appeal about “{action}”.`
+	fn appeals_accepted(&self, action: &str) -> String;
+	/// Shown when an appeal was decided or withdrawn before this decision arrived. The appeal itself may have left the list.
+	///
+	/// `That appeal was already decided, so your answer wasn't saved.`
+	fn appeals_already_decided(&self) -> &'static str;
+	/// Shown on an appeal the reader isn't allowed to accept, before or after they try. Someone else may be allowed to, and a rejection is final.
+	///
+	/// `You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.`
+	fn appeals_cannot_accept(&self) -> &'static str;
 	/// Explains an empty appeals list.
 	///
 	/// `When someone contests a rejection on one of your actions, it shows up here.`
@@ -739,18 +799,34 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading appeals…`
 	fn appeals_loading(&self) -> &'static str;
-	/// Hint for the resolution note, which the participant sees.
+	/// Above a list of appeals that doesn't hold all of them.
 	///
-	/// `Why, in a sentence. They'll see this.`
+	/// `{count, plural, =1{There are more than this one. Whoever has waited longest comes first.} other{There are more than these {count}. Whoever has waited longest comes first.}}`
+	fn appeals_more_follow(&self, count: i64) -> String;
+	/// Under the answer to an appeal. Accept and Reject are off until something is written, and the person who appealed reads it.
+	///
+	/// `You can decide once you've said why, in a sentence. They'll read it.`
 	fn appeals_note_hint(&self) -> &'static str;
 	/// Label of the appeal resolution note.
 	///
 	/// `Your answer`
 	fn appeals_note_label(&self) -> &'static str;
+	/// Title of the error on an appeal card whose proof did not load.
+	///
+	/// `We couldn't load the proof`
+	fn appeals_proof_failed_title(&self) -> &'static str;
+	/// On an appeal that still waits for an answer, in the last two weeks before its photo or recording is deleted.
+	///
+	/// `The proof stays until {date}. After that, nobody can accept this appeal.`
+	fn appeals_proof_until(&self, date: &str) -> String;
 	/// Heading above the participant's appeal reason.
 	///
 	/// `Their words`
 	fn appeals_reason_heading(&self) -> &'static str;
+	/// Shown on an appeal after pressing Accept, when the server couldn't check the recording. If it turns out to be deleted, appealsCannotAccept takes its place.
+	///
+	/// `We can't open the recording right now, so your answer isn't saved. Try again in a few minutes.`
+	fn appeals_recording_unavailable(&self) -> &'static str;
 	/// Rejects an appeal.
 	///
 	/// `Reject`
@@ -763,30 +839,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Reject this appeal?`
 	fn appeals_reject_title(&self) -> &'static str;
+	/// Above the list of appeals after one was rejected, because its card is gone by then.
+	///
+	/// `You rejected the appeal about “{action}”.`
+	fn appeals_rejected(&self, action: &str) -> String;
 	/// Which proof an appeal is about, and its kind.
 	///
 	/// `{requirement} · {kind}`
 	fn appeals_requirement(&self, requirement: &str, kind: &str) -> String;
+	/// Shown instead of appealsCannotAccept to an action's creator when one of Verily's reviewers can still accept the appeal. Don't promise that a reviewer will look at it or that the reward is safe. A rejection is final.
+	///
+	/// `Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.`
+	fn appeals_reviewer_can_accept(&self) -> &'static str;
 	/// Shown when an appeal decision fails.
 	///
 	/// `We couldn't save that. Try again.`
 	fn appeals_save_failed(&self) -> &'static str;
-	/// Confirms an appeal decision.
+	/// When an appeal was sent, under the action's name.
 	///
-	/// `Appeal decided.`
-	fn appeals_saved(&self) -> &'static str;
-	/// An appeal the creator accepted.
+	/// `Sent {date}`
+	fn appeals_sent(&self, date: &str) -> String;
+	/// Button above a list that appealsShowNext opened. Goes back to the appeals that have waited longest.
 	///
-	/// `You accepted this appeal`
-	fn appeals_status_accepted(&self) -> &'static str;
+	/// `Back to the first ones`
+	fn appeals_show_first(&self) -> &'static str;
+	/// Button under appealsMoreFollow. Replaces the list with the appeals that came after it.
+	///
+	/// `Show the next ones`
+	fn appeals_show_next(&self) -> &'static str;
 	/// An appeal waiting for the creator.
 	///
 	/// `Waiting for you`
 	fn appeals_status_pending(&self) -> &'static str;
-	/// An appeal the creator turned down.
-	///
-	/// `You turned this appeal down`
-	fn appeals_status_rejected(&self) -> &'static str;
 	/// Title of the creator's appeals list.
 	///
 	/// `Appeals on your actions`
@@ -963,6 +1047,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opening the request…`
 	fn approve_loading(&self) -> &'static str;
+	/// In the reward part of a change that publishes a draft whose reward was funded before. Confirming takes no more money.
+	///
+	/// `{total} is already locked in escrow`
+	fn approve_locked_already(&self, total: &str) -> String;
+	/// Below approveOutdated. The agent may not be able to repeat the request, so it doesn't say that it can.
+	///
+	/// `This request did nothing. Ask your agent to look at the action again.`
+	fn approve_look_again(&self) -> &'static str;
 	/// The quick check on a photo or recording.
 	///
 	/// `The phone looks for: {target}`
@@ -1003,7 +1095,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `See the action`
 	fn approve_open_action(&self) -> &'static str;
-	/// Button that opens this request in the app on the same phone.
+	/// Button that opens this request or action in the app on the same phone.
 	///
 	/// `Open the Verily app`
 	fn approve_open_app(&self) -> &'static str;
@@ -1095,6 +1187,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{amount} each, for up to {count, plural, =1{1 payout} other{{count} payouts}}`
 	fn approve_reward(&self, amount: &str, count: i64) -> String;
+	/// The request was to publish a draft with its reward.
+	///
+	/// `The reward has ended`
+	fn approve_reward_ended(&self) -> &'static str;
 	/// The change was confirmed and saved privately.
 	///
 	/// `Saved as a draft`
@@ -1147,10 +1243,42 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your agent took this back`
 	fn approve_withdrawn(&self) -> &'static str;
+	/// Below approveRewardEnded. An agent can't do it.
+	///
+	/// `Nothing was published. Open the draft to publish it yourself without the reward, or to post a new action if it has closed.`
+	fn approve_without_reward(&self) -> &'static str;
 	/// The phone is confirming the change.
 	///
 	/// `Confirming…`
 	fn approve_working(&self) -> &'static str;
+	/// Accessible label of the button Copy key of one action. It starts with that button's words.
+	///
+	/// `Copy key for “{title}”`
+	fn apps_action_key_copy(&self, title: &str) -> String;
+	/// Accessible label of the key of one action.
+	///
+	/// `Key for “{title}”`
+	fn apps_action_key_label(&self, title: &str) -> String;
+	/// Explains the list of actions that an App confirms. The list is limited, so it never claims to be complete.
+	///
+	/// `The newest ones, each with the key that your server names it by.`
+	fn apps_actions_body(&self) -> &'static str;
+	/// Shown when none of a creator's recent actions names the App. proof is what the editor calls an App's confirmation.
+	///
+	/// `None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App.`
+	fn apps_actions_empty(&self, proof: &str) -> String;
+	/// Heading of the list of a creator's own actions that an App confirms.
+	///
+	/// `Actions this App confirms`
+	fn apps_actions_heading(&self) -> &'static str;
+	/// Shown when none of a creator's recent actions names a revoked App.
+	///
+	/// `None of your recent actions uses this App.`
+	fn apps_actions_none(&self) -> &'static str;
+	/// Explains the list of actions that a revoked App confirmed.
+	///
+	/// `Nobody can start an action that a revoked App confirms. Pause the live ones in Create.`
+	fn apps_actions_revoked(&self) -> &'static str;
 	/// How many of an App's keys still work.
 	///
 	/// `{count, plural, =0{No active keys} =1{1 active key} other{{count} active keys}}`
@@ -1159,37 +1287,33 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Back to your Apps`
 	fn apps_back_to_apps(&self) -> &'static str;
-	/// How many actions an App confirms.
-	///
-	/// `{count, plural, =0{No actions use it yet} =1{1 action uses it} other{{count} actions use it}}`
-	fn apps_bound_actions(&self, count: i64) -> String;
 	/// Confirmation outcome: Verily counted it.
 	///
 	/// `Accepted`
 	fn apps_confirmation_accepted(&self) -> &'static str;
-	/// The participant's attempt status after a confirmation.
+	/// The title of the action that a confirmation counted for.
 	///
-	/// `Attempt: {status}`
-	fn apps_confirmation_attempt(&self, status: &str) -> String;
-	/// The machine-readable reason the App's server received, for developers matching logs.
+	/// `Action: {title}`
+	fn apps_confirmation_action(&self, title: &str) -> String;
+	/// The machine-readable answer the App's server received, for developers matching logs.
 	///
-	/// `Response code {code}`
+	/// `Code: {code}`
 	fn apps_confirmation_code(&self, code: &str) -> String;
-	/// The confirmation's event id and action key.
+	/// The confirmation's event id, as the App sent it, for matching the App's own logs.
 	///
-	/// `Event {eventId} for {actionKey}`
-	fn apps_confirmation_event(&self, event_id: &str, action_key: &str) -> String;
-	/// When Verily received a confirmation.
-	///
-	/// `Received {date}`
-	fn apps_confirmation_received(&self, date: &str) -> String;
+	/// `Event ID: {eventId}`
+	fn apps_confirmation_event(&self, event_id: &str) -> String;
 	/// Confirmation outcome: Verily did not count it.
 	///
 	/// `Rejected`
 	fn apps_confirmation_rejected(&self) -> &'static str;
+	/// Explains the confirmation log.
+	///
+	/// `Events your App sent and what Verily made of them, newest first.`
+	fn apps_confirmations_body(&self) -> &'static str;
 	/// Shown when an App has sent no confirmations.
 	///
-	/// `No confirmations yet. They show up here as your App sends them.`
+	/// `No confirmations yet. They show up here once your App sends them.`
 	fn apps_confirmations_empty(&self) -> &'static str;
 	/// Shown when confirmations fail to load.
 	///
@@ -1203,10 +1327,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading confirmations…`
 	fn apps_confirmations_loading(&self) -> &'static str;
-	/// Button that loads older confirmations.
+	/// Under the explanation of the confirmation log. Also true for a request over the limit, one held for safety, and an event id sent again with other fields.
 	///
-	/// `Load older`
-	fn apps_confirmations_more(&self) -> &'static str;
+	/// `A request that Verily didn't decide on, for example with a wrong key or a malformed body, isn't listed. Check the answer your server got.`
+	fn apps_confirmations_unlisted(&self) -> &'static str;
 	/// Explains the webhook call log.
 	///
 	/// `Calls and your server's responses, newest first.`
@@ -1299,6 +1423,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your server's answer was too large.`
 	fn apps_delivery_too_large(&self) -> &'static str;
+	/// A webhook call wasn't sent because of a problem at Verily.
+	///
+	/// `Webhooks aren't available right now. This isn't a problem with your server.`
+	fn apps_delivery_unavailable(&self) -> &'static str;
+	/// Verily chose not to send a webhook event, for example because the App may no longer receive it. It never says why.
+	///
+	/// `Verily held this event back. This isn't a problem with your server.`
+	fn apps_delivery_withheld(&self) -> &'static str;
 	/// Empty state body before any App is registered.
 	///
 	/// `Register one above to get its key.`
@@ -1347,14 +1479,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily will try again.`
 	fn apps_event_status_pending(&self) -> &'static str;
-	/// Explains the example confirmation request.
+	/// Name of a webhook event that the App's owner sent as a test.
 	///
-	/// `When someone does the action in your App, send this from your server. The subject is the link code the participant copies from the action in Verily.`
-	fn apps_guide_body(&self) -> &'static str;
-	/// Shown after the example request was copied.
+	/// `Test call`
+	fn apps_event_test(&self) -> &'static str;
+	/// Says what Verily answers to the example request when it worked.
 	///
-	/// `Example copied`
-	fn apps_guide_copied(&self) -> &'static str;
+	/// `If it worked, Verily answers HTTP 202 with “accepted”. You'll find it under “Confirmations” too.`
+	fn apps_guide_answer(&self) -> &'static str;
+	/// Explains when an App sends a confirmation. mode is what the editor calls an App that tells Verily.
+	///
+	/// `When someone does an action set to “{mode}”, your server sends one request.`
+	fn apps_guide_body(&self, mode: &str) -> String;
 	/// Button that copies the example request.
 	///
 	/// `Copy example`
@@ -1363,10 +1499,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Send a confirmation`
 	fn apps_guide_heading(&self) -> &'static str;
-	/// Explains the responses to a confirmation.
+	/// Button that shows the example request.
 	///
-	/// `Verily answers accepted, duplicate, or rejected with a reason. Sending the same eventId again is safe.`
-	fn apps_guide_responses(&self) -> &'static str;
+	/// `Show an example`
+	fn apps_guide_show(&self) -> &'static str;
+	/// Explains the values of the example request. show is the button that shows a participant's code.
+	///
+	/// `Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you.`
+	fn apps_guide_values(&self, show: &str) -> String;
+	/// Button that copies the App's ID.
+	///
+	/// `Copy App ID`
+	fn apps_id_copy(&self) -> &'static str;
+	/// Label above the App's ID.
+	///
+	/// `App ID`
+	fn apps_id_label(&self) -> &'static str;
 	/// Explains what a Verily App is and how participants see it.
 	///
 	/// `Participants see that your app confirmed the action. Verily doesn't check the action itself.`
@@ -1399,10 +1547,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `An App can have two working keys. Revoke one to make another.`
 	fn apps_key_limit(&self) -> &'static str;
-	/// Shown for an App key that has never been used.
+	/// Shown for an App key without a date of its last use. It may be new, or from before Verily kept that date, so this doesn't say that it was never used.
 	///
-	/// `Not used yet`
-	fn apps_key_never_used(&self) -> &'static str;
+	/// `No use recorded`
+	fn apps_key_no_use(&self) -> &'static str;
 	/// When an App key was revoked.
 	///
 	/// `Revoked {date}`
@@ -1427,6 +1575,26 @@ pub trait Messages: Send + Sync {
 	///
 	/// `I've saved both`
 	fn apps_keys_saved(&self) -> &'static str;
+	/// Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is.
+	///
+	/// `People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return.`
+	fn apps_link_body(&self) -> &'static str;
+	/// Button that copies the finished address that people open to link the App.
+	///
+	/// `Copy link address`
+	fn apps_link_copy(&self) -> &'static str;
+	/// Accessible label of the button Copy link address. uri is the redirect URI that people return to. It starts with that button's words.
+	///
+	/// `Copy link address for {uri}`
+	fn apps_link_copy_for(&self, uri: &str) -> String;
+	/// Label above the finished address that people open to link the App.
+	///
+	/// `Link address`
+	fn apps_link_label(&self) -> &'static str;
+	/// Shown under a redirect URI that Verily keeps but never sends people back to after linking, for example because phones don't open it.
+	///
+	/// `People can't link with this address. Use one like https://example.com/verily or com.example.app://verily.`
+	fn apps_link_unusable(&self) -> &'static str;
 	/// Heading above the list of Apps.
 	///
 	/// `Registered apps`
@@ -1455,6 +1623,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Name your app.`
 	fn apps_name_required(&self) -> &'static str;
+	/// Shown when the creator already has an active App with the name they typed.
+	///
+	/// `You already have an App with this name.`
+	fn apps_name_taken(&self) -> &'static str;
 	/// Validation message when the App name is too long.
 	///
 	/// `Keep the name to 80 characters or fewer.`
@@ -1483,41 +1655,49 @@ pub trait Messages: Send + Sync {
 	///
 	/// `That's a lot of requests in a short time. Wait a little, then try again.`
 	fn apps_rate_limited(&self) -> &'static str;
-	/// Reason: the attempt for this period was already finished.
+	/// Reason: the App only answers Verily's calls about this action, and the event didn't say which. “Verily asks it” is the choice in the editor.
 	///
-	/// `Already counted for this period`
-	fn apps_reason_already_complete(&self) -> &'static str;
+	/// `This action is set to “Verily asks it”, so the event has to name the attempt. Use the one from Verily's call.`
+	fn apps_reason_attempt_missing(&self) -> &'static str;
 	/// Reason: the confirmation counted.
 	///
-	/// `Counted toward the attempt`
+	/// `Verily counted it as proof.`
 	fn apps_reason_confirmed(&self) -> &'static str;
+	/// Reason: the event named an attempt that Verily hadn't asked about, or whose question was answered or is over.
+	///
+	/// `Verily wasn't waiting for an answer about that attempt. Name an attempt only to answer Verily's call, within 24 hours.`
+	fn apps_reason_not_asked(&self) -> &'static str;
 	/// Reason fallback for a code the app does not know.
 	///
-	/// `Not counted`
+	/// `Not counted.`
 	fn apps_reason_other(&self) -> &'static str;
 	/// Reason: occurredAt was outside the accepted range.
 	///
-	/// `The time was too far from now`
+	/// `Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock.`
 	fn apps_reason_out_of_range(&self) -> &'static str;
-	/// Reason: occurredAt was outside the current daily period.
+	/// Reason: occurredAt was outside the current daily period and its grace.
 	///
-	/// `It happened outside the current period`
+	/// `It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends.`
 	fn apps_reason_outside_period(&self) -> &'static str;
-	/// Reason: occurredAt was outside the action's open dates.
+	/// Reason: occurredAt was before the link, the start or the action's dates, or after them, or the action is paused, full or ended.
 	///
-	/// `It happened outside the action's dates`
+	/// `It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events.`
 	fn apps_reason_outside_window(&self) -> &'static str;
-	/// Reason: the action is paused, full, or held.
+	/// Reason: the attempt is no longer waiting for proof, or the action closed after the event happened.
 	///
-	/// `The action isn't taking proof right now`
+	/// `This person's attempt already has a result or is being checked, or the action wasn't open when Verily got this.`
 	fn apps_reason_unavailable(&self) -> &'static str;
-	/// Reason: the action key matched no live action.
+	/// Reason: the action key matched none of the owner's actions. “action” is the name of a field.
 	///
-	/// `No live action has that key`
+	/// `None of your actions has that key. Check “action” in the request.`
 	fn apps_reason_unknown_action(&self) -> &'static str;
+	/// Reason: the participant hasn't started the action for the event's day, or the event named another attempt.
+	///
+	/// `This person has no matching attempt. They have to start the action in Verily first, every day if it's daily.`
+	fn apps_reason_unknown_attempt(&self) -> &'static str;
 	/// Reason: the subject matched no linked participant.
 	///
-	/// `No participant has that link code`
+	/// `Nobody linked to your App has that subject. Someone who unlinks and links again gets a new one.`
 	fn apps_reason_unknown_subject(&self) -> &'static str;
 	/// Adds the typed redirect URI.
 	///
@@ -1585,7 +1765,7 @@ pub trait Messages: Send + Sync {
 	fn apps_register(&self) -> &'static str;
 	/// Shown when registering an App fails.
 	///
-	/// `We couldn't register your app. Check if another active app uses that name and try again.`
+	/// `We couldn't register your app. Check its name and your connection, then try again.`
 	fn apps_register_failed(&self) -> &'static str;
 	/// Heading of the form that registers an App.
 	///
@@ -1595,9 +1775,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Revoke this App`
 	fn apps_revoke_app(&self) -> &'static str;
-	/// Explains revoking an App.
+	/// Explains revoking an App. It counts for its live actions, too, and for people who have started one.
 	///
-	/// `Its keys stop working and people can no longer link their accounts to it. This can't be undone.`
+	/// `Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone.`
 	fn apps_revoke_app_body(&self) -> &'static str;
 	/// Title of the dialog that confirms revoking an App.
 	///
@@ -1627,6 +1807,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Keep this secret only on {appName}'s server. Use it to check that each webhook call came from Verily.`
 	fn apps_secret_body(&self, app_name: &str) -> String;
+	/// The owner asked for a new signing secret on a page that showed an older one, or none.
+	///
+	/// `This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it.`
+	fn apps_secret_changed(&self) -> &'static str;
 	/// Copies a newly issued signing secret.
 	///
 	/// `Copy secret`
@@ -1651,9 +1835,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Issue one so your server can check that each call came from Verily.`
 	fn apps_secret_none_help(&self) -> &'static str;
-	/// After a rotation, until when the previous secret keeps signing.
+	/// Under appsSecretVersion after a rotation, until when the previous secret keeps signing.
 	///
-	/// `Calls are signed with both this secret and the previous one until {date}, so you can switch over without missing any.`
+	/// `The previous one also signs until {date}.`
 	fn apps_secret_overlap(&self, date: &str) -> String;
 	/// Issues a new signing secret, replacing the current one.
 	///
@@ -1683,6 +1867,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Software that confirms actions for you`
 	fn apps_subtitle(&self) -> &'static str;
+	/// The App's server accepted a test event.
+	///
+	/// `It works. Your server answered HTTP {code}.`
+	fn apps_test_delivered(&self, code: i64) -> String;
+	/// An App that is stopped for safety, during a review or for good, can't get a test event. The page behind hubAppealsOpen shows safetyState.
+	///
+	/// `We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.`
+	fn apps_test_held(&self) -> &'static str;
+	/// No result of a test event after about 30 seconds.
+	///
+	/// `This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”.`
+	fn apps_test_late(&self) -> &'static str;
+	/// An App gets no more test events for now.
+	///
+	/// `You've sent 10 tests in 10 minutes. Try again in a few minutes.`
+	fn apps_test_limit(&self) -> &'static str;
+	/// The App's server answered a test event with a status that doesn't count as received.
+	///
+	/// `Your server answered HTTP {code}. Verily needs an answer from 200 to 299.`
+	fn apps_test_refused(&self, code: i64) -> String;
+	/// Button that sends one test event to an App's saved webhook address.
+	///
+	/// `Send a test`
+	fn apps_test_send(&self) -> &'static str;
+	/// Why the test button is off while the webhook address has an unsaved change.
+	///
+	/// `Save your changes first. A test goes to the saved address.`
+	fn apps_test_unsaved(&self) -> &'static str;
+	/// A test event was sent, and its result isn't known yet.
+	///
+	/// `Waiting for your server's answer…`
+	fn apps_test_waiting(&self) -> &'static str;
 	/// Title of the Verily Apps page.
 	///
 	/// `Your Apps`
@@ -1759,6 +1975,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Not accepted`
 	fn attempt_status_rejected(&self) -> &'static str;
+	/// An attempt whose proof is still missing and can't be sent any more, or not right now.
+	///
+	/// `Not finished`
+	fn attempt_status_unfinished(&self) -> &'static str;
 	/// Attempt status: the proof passed.
 	///
 	/// `Verified`
@@ -1767,6 +1987,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Checking your proof`
 	fn attempt_status_verifying(&self) -> &'static str;
+	/// Under 'This action isn't taking proof right now'. Verily doesn't know here which of them it is.
+	///
+	/// `It may be paused, full or over. You can check again later.`
+	fn capture_action_closed_body(&self) -> &'static str;
+	/// Title when the action was paused, filled up or ended after someone started it.
+	///
+	/// `This action isn't taking proof right now`
+	fn capture_action_closed_title(&self) -> &'static str;
 	/// Guidance before recording audio proof.
 	///
 	/// `Hold your phone close and speak clearly.`
@@ -1787,6 +2015,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Record audio`
 	fn capture_audio_title(&self) -> &'static str;
+	/// A choice before taking a photo or filming: the camera on the back of the phone.
+	///
+	/// `Back camera`
+	fn capture_camera_back(&self) -> &'static str;
+	/// A choice before taking a photo or filming: the camera beside the screen.
+	///
+	/// `Front camera`
+	fn capture_camera_front(&self) -> &'static str;
 	/// Explains how to turn camera access back on.
 	///
 	/// `Allow camera access for Verily in your phone's settings. Proof can only be captured live, here in the app.`
@@ -1827,6 +2063,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Close without sending`
 	fn capture_close(&self) -> &'static str;
+	/// Shown when a venue code ran out or somebody already used it. Each one works once.
+	///
+	/// `That code can't be used any more. Ask for a new one at the venue, then scan it.`
+	fn capture_code_over(&self) -> &'static str;
+	/// Shown when someone scanned or typed a code that isn't a venue code of this action.
+	///
+	/// `That code isn't for this action. Scan the one that's shown at the venue.`
+	fn capture_code_wrong(&self) -> &'static str;
 	/// Reassures that the capture was kept and can be sent once there is room.
 	///
 	/// `You've sent as much as you can in one day. This one is still on this phone, so send it again later.`
@@ -1839,10 +2083,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{elapsed} of {limit}`
 	fn capture_elapsed(&self, elapsed: &str, limit: &str) -> String;
-	/// Tooltip of the button that switches between front and back cameras.
-	///
-	/// `Switch camera`
-	fn capture_flip_camera(&self) -> &'static str;
 	/// Explains the device check in plain words.
 	///
 	/// `This action needs proof from a phone that can confirm it captured it live. Try again, or use another phone.`
@@ -2067,10 +2307,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Use this motion proof`
 	fn capture_motion_use_proof(&self) -> &'static str;
-	/// Button that opens this app's system settings.
-	///
-	/// `Open settings`
-	fn capture_open_settings(&self) -> &'static str;
 	/// Title for an unexpected capture problem.
 	///
 	/// `That didn't work`
@@ -2155,7 +2391,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily can't take any more uploads for this proof.`
 	fn capture_send_limit_body(&self) -> &'static str;
-	/// Title when one proof was uploaded as often as Verily allows.
+	/// Title when one proof was uploaded, started or given another word as often as Verily allows.
 	///
 	/// `That's too many tries`
 	fn capture_send_limit_title(&self) -> &'static str;
@@ -2163,6 +2399,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Sending your proof…`
 	fn capture_sending(&self) -> &'static str;
+	/// Under 'That's too many tries', when someone started the same proof too often within an hour.
+	///
+	/// `Wait up to an hour, then try again.`
+	fn capture_start_limit_body(&self) -> &'static str;
 	/// Shutter button for photo proof.
 	///
 	/// `Take photo`
@@ -2195,6 +2435,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Getting ready to capture…`
 	fn capture_window_loading(&self) -> &'static str;
+	/// Under 'That's too many tries', when someone started a proof with a spoken word so often that there is no new word for it. Nothing was recorded or sent yet.
+	///
+	/// `Verily can't give you another word for this proof.`
+	fn capture_word_limit_body(&self) -> &'static str;
 	/// Shown for a moment beside a copy button once it copied.
 	///
 	/// `Copied`
@@ -2203,6 +2447,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `That didn't copy. Select the text instead.`
 	fn copy_failed(&self) -> &'static str;
+	/// Shown beside a button that copies a link when the clipboard refused it. No full stop, because it would look like part of the link.
+	///
+	/// `That didn't copy. The link is {link}`
+	fn copy_link_failed(&self, link: &str) -> String;
 	/// Closes a debug-only developer surface.
 	///
 	/// `Close`
@@ -2315,6 +2563,30 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Try again`
 	fn dialog_retry(&self) -> &'static str;
+	/// Shown when a searched part of the map has no live actions within 25 km.
+	///
+	/// `No live actions around here right now. Move the map to look somewhere else.`
+	fn do_area_empty_body(&self) -> &'static str;
+	/// Replaces the explanation of Nearby after searching a part of the map.
+	///
+	/// `Showing actions around the area you searched on the map.`
+	fn do_area_explain(&self) -> &'static str;
+	/// Shown under the Do map when someone moved it to where none of the shown actions are.
+	///
+	/// `No pins on this part of the map. The closest one is about {km} km from its middle.`
+	fn do_area_outside(&self, km: i64) -> String;
+	/// Button under the Do map, after moving it, that looks for actions around the middle of the map.
+	///
+	/// `Search this area`
+	fn do_area_search(&self) -> &'static str;
+	/// Shown under the Do map while the area on it is searched.
+	///
+	/// `Looking for actions here…`
+	fn do_area_searching(&self) -> &'static str;
+	/// Shown instead of the search button while the Do map shows more than one search covers.
+	///
+	/// `Zoom in to search this area.`
+	fn do_area_too_wide(&self) -> &'static str;
 	/// Who posted an action. Name is their public display name.
 	///
 	/// `by {name}`
@@ -2383,10 +2655,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Show {count} actions including {title}`
 	fn do_map_cluster(&self, count: i64, title: &str) -> String;
-	/// Abbreviation for east, the right edge of the north-up map.
-	///
-	/// `E`
-	fn do_map_east(&self) -> &'static str;
 	/// Body when none of the shown actions has a place.
 	///
 	/// `None of these actions has a place on the map. Switch to the list to see them.`
@@ -2415,10 +2683,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `↑ North · About {km} km across`
 	fn do_map_scale(&self, km: i64) -> String;
-	/// Abbreviation for west, the left edge of the north-up map.
+	/// Button under the Do map that brings every pin back into view after moving the map.
 	///
-	/// `W`
-	fn do_map_west(&self) -> &'static str;
+	/// `Show every place`
+	fn do_map_show_all(&self) -> &'static str;
 	/// Body when location permission was permanently denied.
 	///
 	/// `Turn location on for Verily in your phone's settings to see nearby actions.`
@@ -2487,7 +2755,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Use my location`
 	fn do_nearby_use_location(&self) -> &'static str;
-	/// Opens the system settings for Verily.
+	/// Opens this app's page in the system settings.
 	///
 	/// `Open settings`
 	fn do_open_settings(&self) -> &'static str;
@@ -2611,6 +2879,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `People will see “Confirmed by {appName}”.`
 	fn editor_app_trust(&self, app_name: &str) -> String;
+	/// Shown when an action can't go live because of its App, and the action can't be changed any more.
+	///
+	/// `The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.`
+	fn editor_app_unavailable(&self) -> &'static str;
 	/// Shown when the creator's Apps fail to load.
 	///
 	/// `Your Apps didn't load.`
@@ -2639,6 +2911,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This draft was changed somewhere else, so it wasn't published.`
 	fn editor_changed_unpublished(&self) -> &'static str;
+	/// Shown when a creator publishes a draft that has closed and whose funded reward has ended, so its dates can't change any more. The money may be back already.
+	///
+	/// `This wasn't published, because its closing date has passed and nobody could do it. Take back any money that's still in escrow, then post a new action with a later date.`
+	fn editor_closed_unpublished(&self) -> &'static str;
 	/// Validation for dates.
 	///
 	/// `It has to close after it opens.`
@@ -2647,6 +2923,30 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Closes`
 	fn editor_closes_label(&self) -> &'static str;
+	/// Choice under editorClosesLabel: no closing date.
+	///
+	/// `No end date`
+	fn editor_closes_never(&self) -> &'static str;
+	/// What editorClosesNever means, under the choices.
+	///
+	/// `It never closes.`
+	fn editor_closes_never_means(&self) -> &'static str;
+	/// Validation under editorClosesLabel, for an action with a reward.
+	///
+	/// `This date has passed, so nobody could earn the reward. Choose a later one.`
+	fn editor_closes_passed(&self) -> &'static str;
+	/// Shown by the save button after editorRewardStop. It speaks of the field editorClosesLabel. date is actionDateTime.
+	///
+	/// `Closing date set to {date}.`
+	fn editor_closes_set(&self, date: &str) -> String;
+	/// Shown by the save button after editorRewardStop changed both: editorCompletionsSet and editorClosesSet after each other.
+	///
+	/// `Most completions set to {count}. Closing date set to {date}.`
+	fn editor_completions_and_closes_set(&self, count: i64, date: &str) -> String;
+	/// Shown by the save button after editorRewardStop. It names the field editorMaxCompletionsLabel.
+	///
+	/// `Most completions set to {count}.`
+	fn editor_completions_set(&self, count: i64) -> String;
 	/// Minimum confidence for automatic acceptance.
 	///
 	/// `How sure the check must be: {percent}%`
@@ -2663,22 +2963,46 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Latitude runs from -90 to 90 and longitude from -180 to 180.`
 	fn editor_coordinates_invalid(&self) -> &'static str;
+	/// Under New action, when the form started as a copy of one of the creator's actions. The dates are when it opens, when it closes, and when its reward ends.
+	///
+	/// `This is a copy of “{title}”, without its dates.`
+	fn editor_copy_of(&self, title: &str) -> String;
 	/// Recurrence: each person can do it once a day.
 	///
 	/// `Every day`
 	fn editor_daily(&self) -> &'static str;
-	/// Shown when no date is set.
+	/// Label of the day field of a date. Assistive technology reads the date's name, such as Closes, before it.
 	///
-	/// `Any time`
-	fn editor_date_any_time(&self) -> &'static str;
-	/// Accessible label of the button that clears a date.
+	/// `Date`
+	fn editor_date_day(&self) -> &'static str;
+	/// Validation for a date with its own day and time fields. It covers both of them.
 	///
-	/// `Clear {label}`
-	fn editor_date_clear(&self, label: &str) -> String;
-	/// Validation for one date field.
-	///
-	/// `That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.`
+	/// `That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.`
 	fn editor_date_invalid(&self) -> &'static str;
+	/// Under a date, what the form understood. weekday is 1 for Monday to 7. date is actionDateTime. when is past or ahead, and days counts calendar days in UTC.
+	///
+	/// `{weekday, select, 1{Monday} 2{Tuesday} 3{Wednesday} 4{Thursday} 5{Friday} 6{Saturday} other{Sunday}} {date}, {when, select, past{in the past} other{{days, plural, =0{today} =1{tomorrow} other{in {days} days}}}}`
+	fn editor_date_means(&self, weekday: &str, date: &str, when: &str, days: i64) -> String;
+	/// Choice for a date: the end of this day next month.
+	///
+	/// `In a month`
+	fn editor_date_month(&self) -> &'static str;
+	/// Choice for a date: opens fields for any day and time.
+	///
+	/// `Pick a date`
+	fn editor_date_own(&self) -> &'static str;
+	/// Label of the time field of a date, beside editorDateDay.
+	///
+	/// `Time (optional)`
+	fn editor_date_time(&self) -> &'static str;
+	/// Under the day and time fields of a date while the day is blank or only partly filled in. The choices above are editorDateWeek and so on.
+	///
+	/// `Fill in the whole date, or choose something else above.`
+	fn editor_date_unfinished(&self) -> &'static str;
+	/// Choice for a date: the end of the day a week from today.
+	///
+	/// `In a week`
+	fn editor_date_week(&self) -> &'static str;
 	/// Label of the action description field.
 	///
 	/// `What people do`
@@ -2691,6 +3015,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn’t draft that action. Try rewording it or start from a template.`
 	fn editor_draft_failed(&self) -> &'static str;
+	/// Heading above what an AI draft assumed, such as which place was meant.
+	///
+	/// `We guessed`
+	fn editor_draft_guesses(&self) -> &'static str;
+	/// Below an AI draft's notes, because a drafted text could promise money that nobody has set aside.
+	///
+	/// `A draft never adds a reward. If the text mentions money, add a reward below or take it out.`
+	fn editor_draft_no_reward(&self) -> &'static str;
 	/// Shown when a template or AI draft fills the editor.
 	///
 	/// `Draft ready. Check every field before you save.`
@@ -2699,6 +3031,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We can’t draft from that text. Describe the action in your own words.`
 	fn editor_draft_refused(&self) -> &'static str;
+	/// Heading above an AI draft's safety notes.
+	///
+	/// `Keep people safe`
+	fn editor_draft_safety(&self) -> &'static str;
 	/// AI drafting is switched off or can't be reached.
 	///
 	/// `Drafting isn’t available right now. Start from a template instead.`
@@ -2715,6 +3051,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit action`
 	fn editor_edit_title(&self) -> &'static str;
+	/// Choice under editorRewardEndsLabel: payouts end when the action closes.
+	///
+	/// `When it closes`
+	fn editor_ends_at_close(&self) -> &'static str;
+	/// Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded until that escrow is closed, and the reward's section says how.
+	///
+	/// `This action can't be published yet, because the escrow for its reward doesn't match. Take back what's in it, then fund the reward again.`
+	fn editor_escrow_mismatch(&self) -> &'static str;
 	/// Validation message for an empty required field.
 	///
 	/// `Fill this in.`
@@ -2899,10 +3243,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Map for choosing where the action happens`
 	fn editor_map_label(&self) -> &'static str;
-	/// Shown instead of the place picker map when it cannot load or the platform has no map.
-	///
-	/// `Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank.`
-	fn editor_map_unavailable(&self) -> &'static str;
 	/// Label of the completion limit field.
 	///
 	/// `Most completions (optional)`
@@ -3079,6 +3419,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opens`
 	fn editor_opens_label(&self) -> &'static str;
+	/// Choice under editorOpensLabel: no opening date.
+	///
+	/// `Straight away`
+	fn editor_opens_now(&self) -> &'static str;
+	/// What editorOpensNow means, under the choices.
+	///
+	/// `It opens as soon as you publish it.`
+	fn editor_opens_now_means(&self) -> &'static str;
+	/// Under the pin map once the pin is placed, for proof that has to come from the place.
+	///
+	/// `Move the map to move the pin. The hatched circle is where proof counts.`
+	fn editor_pin_map_area_hint(&self) -> &'static str;
+	/// Under the pin map while it shows too much of the world to place a pin.
+	///
+	/// `Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out.`
+	fn editor_pin_map_find(&self) -> &'static str;
+	/// Under the pin map once the pin is placed, for proof that doesn't check location.
+	///
+	/// `Move the map to move the pin.`
+	fn editor_pin_map_hint(&self) -> &'static str;
+	/// Accessible name of the map a creator places the pin on.
+	///
+	/// `Map for placing the pin`
+	fn editor_pin_map_label(&self) -> &'static str;
+	/// Button that places the pin in the middle of the map.
+	///
+	/// `Place the pin here`
+	fn editor_pin_map_place(&self) -> &'static str;
+	/// Under the pin map once streets show and the pin isn't placed yet.
+	///
+	/// `Move the map until the pin is on your place.`
+	fn editor_pin_map_ready(&self) -> &'static str;
 	/// A coordinate is missing or a location proof has no pin.
 	///
 	/// `Enter both latitude and longitude to set the pin.`
@@ -3087,10 +3459,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Where the action happens`
 	fn editor_place_pin(&self) -> &'static str;
-	/// Hint under the place picker map.
-	///
-	/// `Tap the map to move the pin. The hatched circle is where proof counts.`
-	fn editor_place_tap_hint(&self) -> &'static str;
 	/// Model-council verification policy.
 	///
 	/// `Several independent checks (stricter)`
@@ -3215,9 +3583,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Nothing matches that`
 	fn editor_quick_check_no_matches(&self) -> &'static str;
-	/// Note in the quick-check settings: the phone's result never decides.
+	/// Note in the quick-check settings: the check runs on the server, after capture.
 	///
-	/// `People see live guidance while they capture. Verily checks the proof again itself before it counts.`
+	/// `Verily checks the proof once it's sent, so nothing guides people while they capture.`
 	fn editor_quick_check_note(&self) -> &'static str;
 	/// Label of the button that picks which thing to look for.
 	///
@@ -3255,6 +3623,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Search`
 	fn editor_quick_check_search(&self) -> &'static str;
+	/// Help under the quick check's choices in the action editor. The step names the gesture, thing or sound to everyone who opens the action.
+	///
+	/// `People see what this checks for, so don't pick the answer to a riddle.`
+	fn editor_quick_check_seen(&self) -> &'static str;
 	/// Label of the button that picks which sound to listen for.
 	///
 	/// `Sound`
@@ -3327,6 +3699,26 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Remove the rep target`
 	fn editor_remove_target(&self) -> &'static str;
+	/// Button that lets a template or an AI draft replace what the creator wrote.
+	///
+	/// `Replace it`
+	fn editor_replace(&self) -> &'static str;
+	/// Asked under “Draft it for me” when an AI draft arrives and the creator changed the form while it was being written.
+	///
+	/// `Your draft is ready, but you've changed the form since. Replace what you've written?`
+	fn editor_replace_changed(&self) -> &'static str;
+	/// Button that leaves the form as the creator wrote it, without the template or the AI draft.
+	///
+	/// `Keep what I wrote`
+	fn editor_replace_keep(&self) -> &'static str;
+	/// Asked under “Draft it for me” before an AI draft is asked for, when the form holds text the creator wrote.
+	///
+	/// `Replace what you've written with a new draft?`
+	fn editor_replace_with_draft(&self) -> &'static str;
+	/// Asked under a template that was pressed, when the form holds text the creator wrote.
+	///
+	/// `Replace what you've written with “{template}”?`
+	fn editor_replace_with_template(&self, template: &str) -> String;
 	/// Validation for the payout amount.
 	///
 	/// `Enter an amount above zero, such as 0.5, with at most 6 decimal places.`
@@ -3347,6 +3739,26 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Enter an amount and the number of payouts to see the total.`
 	fn editor_reward_budget_incomplete(&self) -> &'static str;
+	/// Shown when a draft's reward can't be funded, because the date in editorClosesLabel has passed.
+	///
+	/// `This action's closing date has passed. Choose a later one and save before you fund it.`
+	fn editor_reward_closed(&self) -> &'static str;
+	/// Shown when publishing is refused because the action closed after its reward was funded, and its dates can't change any more. escrowEndEarly on the action's page ends the reward.
+	///
+	/// `This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.`
+	fn editor_reward_closed_unpublished(&self) -> &'static str;
+	/// Validation under editorRewardEndsLabel, for a reward that ends before the date in editorOpensLabel or less than an hour after it.
+	///
+	/// `People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.`
+	fn editor_reward_end_before_opening(&self) -> &'static str;
+	/// Shown when publishing is refused because a funded reward, whose dates can't change any more, ends before the action opens. escrowEndEarly on the action's page ends it.
+	///
+	/// `This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one.`
+	fn editor_reward_end_before_opening_unpublished(&self) -> &'static str;
+	/// Shown when a draft's reward can't be funded or published, because it would be over already.
+	///
+	/// `This reward's end date has passed. Choose a later one and save before you fund it.`
+	fn editor_reward_end_passed(&self) -> &'static str;
 	/// Validation for a reward ending too late.
 	///
 	/// `A reward can stay open for a year at most.`
@@ -3365,7 +3777,7 @@ pub trait Messages: Send + Sync {
 	fn editor_reward_ended_unpublished(&self) -> &'static str;
 	/// Label of the reward end date.
 	///
-	/// `Payouts end (UTC)`
+	/// `Payouts end`
 	fn editor_reward_ends_label(&self) -> &'static str;
 	/// Section heading for the escrowed reward.
 	///
@@ -3423,17 +3835,37 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Locked in escrow`
 	fn editor_reward_status_funded(&self) -> &'static str;
+	/// Button after editorRewardUnpaid, editorRewardUnpaidCount or editorRewardUnpaidDate, which say when. It fills in editorMaxCompletionsLabel with the number of payouts, sets editorClosesLabel to the date in editorRewardEndsLabel, or both.
+	///
+	/// `Stop the action then`
+	fn editor_reward_stop(&self) -> &'static str;
 	/// Toggle that adds an escrowed reward.
 	///
 	/// `Pay people who do it`
 	fn editor_reward_toggle(&self) -> &'static str;
+	/// Under editorRewardEndsLabel, while both editorRewardUnpaidCount and editorRewardUnpaidDate apply. Don't promise that every payout is made: completions that earn nothing count towards the most completions too.
+	///
+	/// `Once payouts run out or end, people can still do this, but they won't be paid.`
+	fn editor_reward_unpaid(&self) -> &'static str;
+	/// Under editorRewardEndsLabel, while the most completions are unlimited or more than the payouts.
+	///
+	/// `After the last payout, people can still do this, but they won't be paid.`
+	fn editor_reward_unpaid_count(&self) -> &'static str;
+	/// Under editorRewardEndsLabel, while the action closes later than that date, or never.
+	///
+	/// `After payouts end, people can still do this, but they won't be paid.`
+	fn editor_reward_unpaid_date(&self) -> &'static str;
+	/// Under the reward terms while a wallet that was asked to fund them could still do it.
+	///
+	/// `Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again.`
+	fn editor_reward_waiting(&self) -> &'static str;
 	/// Heading above safety notes that came with a draft.
 	///
 	/// `Before you publish`
 	fn editor_safety_heading(&self) -> &'static str;
-	/// Shown when publishing or resuming is refused while a person reviews the action.
+	/// Shown when publishing or resuming is refused for safety, during a review or for good. The action's page shows safetyState.
 	///
-	/// `We're reviewing this action for safety, so it can't go live right now.`
+	/// `We've hidden this action for safety, so it can't go live. Its page says why.`
 	fn editor_safety_hold(&self) -> &'static str;
 	/// Button that saves the action as a private draft.
 	///
@@ -3451,10 +3883,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Draft saved.`
 	fn editor_saved(&self) -> &'static str;
-	/// How to enter the optional action window in UTC.
-	///
-	/// `Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.`
-	fn editor_schedule_dates(&self) -> &'static str;
 	/// Validation for recording lengths.
 	///
 	/// `Between 3 and 300 seconds, and the longest can't be shorter than the shortest.`
@@ -3531,6 +3959,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Title`
 	fn editor_title_label(&self) -> &'static str;
+	/// Shown before publishing to someone who never chose a public name. Name is the words that stand in for it. It reads like doCreatorBy, which people see on the action.
+	///
+	/// `People will see that it's by “{name}”.`
+	fn editor_unnamed(&self, name: &str) -> String;
+	/// Button before publishing that opens Settings, where someone chooses their public name. Use the same word as settingsTitle.
+	///
+	/// `Choose your name in Settings`
+	fn editor_unnamed_choose(&self) -> &'static str;
 	/// Button that moves the pin to the creator's position.
 	///
 	/// `Use my location`
@@ -3571,6 +4007,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It may have been removed.`
 	fn error_not_found(&self) -> &'static str;
+	/// Said when a step on an escrow that doesn't match stops before the wallet signs, because the reward was funded, or the escrow ended or closed, since the page showed it. What is true now follows. An earlier try can have been signed.
+	///
+	/// `Something has changed, so we stopped. Nothing was signed this time.`
+	fn escrow_changed(&self) -> &'static str;
 	/// Creator's reward card: the wallet sent the transaction, or may have, and the network is being read.
 	///
 	/// `Checking whether it went through. This can take a minute or two. You don't need to approve anything again.`
@@ -3639,6 +4079,58 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This escrow doesn't match what we have on record, so we stopped. Nothing was sent.`
 	fn escrow_mismatch(&self) -> &'static str;
+	/// Card for an escrow that doesn't match: it holds nothing, and can still be closed for its deposit.
+	///
+	/// `This escrow is empty. Closing it returns the small SOL deposit your wallet paid to open it.`
+	fn escrow_mismatch_empty(&self) -> &'static str;
+	/// Card for an escrow that doesn't match: button that asks before it ends the escrow.
+	///
+	/// `End this escrow early`
+	fn escrow_mismatch_end(&self) -> &'static str;
+	/// Question before an escrow that doesn't match ends early: button that opens the wallet. escrowEndKeep is next to it.
+	///
+	/// `End the escrow`
+	fn escrow_mismatch_end_confirm(&self) -> &'static str;
+	/// Question before an escrow that doesn't match ends early: the last of three consequences. Unlike escrowEndFinal, nothing happens if the wallet declines.
+	///
+	/// `You can't undo this once you've approved it in your wallet.`
+	fn escrow_mismatch_end_final(&self) -> &'static str;
+	/// Question before an escrow that doesn't match ends early: the first of three consequences.
+	///
+	/// `Nobody can earn from it, so nobody loses anything.`
+	fn escrow_mismatch_end_nobody(&self) -> &'static str;
+	/// Heading of the question before an escrow that doesn't match ends early.
+	///
+	/// `End this escrow early?`
+	fn escrow_mismatch_end_question(&self) -> &'static str;
+	/// Question before an escrow that doesn't match ends early: the second of three consequences. The days come from the escrow, not from the draft.
+	///
+	/// `{days, plural, =1{You can take the money back 1 day after it ends.} other{You can take the money back {days} days after it ends.}}`
+	fn escrow_mismatch_end_rest(&self, days: i64) -> String;
+	/// Card for an escrow that doesn't match: it has ended, and the money can't be taken back yet. The date is formatted by actionDateTime.
+	///
+	/// `This escrow has ended. You can take the money back from {date}. It doesn't come back by itself.`
+	fn escrow_mismatch_ended(&self, date: &str) -> String;
+	/// Card for an escrow that doesn't match: replaces the amount when it holds a token Verily doesn't know.
+	///
+	/// `There's money in this escrow, in another token than this reward pays, so we can't show how much.`
+	fn escrow_mismatch_other_token(&self) -> &'static str;
+	/// Card for an escrow that doesn't match: the creator can take the money back.
+	///
+	/// `You can take the money back now. It doesn't come back by itself.`
+	fn escrow_mismatch_returnable(&self) -> &'static str;
+	/// Card for an escrow that doesn't match: it hasn't ended. The date is formatted by actionDateTime.
+	///
+	/// `Nobody can earn what's in this escrow. You can take the money back from {date}, or sooner if you end the escrow early. It doesn't come back by itself.`
+	fn escrow_mismatch_running(&self, date: &str) -> String;
+	/// Card for an escrow that doesn't match: replaces escrowTakeBack when the amount can't be shown.
+	///
+	/// `Take back the money`
+	fn escrow_mismatch_take_back(&self) -> &'static str;
+	/// Heading of the card on a draft whose wallet opened an escrow with other terms than the reward's. It comes after fundingMismatch, which says what is wrong.
+	///
+	/// `Get your money back`
+	fn escrow_mismatch_title(&self) -> &'static str;
 	/// Creator's reward card: the network was read for about two minutes and doesn't show the transaction. It could still arrive, so don't say that it failed. Trying again is safe.
 	///
 	/// `We can't see it on the network yet. You can try again.`
@@ -3699,6 +4191,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We can't tell yet whether it went through. Check again before you approve anything else.`
 	fn escrow_unsettled(&self) -> &'static str;
+	/// Shown while the escrow is on chain but not finalized, so the reward doesn't count as funded yet.
+	///
+	/// `Solana has your escrow, and it's almost final. You don't need to approve anything again.`
+	fn funding_almost_there(&self) -> &'static str;
 	/// Button that opens the wallet to sign and send the escrow transaction.
 	///
 	/// `Approve in your wallet`
@@ -3707,83 +4203,39 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Check the escrow again`
 	fn funding_check_again(&self) -> &'static str;
-	/// Shown while the server verifies the escrow from chain state.
+	/// Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing.
 	///
-	/// `Checking the escrow…`
-	fn funding_confirming(&self) -> &'static str;
-	/// Explains the debug-only development escrow.
+	/// `This draft was changed somewhere else, so no money was sent.`
+	fn funding_draft_changed(&self) -> &'static str;
+	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. There may have been one that is closed by now, so don't say that no money was ever locked. The draft can be edited again.
 	///
-	/// `This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves.`
-	fn funding_dev_body(&self) -> &'static str;
-	/// Debug-only button that confirms a development escrow.
+	/// `No money is locked. You can change this draft, or fund it as it is.`
+	fn funding_lapsed(&self) -> &'static str;
+	/// Replaces fundingLapsed when the reward's end date has passed, so it can't be funded as it is. editorRewardEndPassed is shown next to it.
 	///
-	/// `Confirm development escrow`
-	fn funding_dev_confirm(&self) -> &'static str;
-	/// Heading of the debug-only local development funding step.
+	/// `No money is locked, so you can change this draft again.`
+	fn funding_lapsed_ended(&self) -> &'static str;
+	/// Shown when the escrow on chain has other terms than the draft. The card with escrowMismatchTitle follows, if its creator can end or close that escrow.
 	///
-	/// `Development escrow (developer only)`
-	fn funding_dev_heading(&self) -> &'static str;
-	/// Escrow summary row: end of payouts.
+	/// `There's an escrow, but it doesn't match this reward, so we can't use it. Once it's closed, you can change this draft and fund it again.`
+	fn funding_mismatch(&self) -> &'static str;
+	/// Replaces fundingMismatch and that card once the escrow is gone, whoever closed it. The draft can be edited and funded like any other.
 	///
-	/// `Payouts end`
-	fn funding_ends(&self) -> &'static str;
-	/// Shown when the server reports the reward funded.
-	///
-	/// `Locked in escrow`
-	fn funding_funded(&self) -> &'static str;
-	/// Shown after funding succeeds.
-	///
-	/// `{total} is in escrow. You can publish the action now.`
-	fn funding_funded_body(&self, total: &str) -> String;
-	/// Explains escrow funding.
-	///
-	/// `Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned.`
-	fn funding_intro(&self) -> &'static str;
-	/// Button that links a wallet through Mobile Wallet Adapter.
-	///
-	/// `Link a wallet`
-	fn funding_link_wallet(&self) -> &'static str;
-	/// Shown while the linked wallet loads.
-	///
-	/// `Checking your wallet…`
-	fn funding_loading(&self) -> &'static str;
+	/// `That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again.`
+	fn funding_mismatch_gone(&self) -> &'static str;
 	/// Shown on platforms that cannot sign the funding transaction.
 	///
-	/// `Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone.`
+	/// `To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.`
 	fn funding_needs_android(&self) -> &'static str;
-	/// Shown when the server has not verified the escrow.
+	/// Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one. What the check for the first one's escrow finds is shown below.
 	///
-	/// `The escrow isn't confirmed yet. Try again in a moment.`
-	fn funding_not_yet(&self) -> &'static str;
-	/// Escrow summary row: number of payouts.
+	/// `You started funding this reward with another wallet, so nothing was sent from this one.`
+	fn funding_other_wallet(&self) -> &'static str;
+	/// Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes.
 	///
-	/// `Payouts`
-	fn funding_payouts(&self) -> &'static str;
-	/// Escrow summary row: payout amount.
-	///
-	/// `Per completion`
-	fn funding_per_completion(&self) -> &'static str;
-	/// Shown while the server prepares funding.
-	///
-	/// `Preparing the escrow…`
-	fn funding_preparing(&self) -> &'static str;
-	/// Escrow summary row: when unused funds can be reclaimed.
-	///
-	/// `Refund available from`
-	fn funding_refund_from(&self) -> &'static str;
-	/// Shown when the wallet sent the funding transaction but the server can't see the escrow on chain yet.
-	///
-	/// `Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice.`
+	/// `We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice.`
 	fn funding_sent_not_visible(&self) -> &'static str;
-	/// Title of the reward funding sheet.
-	///
-	/// `Lock the reward in escrow`
-	fn funding_title(&self) -> &'static str;
-	/// Escrow summary row: total budget.
-	///
-	/// `Total locked`
-	fn funding_total(&self) -> &'static str;
-	/// Shown in release builds when the server has no real escrow.
+	/// Shown when the server has no real escrow.
 	///
 	/// `Rewards aren't available on this server yet.`
 	fn funding_unavailable(&self) -> &'static str;
@@ -3795,34 +4247,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The wallet request didn't finish. Try again.`
 	fn funding_wallet_failed(&self) -> &'static str;
-	/// Heading for the creator's linked wallet.
-	///
-	/// `Your payout wallet`
-	fn funding_wallet_heading(&self) -> &'static str;
 	/// Wallet failure: unusable response.
 	///
 	/// `Your wallet sent back something we couldn't use. Try again.`
 	fn funding_wallet_invalid(&self) -> &'static str;
-	/// Shows the linked wallet's shortened address.
-	///
-	/// `Linked wallet {address}`
-	fn funding_wallet_linked(&self, address: &str) -> String;
-	/// Shown when no payout wallet is linked.
-	///
-	/// `Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns.`
-	fn funding_wallet_needed(&self) -> &'static str;
 	/// Wallet failure: timeout.
 	///
 	/// `Your wallet didn't answer in time. Try again.`
 	fn funding_wallet_timed_out(&self) -> &'static str;
-	/// Wallet failure: no wallet available.
-	///
-	/// `No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again.`
-	fn funding_wallet_unavailable(&self) -> &'static str;
-	/// Wallet failure: wrong account.
-	///
-	/// `That's a different wallet account. Approve with the wallet you linked.`
-	fn funding_wallet_wrong_account(&self) -> &'static str;
 	/// Heading above the creator's actions.
 	///
 	/// `Your actions`
@@ -3839,6 +4271,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Open appeals`
 	fn hub_appeals_open(&self) -> &'static str;
+	/// Title of the card on Create and Me that shows only while appeals wait for this person. They can be on the person's own actions, or on anyone's for one of Verily's reviewers. Never zero.
+	///
+	/// `{count, plural, =1{1 appeal is waiting for your answer} other{{count} appeals are waiting for your answer}}`
+	fn hub_appeals_waiting(&self, count: i64) -> String;
+	/// Under hubAppealsWaiting. 'They' are the people who sent the appeals, or the one person who did.
+	///
+	/// `Their proof was rejected, and they asked for another look.`
+	fn hub_appeals_waiting_body(&self) -> &'static str;
 	/// How many active Verily Apps the creator has.
 	///
 	/// `{count, plural, =0{Register an App to confirm actions from your own software.} =1{1 App confirms actions for you.} other{{count} Apps confirm actions for you.}}`
@@ -3855,6 +4295,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Manage Apps`
 	fn hub_apps_open(&self) -> &'static str;
+	/// Button on a published action that opens the form for a new one, filled in from this one. Nothing is saved yet.
+	///
+	/// `Make a copy`
+	fn hub_copy(&self) -> &'static str;
+	/// Button that opens what a published action says, in place of Edit. Nothing in it can change any more.
+	///
+	/// `Details`
+	fn hub_details(&self) -> &'static str;
 	/// Button that opens the action editor.
 	///
 	/// `Edit`
@@ -3883,10 +4331,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Pause`
 	fn hub_pause(&self) -> &'static str;
-	/// Confirmation after pausing an action.
+	/// In place of Pause on a live action, until the server answers.
 	///
-	/// `{title} is paused. No one can start it until you publish it again.`
-	fn hub_paused(&self, title: &str) -> String;
+	/// `Pausing…`
+	fn hub_pausing(&self) -> &'static str;
 	/// Primary button that starts a new action.
 	///
 	/// `Post an action`
@@ -3899,6 +4347,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{title} is live.`
 	fn hub_published(&self, title: &str) -> String;
+	/// In place of Publish on a paused action, until the server answers.
+	///
+	/// `Publishing…`
+	fn hub_publishing(&self) -> &'static str;
 	/// Button on a creator's action that opens it where they manage its reward.
 	///
 	/// `Your reward`
@@ -3919,14 +4371,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The reward needs funding before this action can go live.`
 	fn hub_reward_needs_funding(&self) -> &'static str;
-	/// Action status: finished.
+	/// Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do.
 	///
-	/// `Completed`
-	fn hub_status_completed(&self) -> &'static str;
+	/// `Its App can't confirm it`
+	fn hub_status_app_unavailable(&self) -> &'static str;
 	/// Action status: not published yet.
 	///
 	/// `Draft`
 	fn hub_status_draft(&self) -> &'static str;
+	/// Action status: hidden for safety, during a review or for good. safetyState on the action's page says which.
+	///
+	/// `We've hidden this action for safety. Its page says why.`
+	fn hub_status_held(&self) -> &'static str;
 	/// Action status: published and open to participants.
 	///
 	/// `Live`
@@ -3963,6 +4419,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `View action`
 	fn hub_view(&self) -> &'static str;
+	/// Read out for the QR code under liveProofInApp.
+	///
+	/// `Code that opens this on your phone`
+	fn live_proof_code(&self) -> &'static str;
+	/// Takes the place of the button that starts a capture, in a browser or on a computer. Only the phone app can capture proof.
+	///
+	/// `You take the proof live, in the Verily app on your phone.`
+	fn live_proof_in_app(&self) -> &'static str;
 	/// On the audio recorder: the sound is checked on the server after recording.
 	///
 	/// `Verily listens for “{label}” after you finish`
@@ -4491,6 +4955,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This device can't share its location. Open Verily on your phone instead.`
 	fn location_unavailable(&self) -> &'static str;
+	/// Credit in the corner of a map, which links to OpenStreetMap's copyright page. Its licence asks for these words.
+	///
+	/// `© OpenStreetMap contributors`
+	fn map_credit_data(&self) -> &'static str;
+	/// Credit in the corner of a map, which links to openmaptiles.org. Its licence asks for these words.
+	///
+	/// `© OpenMapTiles`
+	fn map_credit_tiles(&self) -> &'static str;
+	/// Accessible label of the right arrow under a map.
+	///
+	/// `Move the map east`
+	fn map_move_east(&self) -> &'static str;
+	/// Accessible label of the up arrow under a map.
+	///
+	/// `Move the map north`
+	fn map_move_north(&self) -> &'static str;
+	/// Accessible label of the down arrow under a map.
+	///
+	/// `Move the map south`
+	fn map_move_south(&self) -> &'static str;
+	/// Accessible label of the left arrow under a map.
+	///
+	/// `Move the map west`
+	fn map_move_west(&self) -> &'static str;
+	/// Accessible label of the button that shows a smaller area of a map in more detail.
+	///
+	/// `Zoom in`
+	fn map_zoom_in(&self) -> &'static str;
+	/// Accessible label of the button that shows a larger area of a map.
+	///
+	/// `Zoom out`
+	fn map_zoom_out(&self) -> &'static str;
 	/// Opens the appeal form for a rejected attempt.
 	///
 	/// `Appeal`
@@ -4507,6 +5003,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Cancel`
 	fn me_appeal_cancel(&self) -> &'static str;
+	/// An appeal was sent after the last moment for it.
+	///
+	/// `The time to appeal this has passed.`
+	fn me_appeal_closed(&self) -> &'static str;
+	/// Under a refused proof that can't be appealed any more.
+	///
+	/// `You could appeal this until {date}.`
+	fn me_appeal_ended(&self, date: &str) -> String;
 	/// An appeal could not be submitted.
 	///
 	/// `We couldn't send your appeal. Please try again.`
@@ -4515,6 +5019,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal sent · waiting for the creator`
 	fn me_appeal_pending(&self) -> &'static str;
+	/// Under an open appeal whose recording is deleted by now.
+	///
+	/// `Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more.`
+	fn me_appeal_proof_gone(&self) -> &'static str;
+	/// Above the button that sends an appeal: the action's creator or a Verily reviewer then sees the rejected photo or recording.
+	///
+	/// `Whoever decides your appeal can open your proof until it's decided.`
+	fn me_appeal_proof_shared(&self) -> &'static str;
 	/// Explains the appeal reason's maximum length.
 	///
 	/// `Up to 1,000 characters.`
@@ -4543,6 +5055,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal this decision`
 	fn me_appeal_title(&self) -> &'static str;
+	/// Under a refused proof: the last moment to appeal.
+	///
+	/// `You can appeal until {date}.`
+	fn me_appeal_until(&self, date: &str) -> String;
+	/// Opens the action of an attempt that isn't finished.
+	///
+	/// `Carry on`
+	fn me_attempt_continue(&self) -> &'static str;
 	/// When an attempt began.
 	///
 	/// `Started {date}`
@@ -4671,26 +5191,82 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Linking a wallet needs Verily on Android with a Solana wallet app installed.`
 	fn me_wallet_unsupported(&self) -> &'static str;
+	/// Shown instead of the buttons to the reviewer whose decision is appealed.
+	///
+	/// `You made this decision, so another reviewer has to answer the appeal.`
+	fn moderation_another_reviewer(&self) -> &'static str;
 	/// Status shown on a reported case in the moderation queue.
 	///
 	/// `{status, select, open{Open} under_review{Under review} appealed{Appealed} other{Status unavailable}}`
 	fn moderation_case_status(&self, status: &str) -> String;
+	/// Shown when a reviewer's decision wasn't saved, because someone else decided the report or its owner appealed in the meantime.
+	///
+	/// `This report changed while you had it open. Read it again before you decide.`
+	fn moderation_changed(&self) -> &'static str;
 	/// Clears the case without removing the reported item.
 	///
 	/// `Clear case`
 	fn moderation_clear_case(&self) -> &'static str;
+	/// Shown above the reports when a reviewer's decision came after someone else's. The report itself has left the list.
+	///
+	/// `That report was already decided, so your decision wasn't saved.`
+	fn moderation_decided_first(&self) -> &'static str;
+	/// Shown when the reported item was deleted.
+	///
+	/// `What was reported no longer exists.`
+	fn moderation_gone(&self) -> &'static str;
 	/// Shown to a reviewer when the reported item is out of use while the case is open.
 	///
 	/// `On hold until this is decided.`
 	fn moderation_held(&self) -> &'static str;
+	/// Takes the reported item out of use.
+	///
+	/// `Put on hold`
+	fn moderation_hold(&self) -> &'static str;
+	/// Confirms the hold that the report itself caused.
+	///
+	/// `Keep on hold`
+	fn moderation_keep_hold(&self) -> &'static str;
+	/// Grants the owner's appeal and puts the item back in use.
+	///
+	/// `Lift the decision`
+	fn moderation_lift(&self) -> &'static str;
+	/// Shown when one report fails to load.
+	///
+	/// `We couldn't load this report`
+	fn moderation_load_failed(&self) -> &'static str;
+	/// Shown while one report loads.
+	///
+	/// `Loading the report…`
+	fn moderation_loading(&self) -> &'static str;
 	/// Records a removal decision for the reported item.
 	///
 	/// `Mark as removed`
 	fn moderation_mark_removed(&self) -> &'static str;
+	/// Opens the reported item, the steps so far and the decision buttons.
+	///
+	/// `See the report`
+	fn moderation_open(&self) -> &'static str;
 	/// Why a reported item was reported, shown to a reviewer.
 	///
 	/// `{reason, select, spam{Spam} harassment{Harassment} hate{Hate} sexual_exploitation{Sexual exploitation} child_safety{Child safety} violence{Violence} self_harm{Self-harm} dangerous_activity{Dangerous activity} privacy{Privacy} fraud{Fraud} other{Something else}}`
 	fn moderation_reason(&self, reason: &str) -> String;
+	/// Heading above the reported item in its owner's words.
+	///
+	/// `What was reported`
+	fn moderation_reported_title(&self) -> &'static str;
+	/// Heading of one step in a report, above the note written with it.
+	///
+	/// `{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} other{Changed}}`
+	fn moderation_step(&self, action: &str) -> String;
+	/// What kind of thing a report is about, above its reason.
+	///
+	/// `{kind, select, action{Reported action} attempt{Reported attempt} account{Reported account} app{Reported App} other{Reported item}}`
+	fn moderation_target(&self, kind: &str) -> String;
+	/// Turns the owner's appeal down.
+	///
+	/// `Keep the decision`
+	fn moderation_uphold(&self) -> &'static str;
 	/// Explains that the live count is a guide and the recording is what gets checked.
 	///
 	/// `The live count helps you pace yourself. Your recording is what gets checked after you submit.`
@@ -5109,7 +5685,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_app_unreachable(&self) -> &'static str;
 	/// Public reason capture_not_verified.
 	///
-	/// `Your phone couldn't vouch for this capture. Record it again in Verily.`
+	/// `Your phone couldn't vouch for this capture.`
 	fn proof_reason_capture_not_verified(&self) -> &'static str;
 	/// Public reason challenge_word_missing.
 	///
@@ -5117,7 +5693,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_challenge_word_missing(&self) -> &'static str;
 	/// Public reason challenge_word_not_heard.
 	///
-	/// `We couldn't hear your word. Say it clearly and record again.`
+	/// `We couldn't hear the word you were asked to say.`
 	fn proof_reason_challenge_word_not_heard(&self) -> &'static str;
 	/// Public reason challenge_word_too_early.
 	///
@@ -5127,9 +5703,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily is checking your proof.`
 	fn proof_reason_checking(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your phone's clock didn't match the time.`
+	fn proof_reason_clock_wrong(&self) -> &'static str;
 	/// Public reason code_not_matched.
 	///
-	/// `That code isn't this place's code. Scan the one shown here.`
+	/// `That code wasn't this place's code.`
 	fn proof_reason_code_not_matched(&self) -> &'static str;
 	/// Public reason location_not_precise.
 	///
@@ -5139,13 +5719,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.`
 	fn proof_reason_location_too_old(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your location wasn't clear enough to check.`
+	fn proof_reason_location_unclear(&self) -> &'static str;
 	/// Public reason proof_missing.
 	///
 	/// `Some proof is still missing. Finish every step first.`
 	fn proof_reason_missing(&self) -> &'static str;
 	/// Public reason motion_not_matched.
 	///
-	/// `The movement didn't match what this action asks for. Try again.`
+	/// `The movement didn't match what this action asks for.`
 	fn proof_reason_motion_not_matched(&self) -> &'static str;
 	/// Public reason needs_review.
 	///
@@ -5179,10 +5763,58 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The recording was too short or too long for this action.`
 	fn proof_reason_recording_length(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your phone put you outside this action's area.`
+	fn proof_reason_wrong_place(&self) -> &'static str;
+	/// Explains what happens to a report.
+	///
+	/// `A person reads it. We never tell the creator who sent it.`
+	fn report_body(&self) -> &'static str;
+	/// How long the words of a report may be.
+	///
+	/// `10 to 1,000 characters.`
+	fn report_details_helper(&self) -> &'static str;
+	/// Label of the field for the report's own words.
+	///
+	/// `What did you see?`
+	fn report_details_label(&self) -> &'static str;
+	/// Shown in the report form, because nobody at Verily can answer an emergency.
+	///
+	/// `If someone is in danger right now, contact your local emergency services first.`
+	fn report_emergency(&self) -> &'static str;
+	/// A report could not be sent.
+	///
+	/// `We couldn't send your report. Please try again.`
+	fn report_failed(&self) -> &'static str;
+	/// Shown when someone reached the daily limit of reports about one other person.
+	///
+	/// `You've reported this creator many times today. Please try again tomorrow.`
+	fn report_limited(&self) -> &'static str;
+	/// Opens the form to report an action, at the end of its page.
+	///
+	/// `Report this action`
+	fn report_open(&self) -> &'static str;
+	/// Sends the report.
+	///
+	/// `Send report`
+	fn report_send(&self) -> &'static str;
+	/// Confirms that a report arrived.
+	///
+	/// `Thanks for telling us. A person will look at it.`
+	fn report_sent(&self) -> &'static str;
+	/// Heading of the report form, above the reasons to choose from.
+	///
+	/// `What's wrong with this action?`
+	fn report_title(&self) -> &'static str;
 	/// Accepts the proof.
 	///
 	/// `Accept`
 	fn review_accept(&self) -> &'static str;
+	/// Shown in place of the reject button when only a large reward waits for a reviewer.
+	///
+	/// `This attempt is already verified. Accept the proof to send its large reward. If something looks wrong, leave it here, and nothing is sent.`
+	fn review_accept_only(&self) -> &'static str;
 	/// Title of the accept confirmation.
 	///
 	/// `Accept this proof?`
@@ -5191,6 +5823,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{creator} · {requirement}`
 	fn review_context(&self, creator: &str, requirement: &str) -> String;
+	/// Shown above the proof to review when a reviewer's decision came too late, usually after someone else's. The proof itself has left the list.
+	///
+	/// `That proof no longer needs a decision, so yours wasn't saved.`
+	fn review_decided_first(&self) -> &'static str;
 	/// Explains an empty review queue.
 	///
 	/// `Proof that needs a person shows up here.`
@@ -5231,10 +5867,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Video proof`
 	fn review_kind_video(&self) -> &'static str;
-	/// A kind of proof with its length.
-	///
-	/// `{kind} · {seconds, plural, =1{1 second} other{{seconds} seconds}}`
-	fn review_kind_with_duration(&self, kind: &str, seconds: i64) -> String;
 	/// The word the participant was asked to say while recording.
 	///
 	/// `Listen for “{word}”`
@@ -5255,6 +5887,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The App confirmed this.`
 	fn review_measured_app(&self) -> &'static str;
+	/// Shown to a reviewer for proof that a connected App turned down.
+	///
+	/// `The App said that this wasn't done.`
+	fn review_measured_app_refused(&self) -> &'static str;
 	/// Shown to a reviewer for a venue code proof.
 	///
 	/// `The venue code was right. It can't be used again.`
@@ -5327,14 +5963,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Note for the record`
 	fn review_note_label(&self) -> &'static str;
+	/// Shown when the words someone wrote with a decision on proof, an appeal or a report are too long to save.
+	///
+	/// `That's too long. Use up to 500 characters.`
+	fn review_note_too_long(&self) -> &'static str;
 	/// Pauses evidence media.
 	///
 	/// `Pause`
 	fn review_pause(&self) -> &'static str;
-	/// Why a valuable payout waits for a person.
+	/// What someone gets when a reviewer accepts their proof.
 	///
-	/// `Pays {amount}, above the {threshold} review threshold`
-	fn review_payout(&self, amount: &str, threshold: &str) -> String;
+	/// `Pays {amount}`
+	fn review_payout(&self, amount: &str) -> String;
 	/// Accessible label of a photo being reviewed.
 	///
 	/// `Photo proof for {action}`
@@ -5411,14 +6051,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Decision saved.`
 	fn review_saved(&self) -> &'static str;
-	/// When the proof was captured and sent.
+	/// When a proof reached Verily, for its reviewer.
 	///
-	/// `Captured {captured} · sent {submitted}`
-	fn review_times(&self, captured: &str, submitted: &str) -> String;
+	/// `Sent {date}`
+	fn review_sent(&self, date: &str) -> String;
 	/// Title of the review queue.
 	///
 	/// `Proof to review`
 	fn review_title(&self) -> &'static str;
+	/// Shown with proof that a reviewer tried to reject after its attempt was verified. The proof then only offers to be accepted, because a large reward still waits for that.
+	///
+	/// `This attempt was verified in the meantime, so your decision wasn't saved.`
+	fn review_verified_first(&self) -> &'static str;
 	/// Reward chip: the payout per completion, locked in escrow. Amount includes the token, such as '5 USDC'.
 	///
 	/// `{amount} · in escrow`
@@ -5427,6 +6071,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You've earned the most this action allows`
 	fn reward_outcome_account_limit(&self) -> &'static str;
+	/// Shown on a verified attempt that won nothing for a reason this version of the app doesn't know.
+	///
+	/// `This attempt didn't win a reward`
+	fn reward_outcome_other(&self) -> &'static str;
 	/// Shown on a verified attempt when no payout was left.
 	///
 	/// `Every reward for this action has been claimed`
@@ -5439,6 +6087,46 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{count, plural, =0{No rewards left} =1{1 reward left} other{{count} rewards left}}`
 	fn reward_remaining(&self, count: i64) -> String;
+	/// Shown to an owner who already appealed, or whose week to appeal has passed.
+	///
+	/// `This decision can't be appealed any more.`
+	fn safety_appeal_closed(&self) -> &'static str;
+	/// How long an appeal of a safety decision may be.
+	///
+	/// `10 to 500 characters.`
+	fn safety_appeal_helper(&self) -> &'static str;
+	/// Tells an owner that they can appeal a safety decision.
+	///
+	/// `Think this was a mistake? You can appeal once, within seven days of the decision. Someone else decides.`
+	fn safety_appeal_invite(&self) -> &'static str;
+	/// Label of the field for an owner's appeal of a safety decision.
+	///
+	/// `Why should we look again?`
+	fn safety_appeal_label(&self) -> &'static str;
+	/// Heading above what was reported and is out of use, for its owner.
+	///
+	/// `Safety decisions`
+	fn safety_heading(&self) -> &'static str;
+	/// Shown to an owner when the safety decisions about their things fail to load.
+	///
+	/// `We couldn't load safety decisions`
+	fn safety_load_failed(&self) -> &'static str;
+	/// Why something was reported, for its owner. The reason is a translated label.
+	///
+	/// `Reported for: {reason}`
+	fn safety_reason(&self, reason: &str) -> String;
+	/// What happened to something that was reported, for its owner.
+	///
+	/// `{status, select, held{We put this on hold for safety.} removed{We removed this for safety.} appealed{Your appeal is in. It stays on hold until someone else has looked at it.} other{Someone reported this. It's on hold until a person has looked at it.}}`
+	fn safety_state(&self, status: &str) -> String;
+	/// What kind of thing a safety decision is about, for its owner.
+	///
+	/// `{kind, select, action{Your action} attempt{Your attempt} account{Your account} app{Your App} other{Something of yours}}`
+	fn safety_target(&self, kind: &str) -> String;
+	/// In place of a button's own words, such as Accept or Reject, while its decision is being saved.
+	///
+	/// `Saving…`
+	fn saving(&self) -> &'static str;
 	/// Heading of the account section.
 	///
 	/// `Your account`
@@ -5483,6 +6171,50 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Closing account…`
 	fn settings_closing_account(&self) -> &'static str;
+	/// Shown when saving the public name fails.
+	///
+	/// `We couldn't save your name. Try again.`
+	fn settings_name_failed(&self) -> &'static str;
+	/// Label of the field with the name that people see on the actions someone posts.
+	///
+	/// `Your public name`
+	fn settings_name_label(&self) -> &'static str;
+	/// Shown while the public name loads.
+	///
+	/// `Loading your name…`
+	fn settings_name_loading(&self) -> &'static str;
+	/// Shown when someone saves an empty public name.
+	///
+	/// `Type the name you want people to see.`
+	fn settings_name_required(&self) -> &'static str;
+	/// Shown when a public name could be taken for the people who run Verily.
+	///
+	/// `People could think that name is Verily's own. Choose one without the word “Verily”.`
+	fn settings_name_reserved(&self) -> &'static str;
+	/// Button that saves the public name.
+	///
+	/// `Save name`
+	fn settings_name_save(&self) -> &'static str;
+	/// Shown beside the button once the public name was saved.
+	///
+	/// `Saved. Actions you've already posted show it too.`
+	fn settings_name_saved(&self) -> &'static str;
+	/// Says where a creator's public name shows, and what it is now. Name is the name itself, or the words that stand in for it until they choose one.
+	///
+	/// `On actions you post, people see “{name}”.`
+	fn settings_name_shown(&self, name: &str) -> String;
+	/// Shown when someone changed their public name too often.
+	///
+	/// `That's a lot of changes in a short time. Wait a few minutes, then save it again.`
+	fn settings_name_too_often(&self) -> &'static str;
+	/// Shown with a button that tries again when the public name couldn't be read.
+	///
+	/// `We couldn't load your public name.`
+	fn settings_name_unavailable(&self) -> &'static str;
+	/// Shown when a public name holds a line break or an invisible character that changes how text is read.
+	///
+	/// `Part of that name can't be shown. Type it yourself instead of pasting it.`
+	fn settings_name_unsafe(&self) -> &'static str;
 	/// Tooltip and accessible label of the settings button.
 	///
 	/// `Open settings`
@@ -5579,6 +6311,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Have an account?`
 	fn sign_in_have_account_prompt(&self) -> &'static str;
+	/// Above the sign-in form in a phone's browser, when the page is an action or a request. The button approveOpenApp is under it.
+	///
+	/// `Have the Verily app on this phone? Open this page there.`
+	fn sign_in_have_app(&self) -> &'static str;
 	/// Shown above the button that leaves sign-in without an account.
 	///
 	/// `Your place is saved. Sign in when you're ready and we'll bring you back.`
@@ -5683,6 +6419,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Sign-in isn't available in this build.`
 	fn sign_in_unavailable(&self) -> &'static str;
+	/// Below signInUnreachableTitle, above a button that tries again.
+	///
+	/// `Check your connection and try again. This doesn't sign you out.`
+	fn sign_in_unreachable_body(&self) -> &'static str;
+	/// Shown while the app opens, when the server doesn't say who is signed in.
+	///
+	/// `We couldn't reach Verily`
+	fn sign_in_unreachable_title(&self) -> &'static str;
 	/// Shown while verifying an email address during sign-up.
 	///
 	/// `Enter the 8-character code we emailed you.`
@@ -6200,9 +6944,24 @@ pub trait Messages: Send + Sync {
 /// The `en` messages, from `l10n/en.arb`. The template every other locale translates.
 pub struct En;
 
+/// How this locale writes `{…, number}`.
+static EN_NUMBER: ::leptoskit_l10n::NumberPattern = ::leptoskit_l10n::NumberPattern {
+	zero: '0',
+	decimal: ".",
+	group: ",",
+	grouping: [3, 3, 1],
+	fraction: [0, 3],
+	scale: 0,
+	positive: ["", ""],
+	negative: ["-", ""],
+};
+
 impl Messages for En {
 	fn action_add_wallet(&self) -> &'static str {
 		"Add a wallet"
+	}
+	fn action_again_at(&self, date: &str) -> String {
+		format!("You can do it again from {date}")
 	}
 	fn action_app_body(&self, app_name: &str) -> String {
 		format!(
@@ -6284,8 +7043,14 @@ impl Messages for En {
 	fn action_closing_date_passed(&self, date: &str) -> String {
 		format!("The closing date has passed: {date}")
 	}
+	fn action_creator_app_unavailable(&self) -> &'static str {
+		"Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof."
+	}
 	fn action_creator_completed(&self) -> &'static str {
 		"It's finished."
+	}
+	fn action_creator_copy_link(&self) -> &'static str {
+		"Copy link"
 	}
 	fn action_creator_draft(&self) -> &'static str {
 		"It's a draft, so nobody can see it yet."
@@ -6294,7 +7059,7 @@ impl Messages for En {
 		"Edit"
 	}
 	fn action_creator_held(&self) -> &'static str {
-		"We're reviewing this action for safety, so people can't see it right now."
+		"We've hidden this action for safety, so nobody can start it."
 	}
 	fn action_creator_live(&self) -> &'static str {
 		"It's live. This is what people see."
@@ -6340,10 +7105,13 @@ impl Messages for En {
 		"Wrapping up…"
 	}
 	fn action_funded_proof_check(&self) -> &'static str {
-		"Spots go to approved proofs. See Me for wallet setup."
+		"Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me."
 	}
 	fn action_integrity_unavailable(&self) -> &'static str {
 		"This phone couldn't vouch for the capture. Check your phone is up to date, then try again."
+	}
+	fn action_link_code_ask(&self, app_name: &str) -> String {
+		format!("If {app_name} asks for a code, get it here.")
 	}
 	fn action_link_code_body(&self, app_name: &str) -> String {
 		format!("Paste this into {app_name} so it can confirm you.")
@@ -6354,8 +7122,13 @@ impl Messages for En {
 	fn action_link_code_copy(&self) -> &'static str {
 		"Copy code"
 	}
+	fn action_link_code_failed(&self) -> &'static str {
+		"We couldn't get your code. Try again."
+	}
 	fn action_link_code_privacy(&self, app_name: &str) -> String {
-		format!("When {app_name} uses this code, it gets your Verily account ID.")
+		format!(
+			"This code is only for {app_name}. It doesn't show your Verily account, email, proof or payouts."
+		)
 	}
 	fn action_link_code_show(&self) -> &'static str {
 		"Show my link code"
@@ -6444,6 +7217,9 @@ impl Messages for En {
 	}
 	fn action_proof_state_open(&self) -> &'static str {
 		"Not done yet"
+	}
+	fn action_proof_state_sent(&self) -> &'static str {
+		"Sent"
 	}
 	fn action_proof_state_working(&self) -> &'static str {
 		"Sending"
@@ -6709,6 +7485,9 @@ impl Messages for En {
 	fn app_link_browser(&self) -> &'static str {
 		"Open this link in your browser to continue."
 	}
+	fn app_link_changed(&self) -> &'static str {
+		"This app has a new name. Check it, then choose again."
+	}
 	fn app_link_decline(&self) -> &'static str {
 		"Don't link"
 	}
@@ -6745,6 +7524,9 @@ impl Messages for En {
 	fn app_link_rate_limited_body(&self, app: &str) -> String {
 		format!("You've tried to link with {app} many times. Try again later.")
 	}
+	fn app_link_rate_limited_title(&self) -> &'static str {
+		"Too many tries for now"
+	}
 	fn app_link_returning(&self) -> &'static str {
 		"Returning to the app…"
 	}
@@ -6756,11 +7538,20 @@ impl Messages for En {
 			"If you agree, {app} gets an ID just for this app. Linking keeps your Verily account ID private."
 		)
 	}
+	fn app_link_unavailable_body(&self) -> &'static str {
+		"It can't link accounts at the moment. Nothing was shared."
+	}
+	fn app_link_unavailable_title(&self) -> &'static str {
+		"This app isn't available"
+	}
 	fn app_tagline(&self) -> &'static str {
 		"Do it, prove it, get paid."
 	}
 	fn app_title(&self) -> &'static str {
 		"Verily"
+	}
+	fn appeal_answer_heading(&self) -> &'static str {
+		"The answer"
 	}
 	fn appeals_accept(&self) -> &'static str {
 		"Accept"
@@ -6768,8 +7559,22 @@ impl Messages for En {
 	fn appeals_accept_body(&self) -> &'static str {
 		"Accepting counts the proof as verified."
 	}
+	fn appeals_accept_reward(&self, amount: &str) -> String {
+		format!(
+			"Accepting counts the proof as verified, and they earn {amount} from the action's reward."
+		)
+	}
 	fn appeals_accept_title(&self) -> &'static str {
 		"Accept this appeal?"
+	}
+	fn appeals_accepted(&self, action: &str) -> String {
+		format!("You accepted the appeal about “{action}”.")
+	}
+	fn appeals_already_decided(&self) -> &'static str {
+		"That appeal was already decided, so your answer wasn't saved."
+	}
+	fn appeals_cannot_accept(&self) -> &'static str {
+		"You can't accept this one. You can reject it and explain why, but then nobody else can accept it either."
 	}
 	fn appeals_empty_body(&self) -> &'static str {
 		"When someone contests a rejection on one of your actions, it shows up here."
@@ -6783,14 +7588,30 @@ impl Messages for En {
 	fn appeals_loading(&self) -> &'static str {
 		"Loading appeals…"
 	}
+	fn appeals_more_follow(&self, count: i64) -> String {
+		if count == 1 {
+			"There are more than this one. Whoever has waited longest comes first.".to_owned()
+		} else {
+			format!("There are more than these {count}. Whoever has waited longest comes first.")
+		}
+	}
 	fn appeals_note_hint(&self) -> &'static str {
-		"Why, in a sentence. They'll see this."
+		"You can decide once you've said why, in a sentence. They'll read it."
 	}
 	fn appeals_note_label(&self) -> &'static str {
 		"Your answer"
 	}
+	fn appeals_proof_failed_title(&self) -> &'static str {
+		"We couldn't load the proof"
+	}
+	fn appeals_proof_until(&self, date: &str) -> String {
+		format!("The proof stays until {date}. After that, nobody can accept this appeal.")
+	}
 	fn appeals_reason_heading(&self) -> &'static str {
 		"Their words"
+	}
+	fn appeals_recording_unavailable(&self) -> &'static str {
+		"We can't open the recording right now, so your answer isn't saved. Try again in a few minutes."
 	}
 	fn appeals_reject(&self) -> &'static str {
 		"Reject"
@@ -6801,23 +7622,29 @@ impl Messages for En {
 	fn appeals_reject_title(&self) -> &'static str {
 		"Reject this appeal?"
 	}
+	fn appeals_rejected(&self, action: &str) -> String {
+		format!("You rejected the appeal about “{action}”.")
+	}
 	fn appeals_requirement(&self, requirement: &str, kind: &str) -> String {
 		format!("{requirement} · {kind}")
+	}
+	fn appeals_reviewer_can_accept(&self) -> &'static str {
+		"Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more."
 	}
 	fn appeals_save_failed(&self) -> &'static str {
 		"We couldn't save that. Try again."
 	}
-	fn appeals_saved(&self) -> &'static str {
-		"Appeal decided."
+	fn appeals_sent(&self, date: &str) -> String {
+		format!("Sent {date}")
 	}
-	fn appeals_status_accepted(&self) -> &'static str {
-		"You accepted this appeal"
+	fn appeals_show_first(&self) -> &'static str {
+		"Back to the first ones"
+	}
+	fn appeals_show_next(&self) -> &'static str {
+		"Show the next ones"
 	}
 	fn appeals_status_pending(&self) -> &'static str {
 		"Waiting for you"
-	}
-	fn appeals_status_rejected(&self) -> &'static str {
-		"You turned this appeal down"
 	}
 	fn appeals_title(&self) -> &'static str {
 		"Appeals on your actions"
@@ -6955,6 +7782,12 @@ impl Messages for En {
 	fn approve_loading(&self) -> &'static str {
 		"Opening the request…"
 	}
+	fn approve_locked_already(&self, total: &str) -> String {
+		format!("{total} is already locked in escrow")
+	}
+	fn approve_look_again(&self) -> &'static str {
+		"This request did nothing. Ask your agent to look at the action again."
+	}
 	fn approve_looks_for(&self, target: &str) -> String {
 		format!("The phone looks for: {target}")
 	}
@@ -7059,6 +7892,9 @@ impl Messages for En {
 		};
 		format!("{amount} each, for up to {count_form}")
 	}
+	fn approve_reward_ended(&self) -> &'static str {
+		"The reward has ended"
+	}
 	fn approve_saved(&self) -> &'static str {
 		"Saved as a draft"
 	}
@@ -7102,8 +7938,34 @@ impl Messages for En {
 	fn approve_withdrawn(&self) -> &'static str {
 		"Your agent took this back"
 	}
+	fn approve_without_reward(&self) -> &'static str {
+		"Nothing was published. Open the draft to publish it yourself without the reward, or to post a new action if it has closed."
+	}
 	fn approve_working(&self) -> &'static str {
 		"Confirming…"
+	}
+	fn apps_action_key_copy(&self, title: &str) -> String {
+		format!("Copy key for “{title}”")
+	}
+	fn apps_action_key_label(&self, title: &str) -> String {
+		format!("Key for “{title}”")
+	}
+	fn apps_actions_body(&self) -> &'static str {
+		"The newest ones, each with the key that your server names it by."
+	}
+	fn apps_actions_empty(&self, proof: &str) -> String {
+		format!(
+			"None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App."
+		)
+	}
+	fn apps_actions_heading(&self) -> &'static str {
+		"Actions this App confirms"
+	}
+	fn apps_actions_none(&self) -> &'static str {
+		"None of your recent actions uses this App."
+	}
+	fn apps_actions_revoked(&self) -> &'static str {
+		"Nobody can start an action that a revoked App confirms. Pause the live ones in Create."
 	}
 	fn apps_active_keys(&self, count: i64) -> String {
 		if count == 0 {
@@ -7117,35 +7979,26 @@ impl Messages for En {
 	fn apps_back_to_apps(&self) -> &'static str {
 		"Back to your Apps"
 	}
-	fn apps_bound_actions(&self, count: i64) -> String {
-		if count == 0 {
-			"No actions use it yet".to_owned()
-		} else if count == 1 {
-			"1 action uses it".to_owned()
-		} else {
-			format!("{count} actions use it")
-		}
-	}
 	fn apps_confirmation_accepted(&self) -> &'static str {
 		"Accepted"
 	}
-	fn apps_confirmation_attempt(&self, status: &str) -> String {
-		format!("Attempt: {status}")
+	fn apps_confirmation_action(&self, title: &str) -> String {
+		format!("Action: {title}")
 	}
 	fn apps_confirmation_code(&self, code: &str) -> String {
-		format!("Response code {code}")
+		format!("Code: {code}")
 	}
-	fn apps_confirmation_event(&self, event_id: &str, action_key: &str) -> String {
-		format!("Event {event_id} for {action_key}")
-	}
-	fn apps_confirmation_received(&self, date: &str) -> String {
-		format!("Received {date}")
+	fn apps_confirmation_event(&self, event_id: &str) -> String {
+		format!("Event ID: {event_id}")
 	}
 	fn apps_confirmation_rejected(&self) -> &'static str {
 		"Rejected"
 	}
+	fn apps_confirmations_body(&self) -> &'static str {
+		"Events your App sent and what Verily made of them, newest first."
+	}
 	fn apps_confirmations_empty(&self) -> &'static str {
-		"No confirmations yet. They show up here as your App sends them."
+		"No confirmations yet. They show up here once your App sends them."
 	}
 	fn apps_confirmations_failed(&self) -> &'static str {
 		"We couldn't load confirmations"
@@ -7156,8 +8009,8 @@ impl Messages for En {
 	fn apps_confirmations_loading(&self) -> &'static str {
 		"Loading confirmations…"
 	}
-	fn apps_confirmations_more(&self) -> &'static str {
-		"Load older"
+	fn apps_confirmations_unlisted(&self) -> &'static str {
+		"A request that Verily didn't decide on, for example with a wrong key or a malformed body, isn't listed. Check the answer your server got."
 	}
 	fn apps_deliveries_body(&self) -> &'static str {
 		"Calls and your server's responses, newest first."
@@ -7228,6 +8081,12 @@ impl Messages for En {
 	fn apps_delivery_too_large(&self) -> &'static str {
 		"Your server's answer was too large."
 	}
+	fn apps_delivery_unavailable(&self) -> &'static str {
+		"Webhooks aren't available right now. This isn't a problem with your server."
+	}
+	fn apps_delivery_withheld(&self) -> &'static str {
+		"Verily held this event back. This isn't a problem with your server."
+	}
 	fn apps_empty_body(&self) -> &'static str {
 		"Register one above to get its key."
 	}
@@ -7264,11 +8123,14 @@ impl Messages for En {
 	fn apps_event_status_pending(&self) -> &'static str {
 		"Verily will try again."
 	}
-	fn apps_guide_body(&self) -> &'static str {
-		"When someone does the action in your App, send this from your server. The subject is the link code the participant copies from the action in Verily."
+	fn apps_event_test(&self) -> &'static str {
+		"Test call"
 	}
-	fn apps_guide_copied(&self) -> &'static str {
-		"Example copied"
+	fn apps_guide_answer(&self) -> &'static str {
+		"If it worked, Verily answers HTTP 202 with “accepted”. You'll find it under “Confirmations” too."
+	}
+	fn apps_guide_body(&self, mode: &str) -> String {
+		format!("When someone does an action set to “{mode}”, your server sends one request.")
 	}
 	fn apps_guide_copy(&self) -> &'static str {
 		"Copy example"
@@ -7276,8 +8138,19 @@ impl Messages for En {
 	fn apps_guide_heading(&self) -> &'static str {
 		"Send a confirmation"
 	}
-	fn apps_guide_responses(&self) -> &'static str {
-		"Verily answers accepted, duplicate, or rejected with a reason. Sending the same eventId again is safe."
+	fn apps_guide_show(&self) -> &'static str {
+		"Show an example"
+	}
+	fn apps_guide_values(&self, show: &str) -> String {
+		format!(
+			"Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you."
+		)
+	}
+	fn apps_id_copy(&self) -> &'static str {
+		"Copy App ID"
+	}
+	fn apps_id_label(&self) -> &'static str {
+		"App ID"
 	}
 	fn apps_intro_body(&self) -> &'static str {
 		"Participants see that your app confirmed the action. Verily doesn't check the action itself."
@@ -7305,8 +8178,8 @@ impl Messages for En {
 	fn apps_key_limit(&self) -> &'static str {
 		"An App can have two working keys. Revoke one to make another."
 	}
-	fn apps_key_never_used(&self) -> &'static str {
-		"Not used yet"
+	fn apps_key_no_use(&self) -> &'static str {
+		"No use recorded"
 	}
 	fn apps_key_revoked_on(&self, date: &str) -> String {
 		format!("Revoked {date}")
@@ -7325,6 +8198,21 @@ impl Messages for En {
 	}
 	fn apps_keys_saved(&self) -> &'static str {
 		"I've saved both"
+	}
+	fn apps_link_body(&self) -> &'static str {
+		"People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return."
+	}
+	fn apps_link_copy(&self) -> &'static str {
+		"Copy link address"
+	}
+	fn apps_link_copy_for(&self, uri: &str) -> String {
+		format!("Copy link address for {uri}")
+	}
+	fn apps_link_label(&self) -> &'static str {
+		"Link address"
+	}
+	fn apps_link_unusable(&self) -> &'static str {
+		"People can't link with this address. Use one like https://example.com/verily or com.example.app://verily."
 	}
 	fn apps_list_heading(&self) -> &'static str {
 		"Registered apps"
@@ -7346,6 +8234,9 @@ impl Messages for En {
 	}
 	fn apps_name_required(&self) -> &'static str {
 		"Name your app."
+	}
+	fn apps_name_taken(&self) -> &'static str {
+		"You already have an App with this name."
 	}
 	fn apps_name_too_long(&self) -> &'static str {
 		"Keep the name to 80 characters or fewer."
@@ -7370,32 +8261,38 @@ impl Messages for En {
 	fn apps_rate_limited(&self) -> &'static str {
 		"That's a lot of requests in a short time. Wait a little, then try again."
 	}
-	fn apps_reason_already_complete(&self) -> &'static str {
-		"Already counted for this period"
+	fn apps_reason_attempt_missing(&self) -> &'static str {
+		"This action is set to “Verily asks it”, so the event has to name the attempt. Use the one from Verily's call."
 	}
 	fn apps_reason_confirmed(&self) -> &'static str {
-		"Counted toward the attempt"
+		"Verily counted it as proof."
+	}
+	fn apps_reason_not_asked(&self) -> &'static str {
+		"Verily wasn't waiting for an answer about that attempt. Name an attempt only to answer Verily's call, within 24 hours."
 	}
 	fn apps_reason_other(&self) -> &'static str {
-		"Not counted"
+		"Not counted."
 	}
 	fn apps_reason_out_of_range(&self) -> &'static str {
-		"The time was too far from now"
+		"Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock."
 	}
 	fn apps_reason_outside_period(&self) -> &'static str {
-		"It happened outside the current period"
+		"It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends."
 	}
 	fn apps_reason_outside_window(&self) -> &'static str {
-		"It happened outside the action's dates"
+		"It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events."
 	}
 	fn apps_reason_unavailable(&self) -> &'static str {
-		"The action isn't taking proof right now"
+		"This person's attempt already has a result or is being checked, or the action wasn't open when Verily got this."
 	}
 	fn apps_reason_unknown_action(&self) -> &'static str {
-		"No live action has that key"
+		"None of your actions has that key. Check “action” in the request."
+	}
+	fn apps_reason_unknown_attempt(&self) -> &'static str {
+		"This person has no matching attempt. They have to start the action in Verily first, every day if it's daily."
 	}
 	fn apps_reason_unknown_subject(&self) -> &'static str {
-		"No participant has that link code"
+		"Nobody linked to your App has that subject. Someone who unlinks and links again gets a new one."
 	}
 	fn apps_redirect_add(&self) -> &'static str {
 		"Add address"
@@ -7446,7 +8343,7 @@ impl Messages for En {
 		"Register App"
 	}
 	fn apps_register_failed(&self) -> &'static str {
-		"We couldn't register your app. Check if another active app uses that name and try again."
+		"We couldn't register your app. Check its name and your connection, then try again."
 	}
 	fn apps_register_heading(&self) -> &'static str {
 		"Register an app"
@@ -7455,7 +8352,7 @@ impl Messages for En {
 		"Revoke this App"
 	}
 	fn apps_revoke_app_body(&self) -> &'static str {
-		"Its keys stop working and people can no longer link their accounts to it. This can't be undone."
+		"Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone."
 	}
 	fn apps_revoke_app_title(&self, app_name: &str) -> String {
 		format!("Revoke {app_name}?")
@@ -7480,6 +8377,9 @@ impl Messages for En {
 			"Keep this secret only on {app_name}'s server. Use it to check that each webhook call came from Verily."
 		)
 	}
+	fn apps_secret_changed(&self) -> &'static str {
+		"This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it."
+	}
 	fn apps_secret_copy(&self) -> &'static str {
 		"Copy secret"
 	}
@@ -7499,9 +8399,7 @@ impl Messages for En {
 		"Issue one so your server can check that each call came from Verily."
 	}
 	fn apps_secret_overlap(&self, date: &str) -> String {
-		format!(
-			"Calls are signed with both this secret and the previous one until {date}, so you can switch over without missing any."
-		)
+		format!("The previous one also signs until {date}.")
 	}
 	fn apps_secret_rotate(&self) -> &'static str {
 		"Rotate secret"
@@ -7523,6 +8421,30 @@ impl Messages for En {
 	}
 	fn apps_subtitle(&self) -> &'static str {
 		"Software that confirms actions for you"
+	}
+	fn apps_test_delivered(&self, code: i64) -> String {
+		format!("It works. Your server answered HTTP {code}.")
+	}
+	fn apps_test_held(&self) -> &'static str {
+		"We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create."
+	}
+	fn apps_test_late(&self) -> &'static str {
+		"This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”."
+	}
+	fn apps_test_limit(&self) -> &'static str {
+		"You've sent 10 tests in 10 minutes. Try again in a few minutes."
+	}
+	fn apps_test_refused(&self, code: i64) -> String {
+		format!("Your server answered HTTP {code}. Verily needs an answer from 200 to 299.")
+	}
+	fn apps_test_send(&self) -> &'static str {
+		"Send a test"
+	}
+	fn apps_test_unsaved(&self) -> &'static str {
+		"Save your changes first. A test goes to the saved address."
+	}
+	fn apps_test_waiting(&self) -> &'static str {
+		"Waiting for your server's answer…"
 	}
 	fn apps_title(&self) -> &'static str {
 		"Your Apps"
@@ -7581,11 +8503,20 @@ impl Messages for En {
 	fn attempt_status_rejected(&self) -> &'static str {
 		"Not accepted"
 	}
+	fn attempt_status_unfinished(&self) -> &'static str {
+		"Not finished"
+	}
 	fn attempt_status_verified(&self) -> &'static str {
 		"Verified"
 	}
 	fn attempt_status_verifying(&self) -> &'static str {
 		"Checking your proof"
+	}
+	fn capture_action_closed_body(&self) -> &'static str {
+		"It may be paused, full or over. You can check again later."
+	}
+	fn capture_action_closed_title(&self) -> &'static str {
+		"This action isn't taking proof right now"
 	}
 	fn capture_audio_hint(&self) -> &'static str {
 		"Hold your phone close and speak clearly."
@@ -7601,6 +8532,12 @@ impl Messages for En {
 	}
 	fn capture_audio_title(&self) -> &'static str {
 		"Record audio"
+	}
+	fn capture_camera_back(&self) -> &'static str {
+		"Back camera"
+	}
+	fn capture_camera_front(&self) -> &'static str {
+		"Front camera"
 	}
 	fn capture_camera_permission_body(&self) -> &'static str {
 		"Allow camera access for Verily in your phone's settings. Proof can only be captured live, here in the app."
@@ -7636,6 +8573,12 @@ impl Messages for En {
 	fn capture_close(&self) -> &'static str {
 		"Close without sending"
 	}
+	fn capture_code_over(&self) -> &'static str {
+		"That code can't be used any more. Ask for a new one at the venue, then scan it."
+	}
+	fn capture_code_wrong(&self) -> &'static str {
+		"That code isn't for this action. Scan the one that's shown at the venue."
+	}
 	fn capture_daily_limit_body(&self) -> &'static str {
 		"You've sent as much as you can in one day. This one is still on this phone, so send it again later."
 	}
@@ -7644,9 +8587,6 @@ impl Messages for En {
 	}
 	fn capture_elapsed(&self, elapsed: &str, limit: &str) -> String {
 		format!("{elapsed} of {limit}")
-	}
-	fn capture_flip_camera(&self) -> &'static str {
-		"Switch camera"
 	}
 	fn capture_integrity_body(&self) -> &'static str {
 		"This action needs proof from a phone that can confirm it captured it live. Try again, or use another phone."
@@ -7698,7 +8638,7 @@ impl Messages for En {
 		"Get into position and keep a secure grip."
 	}
 	fn capture_motion_countdown_number(&self, count: i64) -> String {
-		count.to_string()
+		EN_NUMBER.format(count)
 	}
 	fn capture_motion_failure_air_time(&self) -> &'static str {
 		"We didn’t detect a low, controlled toss. Toss gently, just above your hands, and try again."
@@ -7839,9 +8779,6 @@ impl Messages for En {
 	fn capture_motion_use_proof(&self) -> &'static str {
 		"Use this motion proof"
 	}
-	fn capture_open_settings(&self) -> &'static str {
-		"Open settings"
-	}
 	fn capture_problem_title(&self) -> &'static str {
 		"That didn't work"
 	}
@@ -7924,6 +8861,9 @@ impl Messages for En {
 	fn capture_sending(&self) -> &'static str {
 		"Sending your proof…"
 	}
+	fn capture_start_limit_body(&self) -> &'static str {
+		"Wait up to an hour, then try again."
+	}
 	fn capture_take_photo(&self) -> &'static str {
 		"Take photo"
 	}
@@ -7948,11 +8888,17 @@ impl Messages for En {
 	fn capture_window_loading(&self) -> &'static str {
 		"Getting ready to capture…"
 	}
+	fn capture_word_limit_body(&self) -> &'static str {
+		"Verily can't give you another word for this proof."
+	}
 	fn copied(&self) -> &'static str {
 		"Copied"
 	}
 	fn copy_failed(&self) -> &'static str {
 		"That didn't copy. Select the text instead."
+	}
+	fn copy_link_failed(&self, link: &str) -> String {
+		format!("That didn't copy. The link is {link}")
 	}
 	fn developer_close(&self) -> &'static str {
 		"Close"
@@ -8042,6 +8988,26 @@ impl Messages for En {
 	fn dialog_retry(&self) -> &'static str {
 		"Try again"
 	}
+	fn do_area_empty_body(&self) -> &'static str {
+		"No live actions around here right now. Move the map to look somewhere else."
+	}
+	fn do_area_explain(&self) -> &'static str {
+		"Showing actions around the area you searched on the map."
+	}
+	fn do_area_outside(&self, km: i64) -> String {
+		format!(
+			"No pins on this part of the map. The closest one is about {km} km from its middle."
+		)
+	}
+	fn do_area_search(&self) -> &'static str {
+		"Search this area"
+	}
+	fn do_area_searching(&self) -> &'static str {
+		"Looking for actions here…"
+	}
+	fn do_area_too_wide(&self) -> &'static str {
+		"Zoom in to search this area."
+	}
 	fn do_creator_by(&self, name: &str) -> String {
 		format!("by {name}")
 	}
@@ -8093,9 +9059,6 @@ impl Messages for En {
 	fn do_map_cluster(&self, count: i64, title: &str) -> String {
 		format!("Show {count} actions including {title}")
 	}
-	fn do_map_east(&self) -> &'static str {
-		"E"
-	}
 	fn do_map_empty_body(&self) -> &'static str {
 		"None of these actions has a place on the map. Switch to the list to see them."
 	}
@@ -8117,8 +9080,8 @@ impl Messages for En {
 	fn do_map_scale(&self, km: i64) -> String {
 		format!("↑ North · About {km} km across")
 	}
-	fn do_map_west(&self) -> &'static str {
-		"W"
+	fn do_map_show_all(&self) -> &'static str {
+		"Show every place"
 	}
 	fn do_nearby_blocked_body(&self) -> &'static str {
 		"Turn location on for Verily in your phone's settings to see nearby actions."
@@ -8274,6 +9237,9 @@ impl Messages for En {
 	fn editor_app_trust(&self, app_name: &str) -> String {
 		format!("People will see “Confirmed by {app_name}”.")
 	}
+	fn editor_app_unavailable(&self) -> &'static str {
+		"The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App."
+	}
 	fn editor_apps_failed(&self) -> &'static str {
 		"Your Apps didn't load."
 	}
@@ -8295,11 +9261,32 @@ impl Messages for En {
 	fn editor_changed_unpublished(&self) -> &'static str {
 		"This draft was changed somewhere else, so it wasn't published."
 	}
+	fn editor_closed_unpublished(&self) -> &'static str {
+		"This wasn't published, because its closing date has passed and nobody could do it. Take back any money that's still in escrow, then post a new action with a later date."
+	}
 	fn editor_closes_before_opens(&self) -> &'static str {
 		"It has to close after it opens."
 	}
 	fn editor_closes_label(&self) -> &'static str {
 		"Closes"
+	}
+	fn editor_closes_never(&self) -> &'static str {
+		"No end date"
+	}
+	fn editor_closes_never_means(&self) -> &'static str {
+		"It never closes."
+	}
+	fn editor_closes_passed(&self) -> &'static str {
+		"This date has passed, so nobody could earn the reward. Choose a later one."
+	}
+	fn editor_closes_set(&self, date: &str) -> String {
+		format!("Closing date set to {date}.")
+	}
+	fn editor_completions_and_closes_set(&self, count: i64, date: &str) -> String {
+		format!("Most completions set to {count}. Closing date set to {date}.")
+	}
+	fn editor_completions_set(&self, count: i64) -> String {
+		format!("Most completions set to {count}.")
 	}
 	fn editor_confidence(&self, percent: i64) -> String {
 		format!("How sure the check must be: {percent}%")
@@ -8313,17 +9300,53 @@ impl Messages for En {
 	fn editor_coordinates_invalid(&self) -> &'static str {
 		"Latitude runs from -90 to 90 and longitude from -180 to 180."
 	}
+	fn editor_copy_of(&self, title: &str) -> String {
+		format!("This is a copy of “{title}”, without its dates.")
+	}
 	fn editor_daily(&self) -> &'static str {
 		"Every day"
 	}
-	fn editor_date_any_time(&self) -> &'static str {
-		"Any time"
-	}
-	fn editor_date_clear(&self, label: &str) -> String {
-		format!("Clear {label}")
+	fn editor_date_day(&self) -> &'static str {
+		"Date"
 	}
 	fn editor_date_invalid(&self) -> &'static str {
-		"That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM."
+		"That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time."
+	}
+	fn editor_date_means(&self, weekday: &str, date: &str, when: &str, days: i64) -> String {
+		let weekday_form = match weekday {
+			"1" => "Monday".to_owned(),
+			"2" => "Tuesday".to_owned(),
+			"3" => "Wednesday".to_owned(),
+			"4" => "Thursday".to_owned(),
+			"5" => "Friday".to_owned(),
+			"6" => "Saturday".to_owned(),
+			_ => "Sunday".to_owned(),
+		};
+		let when_form = if when == "past" {
+			"in the past".to_owned()
+		} else if days == 0 {
+			"today".to_owned()
+		} else if days == 1 {
+			"tomorrow".to_owned()
+		} else {
+			format!("in {days} days")
+		};
+		format!("{weekday_form} {date}, {when_form}")
+	}
+	fn editor_date_month(&self) -> &'static str {
+		"In a month"
+	}
+	fn editor_date_own(&self) -> &'static str {
+		"Pick a date"
+	}
+	fn editor_date_time(&self) -> &'static str {
+		"Time (optional)"
+	}
+	fn editor_date_unfinished(&self) -> &'static str {
+		"Fill in the whole date, or choose something else above."
+	}
+	fn editor_date_week(&self) -> &'static str {
+		"In a week"
 	}
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
@@ -8334,11 +9357,20 @@ impl Messages for En {
 	fn editor_draft_failed(&self) -> &'static str {
 		"We couldn’t draft that action. Try rewording it or start from a template."
 	}
+	fn editor_draft_guesses(&self) -> &'static str {
+		"We guessed"
+	}
+	fn editor_draft_no_reward(&self) -> &'static str {
+		"A draft never adds a reward. If the text mentions money, add a reward below or take it out."
+	}
 	fn editor_draft_ready(&self) -> &'static str {
 		"Draft ready. Check every field before you save."
 	}
 	fn editor_draft_refused(&self) -> &'static str {
 		"We can’t draft from that text. Describe the action in your own words."
+	}
+	fn editor_draft_safety(&self) -> &'static str {
+		"Keep people safe"
 	}
 	fn editor_draft_unavailable(&self) -> &'static str {
 		"Drafting isn’t available right now. Start from a template instead."
@@ -8351,6 +9383,12 @@ impl Messages for En {
 	}
 	fn editor_edit_title(&self) -> &'static str {
 		"Edit action"
+	}
+	fn editor_ends_at_close(&self) -> &'static str {
+		"When it closes"
+	}
+	fn editor_escrow_mismatch(&self) -> &'static str {
+		"This action can't be published yet, because the escrow for its reward doesn't match. Take back what's in it, then fund the reward again."
 	}
 	fn editor_field_required(&self) -> &'static str {
 		"Fill this in."
@@ -8498,9 +9536,6 @@ impl Messages for En {
 	fn editor_map_label(&self) -> &'static str {
 		"Map for choosing where the action happens"
 	}
-	fn editor_map_unavailable(&self) -> &'static str {
-		"Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank."
-	}
 	fn editor_max_completions_label(&self) -> &'static str {
 		"Most completions (optional)"
 	}
@@ -8637,14 +9672,35 @@ impl Messages for En {
 	fn editor_opens_label(&self) -> &'static str {
 		"Opens"
 	}
+	fn editor_opens_now(&self) -> &'static str {
+		"Straight away"
+	}
+	fn editor_opens_now_means(&self) -> &'static str {
+		"It opens as soon as you publish it."
+	}
+	fn editor_pin_map_area_hint(&self) -> &'static str {
+		"Move the map to move the pin. The hatched circle is where proof counts."
+	}
+	fn editor_pin_map_find(&self) -> &'static str {
+		"Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out."
+	}
+	fn editor_pin_map_hint(&self) -> &'static str {
+		"Move the map to move the pin."
+	}
+	fn editor_pin_map_label(&self) -> &'static str {
+		"Map for placing the pin"
+	}
+	fn editor_pin_map_place(&self) -> &'static str {
+		"Place the pin here"
+	}
+	fn editor_pin_map_ready(&self) -> &'static str {
+		"Move the map until the pin is on your place."
+	}
 	fn editor_place_missing(&self) -> &'static str {
 		"Enter both latitude and longitude to set the pin."
 	}
 	fn editor_place_pin(&self) -> &'static str {
 		"Where the action happens"
-	}
-	fn editor_place_tap_hint(&self) -> &'static str {
-		"Tap the map to move the pin. The hatched circle is where proof counts."
 	}
 	fn editor_policy_council(&self) -> &'static str {
 		"Several independent checks (stricter)"
@@ -8744,7 +9800,7 @@ impl Messages for En {
 		"Nothing matches that"
 	}
 	fn editor_quick_check_note(&self) -> &'static str {
-		"People see live guidance while they capture. Verily checks the proof again itself before it counts."
+		"Verily checks the proof once it's sent, so nothing guides people while they capture."
 	}
 	fn editor_quick_check_object_label(&self) -> &'static str {
 		"Thing"
@@ -8772,6 +9828,9 @@ impl Messages for En {
 	}
 	fn editor_quick_check_search(&self) -> &'static str {
 		"Search"
+	}
+	fn editor_quick_check_seen(&self) -> &'static str {
+		"People see what this checks for, so don't pick the answer to a riddle."
 	}
 	fn editor_quick_check_sound_label(&self) -> &'static str {
 		"Sound"
@@ -8827,6 +9886,21 @@ impl Messages for En {
 	fn editor_remove_target(&self) -> &'static str {
 		"Remove the rep target"
 	}
+	fn editor_replace(&self) -> &'static str {
+		"Replace it"
+	}
+	fn editor_replace_changed(&self) -> &'static str {
+		"Your draft is ready, but you've changed the form since. Replace what you've written?"
+	}
+	fn editor_replace_keep(&self) -> &'static str {
+		"Keep what I wrote"
+	}
+	fn editor_replace_with_draft(&self) -> &'static str {
+		"Replace what you've written with a new draft?"
+	}
+	fn editor_replace_with_template(&self, template: &str) -> String {
+		format!("Replace what you've written with “{template}”?")
+	}
 	fn editor_reward_amount_invalid(&self) -> &'static str {
 		"Enter an amount above zero, such as 0.5, with at most 6 decimal places."
 	}
@@ -8842,6 +9916,21 @@ impl Messages for En {
 	fn editor_reward_budget_incomplete(&self) -> &'static str {
 		"Enter an amount and the number of payouts to see the total."
 	}
+	fn editor_reward_closed(&self) -> &'static str {
+		"This action's closing date has passed. Choose a later one and save before you fund it."
+	}
+	fn editor_reward_closed_unpublished(&self) -> &'static str {
+		"This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date."
+	}
+	fn editor_reward_end_before_opening(&self) -> &'static str {
+		"People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening."
+	}
+	fn editor_reward_end_before_opening_unpublished(&self) -> &'static str {
+		"This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one."
+	}
+	fn editor_reward_end_passed(&self) -> &'static str {
+		"This reward's end date has passed. Choose a later one and save before you fund it."
+	}
 	fn editor_reward_end_too_late(&self) -> &'static str {
 		"A reward can stay open for a year at most."
 	}
@@ -8855,7 +9944,7 @@ impl Messages for En {
 		"The reward ended before this went live, so it wasn't published. You can still publish it without a reward."
 	}
 	fn editor_reward_ends_label(&self) -> &'static str {
-		"Payouts end (UTC)"
+		"Payouts end"
 	}
 	fn editor_reward_heading(&self) -> &'static str {
 		"Reward"
@@ -8903,14 +9992,29 @@ impl Messages for En {
 	fn editor_reward_status_funded(&self) -> &'static str {
 		"Locked in escrow"
 	}
+	fn editor_reward_stop(&self) -> &'static str {
+		"Stop the action then"
+	}
 	fn editor_reward_toggle(&self) -> &'static str {
 		"Pay people who do it"
+	}
+	fn editor_reward_unpaid(&self) -> &'static str {
+		"Once payouts run out or end, people can still do this, but they won't be paid."
+	}
+	fn editor_reward_unpaid_count(&self) -> &'static str {
+		"After the last payout, people can still do this, but they won't be paid."
+	}
+	fn editor_reward_unpaid_date(&self) -> &'static str {
+		"After payouts end, people can still do this, but they won't be paid."
+	}
+	fn editor_reward_waiting(&self) -> &'static str {
+		"Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again."
 	}
 	fn editor_safety_heading(&self) -> &'static str {
 		"Before you publish"
 	}
 	fn editor_safety_hold(&self) -> &'static str {
-		"We're reviewing this action for safety, so it can't go live right now."
+		"We've hidden this action for safety, so it can't go live. Its page says why."
 	}
 	fn editor_save(&self) -> &'static str {
 		"Save draft"
@@ -8923,9 +10027,6 @@ impl Messages for En {
 	}
 	fn editor_saved(&self) -> &'static str {
 		"Draft saved."
-	}
-	fn editor_schedule_dates(&self) -> &'static str {
-		"Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit."
 	}
 	fn editor_seconds_invalid(&self) -> &'static str {
 		"Between 3 and 300 seconds, and the longest can't be shorter than the shortest."
@@ -8988,6 +10089,12 @@ impl Messages for En {
 	fn editor_title_label(&self) -> &'static str {
 		"Title"
 	}
+	fn editor_unnamed(&self, name: &str) -> String {
+		format!("People will see that it's by “{name}”.")
+	}
+	fn editor_unnamed_choose(&self) -> &'static str {
+		"Choose your name in Settings"
+	}
 	fn editor_use_my_location(&self) -> &'static str {
 		"Use my location"
 	}
@@ -9017,6 +10124,9 @@ impl Messages for En {
 	}
 	fn error_not_found(&self) -> &'static str {
 		"It may have been removed."
+	}
+	fn escrow_changed(&self) -> &'static str {
+		"Something has changed, so we stopped. Nothing was signed this time."
 	}
 	fn escrow_checking(&self) -> &'static str {
 		"Checking whether it went through. This can take a minute or two. You don't need to approve anything again."
@@ -9073,6 +10183,53 @@ impl Messages for En {
 	fn escrow_mismatch(&self) -> &'static str {
 		"This escrow doesn't match what we have on record, so we stopped. Nothing was sent."
 	}
+	fn escrow_mismatch_empty(&self) -> &'static str {
+		"This escrow is empty. Closing it returns the small SOL deposit your wallet paid to open it."
+	}
+	fn escrow_mismatch_end(&self) -> &'static str {
+		"End this escrow early"
+	}
+	fn escrow_mismatch_end_confirm(&self) -> &'static str {
+		"End the escrow"
+	}
+	fn escrow_mismatch_end_final(&self) -> &'static str {
+		"You can't undo this once you've approved it in your wallet."
+	}
+	fn escrow_mismatch_end_nobody(&self) -> &'static str {
+		"Nobody can earn from it, so nobody loses anything."
+	}
+	fn escrow_mismatch_end_question(&self) -> &'static str {
+		"End this escrow early?"
+	}
+	fn escrow_mismatch_end_rest(&self, days: i64) -> String {
+		if days == 1 {
+			"You can take the money back 1 day after it ends.".to_owned()
+		} else {
+			format!("You can take the money back {days} days after it ends.")
+		}
+	}
+	fn escrow_mismatch_ended(&self, date: &str) -> String {
+		format!(
+			"This escrow has ended. You can take the money back from {date}. It doesn't come back by itself."
+		)
+	}
+	fn escrow_mismatch_other_token(&self) -> &'static str {
+		"There's money in this escrow, in another token than this reward pays, so we can't show how much."
+	}
+	fn escrow_mismatch_returnable(&self) -> &'static str {
+		"You can take the money back now. It doesn't come back by itself."
+	}
+	fn escrow_mismatch_running(&self, date: &str) -> String {
+		format!(
+			"Nobody can earn what's in this escrow. You can take the money back from {date}, or sooner if you end the escrow early. It doesn't come back by itself."
+		)
+	}
+	fn escrow_mismatch_take_back(&self) -> &'static str {
+		"Take back the money"
+	}
+	fn escrow_mismatch_title(&self) -> &'static str {
+		"Get your money back"
+	}
 	fn escrow_missed(&self) -> &'static str {
 		"We can't see it on the network yet. You can try again."
 	}
@@ -9122,68 +10279,38 @@ impl Messages for En {
 	fn escrow_unsettled(&self) -> &'static str {
 		"We can't tell yet whether it went through. Check again before you approve anything else."
 	}
+	fn funding_almost_there(&self) -> &'static str {
+		"Solana has your escrow, and it's almost final. You don't need to approve anything again."
+	}
 	fn funding_approve(&self) -> &'static str {
 		"Approve in your wallet"
 	}
 	fn funding_check_again(&self) -> &'static str {
 		"Check the escrow again"
 	}
-	fn funding_confirming(&self) -> &'static str {
-		"Checking the escrow…"
+	fn funding_draft_changed(&self) -> &'static str {
+		"This draft was changed somewhere else, so no money was sent."
 	}
-	fn funding_dev_body(&self) -> &'static str {
-		"This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves."
+	fn funding_lapsed(&self) -> &'static str {
+		"No money is locked. You can change this draft, or fund it as it is."
 	}
-	fn funding_dev_confirm(&self) -> &'static str {
-		"Confirm development escrow"
+	fn funding_lapsed_ended(&self) -> &'static str {
+		"No money is locked, so you can change this draft again."
 	}
-	fn funding_dev_heading(&self) -> &'static str {
-		"Development escrow (developer only)"
+	fn funding_mismatch(&self) -> &'static str {
+		"There's an escrow, but it doesn't match this reward, so we can't use it. Once it's closed, you can change this draft and fund it again."
 	}
-	fn funding_ends(&self) -> &'static str {
-		"Payouts end"
-	}
-	fn funding_funded(&self) -> &'static str {
-		"Locked in escrow"
-	}
-	fn funding_funded_body(&self, total: &str) -> String {
-		format!("{total} is in escrow. You can publish the action now.")
-	}
-	fn funding_intro(&self) -> &'static str {
-		"Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned."
-	}
-	fn funding_link_wallet(&self) -> &'static str {
-		"Link a wallet"
-	}
-	fn funding_loading(&self) -> &'static str {
-		"Checking your wallet…"
+	fn funding_mismatch_gone(&self) -> &'static str {
+		"That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again."
 	}
 	fn funding_needs_android(&self) -> &'static str {
-		"Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone."
+		"To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app."
 	}
-	fn funding_not_yet(&self) -> &'static str {
-		"The escrow isn't confirmed yet. Try again in a moment."
-	}
-	fn funding_payouts(&self) -> &'static str {
-		"Payouts"
-	}
-	fn funding_per_completion(&self) -> &'static str {
-		"Per completion"
-	}
-	fn funding_preparing(&self) -> &'static str {
-		"Preparing the escrow…"
-	}
-	fn funding_refund_from(&self) -> &'static str {
-		"Refund available from"
+	fn funding_other_wallet(&self) -> &'static str {
+		"You started funding this reward with another wallet, so nothing was sent from this one."
 	}
 	fn funding_sent_not_visible(&self) -> &'static str {
-		"Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice."
-	}
-	fn funding_title(&self) -> &'static str {
-		"Lock the reward in escrow"
-	}
-	fn funding_total(&self) -> &'static str {
-		"Total locked"
+		"We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice."
 	}
 	fn funding_unavailable(&self) -> &'static str {
 		"Rewards aren't available on this server yet."
@@ -9194,26 +10321,11 @@ impl Messages for En {
 	fn funding_wallet_failed(&self) -> &'static str {
 		"The wallet request didn't finish. Try again."
 	}
-	fn funding_wallet_heading(&self) -> &'static str {
-		"Your payout wallet"
-	}
 	fn funding_wallet_invalid(&self) -> &'static str {
 		"Your wallet sent back something we couldn't use. Try again."
 	}
-	fn funding_wallet_linked(&self, address: &str) -> String {
-		format!("Linked wallet {address}")
-	}
-	fn funding_wallet_needed(&self) -> &'static str {
-		"Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns."
-	}
 	fn funding_wallet_timed_out(&self) -> &'static str {
 		"Your wallet didn't answer in time. Try again."
-	}
-	fn funding_wallet_unavailable(&self) -> &'static str {
-		"No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again."
-	}
-	fn funding_wallet_wrong_account(&self) -> &'static str {
-		"That's a different wallet account. Approve with the wallet you linked."
 	}
 	fn hub_actions_heading(&self) -> &'static str {
 		"Your actions"
@@ -9226,6 +10338,16 @@ impl Messages for En {
 	}
 	fn hub_appeals_open(&self) -> &'static str {
 		"Open appeals"
+	}
+	fn hub_appeals_waiting(&self, count: i64) -> String {
+		if count == 1 {
+			"1 appeal is waiting for your answer".to_owned()
+		} else {
+			format!("{count} appeals are waiting for your answer")
+		}
+	}
+	fn hub_appeals_waiting_body(&self) -> &'static str {
+		"Their proof was rejected, and they asked for another look."
 	}
 	fn hub_apps_body(&self, count: i64) -> String {
 		if count == 0 {
@@ -9244,6 +10366,12 @@ impl Messages for En {
 	}
 	fn hub_apps_open(&self) -> &'static str {
 		"Manage Apps"
+	}
+	fn hub_copy(&self) -> &'static str {
+		"Make a copy"
+	}
+	fn hub_details(&self) -> &'static str {
+		"Details"
 	}
 	fn hub_edit(&self) -> &'static str {
 		"Edit"
@@ -9266,8 +10394,8 @@ impl Messages for En {
 	fn hub_pause(&self) -> &'static str {
 		"Pause"
 	}
-	fn hub_paused(&self, title: &str) -> String {
-		format!("{title} is paused. No one can start it until you publish it again.")
+	fn hub_pausing(&self) -> &'static str {
+		"Pausing…"
 	}
 	fn hub_post_action(&self) -> &'static str {
 		"Post an action"
@@ -9277,6 +10405,9 @@ impl Messages for En {
 	}
 	fn hub_published(&self, title: &str) -> String {
 		format!("{title} is live.")
+	}
+	fn hub_publishing(&self) -> &'static str {
+		"Publishing…"
 	}
 	fn hub_reward(&self) -> &'static str {
 		"Your reward"
@@ -9293,11 +10424,14 @@ impl Messages for En {
 	fn hub_reward_needs_funding(&self) -> &'static str {
 		"The reward needs funding before this action can go live."
 	}
-	fn hub_status_completed(&self) -> &'static str {
-		"Completed"
+	fn hub_status_app_unavailable(&self) -> &'static str {
+		"Its App can't confirm it"
 	}
 	fn hub_status_draft(&self) -> &'static str {
 		"Draft"
+	}
+	fn hub_status_held(&self) -> &'static str {
+		"We've hidden this action for safety. Its page says why."
 	}
 	fn hub_status_live(&self) -> &'static str {
 		"Live"
@@ -9343,6 +10477,12 @@ impl Messages for En {
 	}
 	fn hub_view(&self) -> &'static str {
 		"View action"
+	}
+	fn live_proof_code(&self) -> &'static str {
+		"Code that opens this on your phone"
+	}
+	fn live_proof_in_app(&self) -> &'static str {
+		"You take the proof live, in the Verily app on your phone."
 	}
 	fn local_check_after_finish_listen(&self, label: &str) -> String {
 		format!("Verily listens for “{label}” after you finish")
@@ -9740,6 +10880,30 @@ impl Messages for En {
 	fn location_unavailable(&self) -> &'static str {
 		"This device can't share its location. Open Verily on your phone instead."
 	}
+	fn map_credit_data(&self) -> &'static str {
+		"© OpenStreetMap contributors"
+	}
+	fn map_credit_tiles(&self) -> &'static str {
+		"© OpenMapTiles"
+	}
+	fn map_move_east(&self) -> &'static str {
+		"Move the map east"
+	}
+	fn map_move_north(&self) -> &'static str {
+		"Move the map north"
+	}
+	fn map_move_south(&self) -> &'static str {
+		"Move the map south"
+	}
+	fn map_move_west(&self) -> &'static str {
+		"Move the map west"
+	}
+	fn map_zoom_in(&self) -> &'static str {
+		"Zoom in"
+	}
+	fn map_zoom_out(&self) -> &'static str {
+		"Zoom out"
+	}
 	fn me_appeal(&self) -> &'static str {
 		"Appeal"
 	}
@@ -9752,11 +10916,23 @@ impl Messages for En {
 	fn me_appeal_cancel(&self) -> &'static str {
 		"Cancel"
 	}
+	fn me_appeal_closed(&self) -> &'static str {
+		"The time to appeal this has passed."
+	}
+	fn me_appeal_ended(&self, date: &str) -> String {
+		format!("You could appeal this until {date}.")
+	}
 	fn me_appeal_failed(&self) -> &'static str {
 		"We couldn't send your appeal. Please try again."
 	}
 	fn me_appeal_pending(&self) -> &'static str {
 		"Appeal sent · waiting for the creator"
+	}
+	fn me_appeal_proof_gone(&self) -> &'static str {
+		"Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more."
+	}
+	fn me_appeal_proof_shared(&self) -> &'static str {
+		"Whoever decides your appeal can open your proof until it's decided."
 	}
 	fn me_appeal_reason_helper(&self) -> &'static str {
 		"Up to 1,000 characters."
@@ -9778,6 +10954,12 @@ impl Messages for En {
 	}
 	fn me_appeal_title(&self) -> &'static str {
 		"Appeal this decision"
+	}
+	fn me_appeal_until(&self, date: &str) -> String {
+		format!("You can appeal until {date}.")
+	}
+	fn me_attempt_continue(&self) -> &'static str {
+		"Carry on"
 	}
 	fn me_attempt_started(&self, date: &str) -> String {
 		format!("Started {date}")
@@ -9875,6 +11057,9 @@ impl Messages for En {
 	fn me_wallet_unsupported(&self) -> &'static str {
 		"Linking a wallet needs Verily on Android with a Solana wallet app installed."
 	}
+	fn moderation_another_reviewer(&self) -> &'static str {
+		"You made this decision, so another reviewer has to answer the appeal."
+	}
 	fn moderation_case_status(&self, status: &str) -> String {
 		match status {
 			"open" => "Open".to_owned(),
@@ -9883,14 +11068,41 @@ impl Messages for En {
 			_ => "Status unavailable".to_owned(),
 		}
 	}
+	fn moderation_changed(&self) -> &'static str {
+		"This report changed while you had it open. Read it again before you decide."
+	}
 	fn moderation_clear_case(&self) -> &'static str {
 		"Clear case"
+	}
+	fn moderation_decided_first(&self) -> &'static str {
+		"That report was already decided, so your decision wasn't saved."
+	}
+	fn moderation_gone(&self) -> &'static str {
+		"What was reported no longer exists."
 	}
 	fn moderation_held(&self) -> &'static str {
 		"On hold until this is decided."
 	}
+	fn moderation_hold(&self) -> &'static str {
+		"Put on hold"
+	}
+	fn moderation_keep_hold(&self) -> &'static str {
+		"Keep on hold"
+	}
+	fn moderation_lift(&self) -> &'static str {
+		"Lift the decision"
+	}
+	fn moderation_load_failed(&self) -> &'static str {
+		"We couldn't load this report"
+	}
+	fn moderation_loading(&self) -> &'static str {
+		"Loading the report…"
+	}
 	fn moderation_mark_removed(&self) -> &'static str {
 		"Mark as removed"
+	}
+	fn moderation_open(&self) -> &'static str {
+		"See the report"
 	}
 	fn moderation_reason(&self, reason: &str) -> String {
 		match reason {
@@ -9907,11 +11119,37 @@ impl Messages for En {
 			_ => "Something else".to_owned(),
 		}
 	}
+	fn moderation_reported_title(&self) -> &'static str {
+		"What was reported"
+	}
+	fn moderation_step(&self, action: &str) -> String {
+		match action {
+			"held" => "Put on hold".to_owned(),
+			"removed" => "Marked as removed".to_owned(),
+			"cleared" => "Cleared".to_owned(),
+			"under_review" => "Taken on by a reviewer".to_owned(),
+			"appealed" => "The owner's appeal".to_owned(),
+			_ => "Changed".to_owned(),
+		}
+	}
+	fn moderation_target(&self, kind: &str) -> String {
+		match kind {
+			"action" => "Reported action".to_owned(),
+			"attempt" => "Reported attempt".to_owned(),
+			"account" => "Reported account".to_owned(),
+			"app" => "Reported App".to_owned(),
+			_ => "Reported item".to_owned(),
+		}
+	}
+	fn moderation_uphold(&self) -> &'static str {
+		"Keep the decision"
+	}
 	fn movement_capture_advisory(&self) -> &'static str {
 		"The live count helps you pace yourself. Your recording is what gets checked after you submit."
 	}
 	fn movement_capture_best(&self, count: i64) -> String {
-		format!("Best run: {count}")
+		let count_text = EN_NUMBER.format(count);
+		format!("Best run: {count_text}")
 	}
 	fn movement_capture_close(&self) -> &'static str {
 		"Close the camera"
@@ -9923,13 +11161,13 @@ impl Messages for En {
 		"Live counting isn't available here. Record your set and it will be checked after you submit."
 	}
 	fn movement_capture_count(&self, count: i64) -> String {
-		count.to_string()
+		EN_NUMBER.format(count)
 	}
 	fn movement_capture_count_semantics(&self, count: i64, target: i64) -> String {
 		format!("{count} of {target} counted")
 	}
 	fn movement_capture_countdown(&self, count: i64) -> String {
-		count.to_string()
+		EN_NUMBER.format(count)
 	}
 	fn movement_capture_depth_semantics(&self, percent: i64) -> String {
 		format!("Movement depth {percent}%")
@@ -9971,9 +11209,12 @@ impl Messages for En {
 		if count == 0 {
 			"Target reached".to_owned()
 		} else if count == 1 {
-			format!("of {target} · 1 to go")
+			let target_text = EN_NUMBER.format(target);
+			format!("of {target_text} · 1 to go")
 		} else {
-			format!("of {target} · {count} to go")
+			let target_text = EN_NUMBER.format(target);
+			let count_text = EN_NUMBER.format(count);
+			format!("of {target_text} · {count_text} to go")
 		}
 	}
 	fn movement_capture_saving(&self) -> &'static str {
@@ -10274,13 +11515,13 @@ impl Messages for En {
 		"The App couldn't be reached. Try again in a little while."
 	}
 	fn proof_reason_capture_not_verified(&self) -> &'static str {
-		"Your phone couldn't vouch for this capture. Record it again in Verily."
+		"Your phone couldn't vouch for this capture."
 	}
 	fn proof_reason_challenge_word_missing(&self) -> &'static str {
 		"The word to say wasn't ready before you recorded. Record again."
 	}
 	fn proof_reason_challenge_word_not_heard(&self) -> &'static str {
-		"We couldn't hear your word. Say it clearly and record again."
+		"We couldn't hear the word you were asked to say."
 	}
 	fn proof_reason_challenge_word_too_early(&self) -> &'static str {
 		"The recording started before your word arrived. Record again."
@@ -10288,8 +11529,11 @@ impl Messages for En {
 	fn proof_reason_checking(&self) -> &'static str {
 		"Verily is checking your proof."
 	}
+	fn proof_reason_clock_wrong(&self) -> &'static str {
+		"Your phone's clock didn't match the time."
+	}
 	fn proof_reason_code_not_matched(&self) -> &'static str {
-		"That code isn't this place's code. Scan the one shown here."
+		"That code wasn't this place's code."
 	}
 	fn proof_reason_location_not_precise(&self) -> &'static str {
 		"Your location wasn't precise enough. Step outside or near a window and try again."
@@ -10297,11 +11541,14 @@ impl Messages for En {
 	fn proof_reason_location_too_old(&self) -> &'static str {
 		"Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic."
 	}
+	fn proof_reason_location_unclear(&self) -> &'static str {
+		"Your location wasn't clear enough to check."
+	}
 	fn proof_reason_missing(&self) -> &'static str {
 		"Some proof is still missing. Finish every step first."
 	}
 	fn proof_reason_motion_not_matched(&self) -> &'static str {
-		"The movement didn't match what this action asks for. Try again."
+		"The movement didn't match what this action asks for."
 	}
 	fn proof_reason_needs_review(&self) -> &'static str {
 		"A person will check this before it counts."
@@ -10327,14 +11574,53 @@ impl Messages for En {
 	fn proof_reason_recording_length(&self) -> &'static str {
 		"The recording was too short or too long for this action."
 	}
+	fn proof_reason_wrong_place(&self) -> &'static str {
+		"Your phone put you outside this action's area."
+	}
+	fn report_body(&self) -> &'static str {
+		"A person reads it. We never tell the creator who sent it."
+	}
+	fn report_details_helper(&self) -> &'static str {
+		"10 to 1,000 characters."
+	}
+	fn report_details_label(&self) -> &'static str {
+		"What did you see?"
+	}
+	fn report_emergency(&self) -> &'static str {
+		"If someone is in danger right now, contact your local emergency services first."
+	}
+	fn report_failed(&self) -> &'static str {
+		"We couldn't send your report. Please try again."
+	}
+	fn report_limited(&self) -> &'static str {
+		"You've reported this creator many times today. Please try again tomorrow."
+	}
+	fn report_open(&self) -> &'static str {
+		"Report this action"
+	}
+	fn report_send(&self) -> &'static str {
+		"Send report"
+	}
+	fn report_sent(&self) -> &'static str {
+		"Thanks for telling us. A person will look at it."
+	}
+	fn report_title(&self) -> &'static str {
+		"What's wrong with this action?"
+	}
 	fn review_accept(&self) -> &'static str {
 		"Accept"
+	}
+	fn review_accept_only(&self) -> &'static str {
+		"This attempt is already verified. Accept the proof to send its large reward. If something looks wrong, leave it here, and nothing is sent."
 	}
 	fn review_accept_title(&self) -> &'static str {
 		"Accept this proof?"
 	}
 	fn review_context(&self, creator: &str, requirement: &str) -> String {
 		format!("{creator} · {requirement}")
+	}
+	fn review_decided_first(&self) -> &'static str {
+		"That proof no longer needs a decision, so yours wasn't saved."
 	}
 	fn review_empty_body(&self) -> &'static str {
 		"Proof that needs a person shows up here."
@@ -10366,14 +11652,6 @@ impl Messages for En {
 	fn review_kind_video(&self) -> &'static str {
 		"Video proof"
 	}
-	fn review_kind_with_duration(&self, kind: &str, seconds: i64) -> String {
-		let seconds_form = if seconds == 1 {
-			"1 second".to_owned()
-		} else {
-			format!("{seconds} seconds")
-		};
-		format!("{kind} · {seconds_form}")
-	}
 	fn review_listen_for(&self, word: &str) -> String {
 		format!("Listen for “{word}”")
 	}
@@ -10388,6 +11666,9 @@ impl Messages for En {
 	}
 	fn review_measured_app(&self) -> &'static str {
 		"The App confirmed this."
+	}
+	fn review_measured_app_refused(&self) -> &'static str {
+		"The App said that this wasn't done."
 	}
 	fn review_measured_code(&self) -> &'static str {
 		"The venue code was right. It can't be used again."
@@ -10459,11 +11740,14 @@ impl Messages for En {
 	fn review_note_label(&self) -> &'static str {
 		"Note for the record"
 	}
+	fn review_note_too_long(&self) -> &'static str {
+		"That's too long. Use up to 500 characters."
+	}
 	fn review_pause(&self) -> &'static str {
 		"Pause"
 	}
-	fn review_payout(&self, amount: &str, threshold: &str) -> String {
-		format!("Pays {amount}, above the {threshold} review threshold")
+	fn review_payout(&self, amount: &str) -> String {
+		format!("Pays {amount}")
 	}
 	fn review_photo_label(&self, action: &str) -> String {
 		format!("Photo proof for {action}")
@@ -10522,17 +11806,23 @@ impl Messages for En {
 	fn review_saved(&self) -> &'static str {
 		"Decision saved."
 	}
-	fn review_times(&self, captured: &str, submitted: &str) -> String {
-		format!("Captured {captured} · sent {submitted}")
+	fn review_sent(&self, date: &str) -> String {
+		format!("Sent {date}")
 	}
 	fn review_title(&self) -> &'static str {
 		"Proof to review"
+	}
+	fn review_verified_first(&self) -> &'static str {
+		"This attempt was verified in the meantime, so your decision wasn't saved."
 	}
 	fn reward_in_escrow(&self, amount: &str) -> String {
 		format!("{amount} · in escrow")
 	}
 	fn reward_outcome_account_limit(&self) -> &'static str {
 		"You've earned the most this action allows"
+	}
+	fn reward_outcome_other(&self) -> &'static str {
+		"This attempt didn't win a reward"
 	}
 	fn reward_outcome_pool_empty(&self) -> &'static str {
 		"Every reward for this action has been claimed"
@@ -10548,6 +11838,50 @@ impl Messages for En {
 		} else {
 			format!("{count} rewards left")
 		}
+	}
+	fn safety_appeal_closed(&self) -> &'static str {
+		"This decision can't be appealed any more."
+	}
+	fn safety_appeal_helper(&self) -> &'static str {
+		"10 to 500 characters."
+	}
+	fn safety_appeal_invite(&self) -> &'static str {
+		"Think this was a mistake? You can appeal once, within seven days of the decision. Someone else decides."
+	}
+	fn safety_appeal_label(&self) -> &'static str {
+		"Why should we look again?"
+	}
+	fn safety_heading(&self) -> &'static str {
+		"Safety decisions"
+	}
+	fn safety_load_failed(&self) -> &'static str {
+		"We couldn't load safety decisions"
+	}
+	fn safety_reason(&self, reason: &str) -> String {
+		format!("Reported for: {reason}")
+	}
+	fn safety_state(&self, status: &str) -> String {
+		match status {
+			"held" => "We put this on hold for safety.".to_owned(),
+			"removed" => "We removed this for safety.".to_owned(),
+			"appealed" => {
+				"Your appeal is in. It stays on hold until someone else has looked at it."
+					.to_owned()
+			}
+			_ => "Someone reported this. It's on hold until a person has looked at it.".to_owned(),
+		}
+	}
+	fn safety_target(&self, kind: &str) -> String {
+		match kind {
+			"action" => "Your action".to_owned(),
+			"attempt" => "Your attempt".to_owned(),
+			"account" => "Your account".to_owned(),
+			"app" => "Your App".to_owned(),
+			_ => "Something of yours".to_owned(),
+		}
+	}
+	fn saving(&self) -> &'static str {
+		"Saving…"
 	}
 	fn settings_account_title(&self) -> &'static str {
 		"Your account"
@@ -10581,6 +11915,39 @@ impl Messages for En {
 	}
 	fn settings_closing_account(&self) -> &'static str {
 		"Closing account…"
+	}
+	fn settings_name_failed(&self) -> &'static str {
+		"We couldn't save your name. Try again."
+	}
+	fn settings_name_label(&self) -> &'static str {
+		"Your public name"
+	}
+	fn settings_name_loading(&self) -> &'static str {
+		"Loading your name…"
+	}
+	fn settings_name_required(&self) -> &'static str {
+		"Type the name you want people to see."
+	}
+	fn settings_name_reserved(&self) -> &'static str {
+		"People could think that name is Verily's own. Choose one without the word “Verily”."
+	}
+	fn settings_name_save(&self) -> &'static str {
+		"Save name"
+	}
+	fn settings_name_saved(&self) -> &'static str {
+		"Saved. Actions you've already posted show it too."
+	}
+	fn settings_name_shown(&self, name: &str) -> String {
+		format!("On actions you post, people see “{name}”.")
+	}
+	fn settings_name_too_often(&self) -> &'static str {
+		"That's a lot of changes in a short time. Wait a few minutes, then save it again."
+	}
+	fn settings_name_unavailable(&self) -> &'static str {
+		"We couldn't load your public name."
+	}
+	fn settings_name_unsafe(&self) -> &'static str {
+		"Part of that name can't be shown. Type it yourself instead of pasting it."
 	}
 	fn settings_open_tooltip(&self) -> &'static str {
 		"Open settings"
@@ -10653,6 +12020,9 @@ impl Messages for En {
 	}
 	fn sign_in_have_account_prompt(&self) -> &'static str {
 		"Have an account?"
+	}
+	fn sign_in_have_app(&self) -> &'static str {
+		"Have the Verily app on this phone? Open this page there."
 	}
 	fn sign_in_intent_kept(&self) -> &'static str {
 		"Your place is saved. Sign in when you're ready and we'll bring you back."
@@ -10735,6 +12105,12 @@ impl Messages for En {
 	}
 	fn sign_in_unavailable(&self) -> &'static str {
 		"Sign-in isn't available in this build."
+	}
+	fn sign_in_unreachable_body(&self) -> &'static str {
+		"Check your connection and try again. This doesn't sign you out."
+	}
+	fn sign_in_unreachable_title(&self) -> &'static str {
+		"We couldn't reach Verily"
 	}
 	fn sign_in_verification_prompt(&self) -> &'static str {
 		"Enter the 8-character code we emailed you."

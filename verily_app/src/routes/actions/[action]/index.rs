@@ -21,32 +21,42 @@ use leptoskit::query::RefetchOptions;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_mutation;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_router::Route;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
 
+use crate::attempt;
 use crate::availability;
 use crate::chrome;
+use crate::editor::make_copy;
 use crate::escrow;
+use crate::handoff;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
 use crate::model::ActionDetail;
 use crate::model::ActionUptake;
 use crate::model::AttemptOpened;
-use crate::model::ProofKind;
+use crate::model::AttemptStatus;
+use crate::model::DraftRecurrence;
 use crate::model::ProofNeed;
+use crate::model::WinLimit;
 use crate::ops::BeginAttempt;
 use crate::ops::GetAction;
+use crate::ops::ListAvailableActions;
 use crate::routes::Capture;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
+use crate::safety;
+use crate::scroll;
+use crate::state::query_scope;
+use crate::state::visit_options;
+use crate::step::Words;
 use crate::theme;
 use crate::theme::Role;
 
@@ -78,18 +88,26 @@ fn page(
 	let starting = remember_keyed(&read.action_id, || false);
 	let answered = ask_when_due(read.clone());
 	let reward = escrow::CardState::new(&read.action_id);
-	let detail = use_rpc_query(move || read.clone());
+	let actions = query_scope::<GetAction>();
+	let read = Args::new(read);
+	let options = visit_options(&actions, &read);
+	let detail = use_query_with(actions, move || read.clone(), options);
 	// It was withdrawn, or never was here. The query tries again a few times
 	// before it calls that an error, but the first answer is clear enough.
 	let gone = move || {
 		let error = detail.error().or_else(|| detail.failure_reason());
-		error.is_some_and(|error| error.message() == "notFound")
+		error.is_some_and(|error| availability::is_gone(&error))
 	};
 	let edit = navigation.clone();
 	let navigation = navigation.clone();
 	let begin = use_mutation(
 		scope
 			.with_on_success(move |args| {
+				// Do's cards say how far the person got.
+				drop(
+					args.client
+						.invalidate_scope(&query_scope::<ListAvailableActions>()),
+				);
 				let current = navigation.current();
 				if matches!(&current, crate::Route::Action(route) if route.action == args.variables.action_id)
 				{
@@ -160,42 +178,75 @@ fn page(
 					let now = availability::now();
 					let id = item.id.clone();
 					let blocked = availability::blocked(&item, now, &l10n);
-					if availability::state(&item) == ActionAvailability::NotYetOpen {
-						said.set(Some(l10n.action_open_now().to_owned()));
+					// Why it's off takes the place of what was said before, so a
+					// refusal can't come back once it's on again.
+					if blocked.is_some() {
+						let opens = availability::state(&item) == ActionAvailability::NotYetOpen;
+						said.set(opens.then(|| l10n.action_open_now().to_owned()));
 					}
-					let start = chrome::Primary::builder()
-						.label(l10n.action_start())
-						.disabled(starting.get() || blocked.is_some())
-						.on_press(move || {
-							if starting.get_untracked() {
-								return;
+					let label = if item.mine.is_some() {
+						l10n.me_attempt_continue()
+					} else {
+						l10n.action_start()
+					};
+					let start = if starting.get() {
+						chrome::Waiting(label, true)
+					} else {
+						chrome::Primary::builder()
+							.label(label)
+							.disabled(blocked.is_some())
+							.on_press(move || {
+								if starting.get_untracked() {
+									return;
+								}
+								// First, because a write redraws the page in a browser,
+								// and that ends `begin`.
+								begin.mutate(BeginAttempt {
+									action_id: id.clone(),
+								});
+								starting.set(true);
+								said.set(None);
+							})
+							.seed(chrome::seed_for(&item.id) + 17)
+							.build()
+					};
+					let (status, start) = if is_finished(&item) {
+						let again = attempt::dated(item.again_at.as_deref(), &l10n);
+						let again = again.map(|date| l10n.action_again_at(&date));
+						// Without a next time, a daily action says why.
+						let daily = item.recurrence == Some(DraftRecurrence::Daily);
+						(again.or(blocked.filter(|_| daily)), None)
+					} else {
+						// Start would begin an attempt that can't go on here.
+						let start = match &blocked {
+							None => handoff::instead_of_start(&item).unwrap_or(start),
+							Some(_) => start,
+						};
+						let status = blocked.or_else(|| {
+							if starting.get() {
+								Some(l10n.action_starting().to_owned())
+							} else {
+								said.get()
 							}
-							// First, because a write redraws the page in a browser, and
-							// that ends `begin`.
-							begin.mutate(BeginAttempt {
-								action_id: id.clone(),
-							});
-							starting.set(true);
-							said.set(None);
-						})
-						.seed(chrome::seed_for(&item.id) + 17)
-						.build();
-					let status = blocked.or_else(|| {
-						if starting.get() {
-							Some(l10n.action_starting().to_owned())
-						} else {
-							said.get()
-						}
-					});
-					details(item, now, &edit, reward, Start(status, start))
+						});
+						(status, Some(start))
+					};
+					details(item, now, &edit, reward, status, start)
 				},
 			)
 			.class(theme::PANE),
 		)
 }
 
+/// Whether the person has nothing left to do here in this period.
+fn is_finished(item: &ActionDetail) -> bool {
+	let mine = item.mine.as_ref();
+	mine.is_some_and(|mine| mine.status != AttemptStatus::CollectingEvidence)
+}
+
 /// What to call when an answer arrives. It asks the server again once the
-/// action is due to open or close, for as long as the page is on screen.
+/// action is due to open or close, for as long as the page is on screen and
+/// the action is there.
 ///
 /// The query's own refetch interval has one fixed length. This wait depends on
 /// every answer.
@@ -253,10 +304,16 @@ fn details(
 	now: Timestamp,
 	navigation: &Navigation,
 	reward: escrow::CardState,
-	start: Element,
+	status: Option<String>,
+	start: Option<Element>,
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
+	let finished = item
+		.mine
+		.clone()
+		.filter(|_| is_finished(&item))
+		.map(|mine| attempt::Finished(mine, navigation.clone()));
 	let creator_panel = item.viewer_is_creator.then(|| {
 		CreatorPanel(
 			item.id.clone(),
@@ -266,6 +323,10 @@ fn details(
 			seed + 19,
 		)
 	});
+	let decisions = (item.viewer_is_creator
+		&& availability::state(&item) == ActionAvailability::Held)
+		.then(|| safety::SafetyDecisions(Some(item.id.clone())));
+	let report = (!item.viewer_is_creator).then(|| safety::ReportAction(item.id.clone()));
 	// An ended reward is no longer on offer, but its creator may still have money in it.
 	let creator_reward = item
 		.viewer_is_creator
@@ -301,7 +362,11 @@ fn details(
 	let requirements = chrome::Card(
 		seed + 11,
 		Fragment::new()
-			.with(chrome::Title(l10n.action_proof_heading()))
+			.with(chrome::Title(if item.mine.is_some() {
+				l10n.action_your_proof()
+			} else {
+				l10n.action_proof_heading()
+			}))
 			.with(
 				View()
 					.role(AriaRole::List)
@@ -312,9 +377,12 @@ fn details(
 	)
 	.class("max-sm:p-3 max-[360px]:py-2 max-sm:gap-1");
 
+	// Nothing may be left to say or do below the details.
+	let divider = item.rewarded || status.is_some() || start.is_some();
+
 	// On phones only the details scroll. On larger screens the footer flows
 	// with the rest of the notebook, all in one scrolling column.
-	View()
+	let page = View()
 		.class("flex-1 min-h-0 sm:overflow-scroll")
 		.child(
 			View()
@@ -327,7 +395,9 @@ fn details(
 							theme::COLUMN
 						))
 						.child(chrome::Heading(item.title, creator).class("max-sm:gap-1"))
+						.children(finished)
 						.children(creator_panel)
+						.children(decisions)
 						.children(creator_reward)
 						.children(description)
 						.children(schedule)
@@ -340,7 +410,8 @@ fn details(
 										.class("grow shrink basis-80 min-w-0")
 										.child(requirements),
 								),
-						),
+						)
+						.children(report),
 				),
 		)
 		.child(
@@ -350,27 +421,34 @@ fn details(
 					"{} shrink-0 gap-2 pb-4 sm:gap-3 sm:pt-3 sm:pb-16",
 					theme::COLUMN
 				))
-				.child(View().aria_hidden(true).class(format!(
-					"sm:hidden h-px shrink-0 opacity-40 {}",
-					verily_ink::tone_class("bg", verily_ink::MUTED_INK)
-				)))
+				.children(divider.then(|| {
+					View()
+						.test_id("action-divider")
+						.aria_hidden(true)
+						.class(format!(
+							"sm:hidden h-px shrink-0 opacity-40 {}",
+							verily_ink::tone_class("bg", verily_ink::MUTED_INK)
+						))
+				}))
 				.children(item.rewarded.then(|| {
 					Reward(
 						item.reward_label,
 						item.funded,
 						item.payouts_remaining,
+						item.win_limit,
 						seed + 13,
 					)
 				}))
-				.child(start),
-		)
+				.child(Start(status, start)),
+		);
+	scroll::own(page)
 }
 
 /// Start, with why it is off or was refused, or that it has come on, right
 /// above it. The line is there while it is empty, because a screen reader only
 /// speaks up when a line it already knows changes.
 #[component]
-fn Start(status: Option<String>, button: Element) -> Element {
+fn Start(status: Option<String>, button: Option<Element>) -> Element {
 	View()
 		.class("w-full")
 		.child(
@@ -379,7 +457,7 @@ fn Start(status: Option<String>, button: Element) -> Element {
 				.role(AriaRole::Status)
 				.children(status.map(|status| chrome::Body(status).class("pb-2"))),
 		)
-		.child(button)
+		.children(button)
 }
 
 /// Tells the creator what they are looking at and how it's going, with the way
@@ -398,6 +476,26 @@ fn CreatorPanel(
 		ActionAvailability::Draft => Some(l10n.action_creator_draft()),
 		ActionAvailability::Open => Some(l10n.action_creator_live()),
 		_ => None,
+	};
+	// The line beside Start is for everybody, so it doesn't mention the App.
+	let without_app = (state == ActionAvailability::AppUnavailable).then(|| {
+		View()
+			.class("gap-2")
+			.child(chrome::Body(l10n.action_creator_app_unavailable()))
+			.child(
+				View().class(theme::ROW).child(
+					chrome::Quiet::builder()
+						.label(l10n.hub_copy())
+						.on_press(make_copy(navigation.clone(), id.clone()))
+						.seed(seed + 3)
+						.build(),
+				),
+			)
+	});
+	// Nobody else can open a draft, or an action that is under review.
+	let link = match state {
+		ActionAvailability::Draft | ActionAvailability::Held => None,
+		_ => address(&id),
 	};
 	chrome::Card(
 		seed,
@@ -421,9 +519,23 @@ fn CreatorPanel(
 							.build(),
 					),
 			)
-			.with(uptake.map(|uptake| Uptake(uptake, state))),
+			.with(without_app)
+			.with(uptake.map(|uptake| Uptake(uptake, state)))
+			.with(
+				link.map(|link| chrome::CopyLink(link, l10n.action_creator_copy_link(), seed + 2)),
+			),
 	)
 	.class("max-sm:p-3")
+}
+
+/// Where anyone can open this action. A phone build without a server has no
+/// such address.
+fn address(id: &str) -> Option<String> {
+	use leptoskit_router::Routable as _;
+
+	let origin = crate::routes::approve::request::page_origin()?;
+	let page = crate::Route::Action(Action { action: id.into() });
+	Some(format!("{origin}{}", page.href().as_str()))
 }
 
 /// Whether people take the action up: a line for each thing that has happened,
@@ -514,42 +626,36 @@ fn Place(name: String, radius_meters: i64, seed: i64) -> Element {
 #[component]
 fn Proof(proof: ProofNeed, number: usize) -> Element {
 	let l10n = use_l10n();
-	let kind = match proof.kind {
-		ProofKind::Photo => l10n.do_proof_photo(),
-		ProofKind::Video => l10n.do_proof_video(),
-		ProofKind::Audio => l10n.do_proof_audio(),
-		ProofKind::Note => l10n.review_kind_note(),
-		ProofKind::Presence => l10n.do_proof_place(),
-		ProofKind::Movement => l10n.do_proof_motion(),
-		ProofKind::VenueCode => l10n.do_proof_venue_code(),
-		ProofKind::App => l10n.do_proof_app(),
-	};
-	let title = proof.title.trim();
-	let custom = !title.is_empty() && !title.eq_ignore_ascii_case(kind);
-	let instructions: Vec<_> = proof
-		.instructions
-		.as_deref()
-		.unwrap_or_default()
-		.lines()
-		.map(str::trim)
-		.filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case(title))
-		.map(chrome::Muted)
+	let words = Words::new(&proof);
+	let details: Vec<_> = words
+		.goal
+		.map(chrome::Body)
+		.into_iter()
+		.chain(words.instructions.into_iter().map(chrome::Muted))
+		.chain(words.checked_for.map(chrome::Muted))
+		.chain(words.placement.map(chrome::Muted))
 		.collect();
 	View()
 		.role(AriaRole::ListItem)
 		.class("flex-row gap-2 min-h-8 sm:min-h-11")
-		.class(if instructions.is_empty() {
+		.class(if details.is_empty() {
 			"items-center"
 		} else {
 			"items-start pb-2"
 		})
 		// Short steps can share a line. Creator instructions keep the full measure.
-		.class(if custom || !instructions.is_empty() {
+		.class(if words.kind.is_some() || !details.is_empty() {
 			"max-[360px]:w-full"
 		} else {
 			"max-[360px]:grow max-[360px]:basis-28"
 		})
-		.child(
+		.child(if proof.sent {
+			View()
+				.class("shrink-0")
+				.role(AriaRole::Img)
+				.aria_label(l10n.action_proof_state_sent())
+				.child(sketches::tick(chrome::seed_for(&proof.id)))
+		} else {
 			View()
 				.class(format!(
 					"shrink-0 min-w-7 min-h-7 rounded-full items-center justify-center {}",
@@ -559,20 +665,26 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 					"{} {}",
 					theme::NUMERAL,
 					theme::ink()
-				))),
-		)
+				)))
+		})
 		.child(
 			View()
 				.class("flex-1 min-w-0")
-				.child(chrome::Body(if custom { title } else { kind }))
-				.children(custom.then(|| chrome::Label(kind)))
-				.children(instructions),
+				.child(chrome::Body(words.title))
+				.children(words.kind.map(chrome::Label))
+				.children(details),
 		)
 }
 
 /// Only show an amount in escrow when the action has a funded reward.
 #[component]
-fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Element {
+fn Reward(
+	label: String,
+	funded: bool,
+	remaining: Option<i64>,
+	limit: Option<WinLimit>,
+	seed: i64,
+) -> Element {
 	let l10n = use_l10n();
 	if !funded || label.trim().is_empty() {
 		return chrome::Card(
@@ -587,6 +699,14 @@ fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Ele
 		_ => l10n.action_reward_count_unknown().to_owned(),
 	};
 	let exhausted = remaining == Some(0);
+	let capped = limit.is_some_and(|limit| limit.won >= limit.most);
+	let limit = limit.map(|limit| {
+		if capped {
+			l10n.action_reward_cap_reached().to_owned()
+		} else {
+			l10n.action_reward_per_person(limit.most)
+		}
+	});
 	let amount = if exhausted {
 		label
 	} else {
@@ -608,10 +728,13 @@ fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Ele
 								theme::NUMERAL,
 								theme::ink()
 							)))
-							.child(chrome::Label(availability)),
+							.child(chrome::Label(availability))
+							.children(limit.filter(|_| !exhausted).map(chrome::Label)),
 					),
 			)
-			.with((!exhausted).then(|| chrome::Label(l10n.action_funded_proof_check()))),
+			// More proof earns this person nothing. A win that waits for a wallet says
+			// so itself, on their attempt and under Me.
+			.with((!exhausted && !capped).then(|| chrome::Label(l10n.action_funded_proof_check()))),
 	)
 	.class("gap-1 max-sm:px-3 max-sm:py-2")
 }
@@ -620,21 +743,32 @@ fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Ele
 mod tests {
 	use super::*;
 	use leptoskit::native::{NativeEvent, NativeKind};
-	use leptoskit::query::{QueryClient, QueryScope, use_query_client};
+	use leptoskit::query::{QueryClient, QueryScope, use_query, use_query_client};
 	use leptoskit::reactive::{Owner, RenderEffect};
 	use leptoskit::remember::ScreenState;
 	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::{Finder, WidgetTester};
-	use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
 
-	use crate::model::DraftRecurrence;
+	use crate::handoff::Device;
+	use crate::model::AppealStatus;
+	use crate::model::AttemptRow;
+	use crate::model::ModerationCaseRow;
+	use crate::model::PayoutRow;
+	use crate::model::PayoutStatus;
 	use crate::model::PayoutsTaken;
+	use crate::model::ProofKind;
+	use crate::model::ProofReason;
 	use crate::model::RewardAmount;
 	use crate::model::RewardEscrowStage;
 	use crate::model::RewardEscrowView;
 	use crate::ops::GetRewardEscrow;
+	use crate::ops::ListMyModerationCases;
+	use crate::ops::ListMyPayouts;
+	use crate::partner_test::ButtonState;
+	use crate::partner_test::button;
 
 	fn action() -> ActionDetail {
 		ActionDetail {
@@ -652,6 +786,11 @@ mod tests {
 					title: "Photo".into(),
 					live: true,
 					instructions: None,
+					sent: false,
+					movement_kind: None,
+					target_repetitions: None,
+					motion: None,
+					quick_check: None,
 				},
 				ProofNeed {
 					id: "place".into(),
@@ -659,6 +798,11 @@ mod tests {
 					title: " Be there ".into(),
 					live: true,
 					instructions: None,
+					sent: false,
+					movement_kind: None,
+					target_repetitions: None,
+					motion: None,
+					quick_check: None,
 				},
 			],
 			rewarded: true,
@@ -672,8 +816,13 @@ mod tests {
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
 			uptake: None,
+			win_limit: None,
+			mine: None,
+			again_at: None,
 		}
 	}
+
+	const REWARD_RULE: &str = "Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me.";
 
 	// Use the actual route so Back and the notebook insets consume their normal space.
 	fn screen(item: ActionDetail) -> (WidgetTester, Navigation) {
@@ -755,12 +904,7 @@ mod tests {
 			let footer = ui.find(&Finder::test_id("action-footer")).unwrap().frame;
 			let amount = ui.find(&Finder::text("2 USDC · in escrow")).unwrap().frame;
 			let remaining = ui.find(&Finder::text("20 rewards left")).unwrap().frame;
-			let note = ui
-				.find(&Finder::text(
-					"Spots go to approved proofs. See Me for wallet setup.",
-				))
-				.unwrap()
-				.frame;
+			let note = ui.find(&Finder::text(REWARD_RULE)).unwrap().frame;
 			let start = ui
 				.find(&Finder::aria_role(AriaRole::Button, "Start"))
 				.unwrap()
@@ -824,6 +968,11 @@ mod tests {
 			kind: ProofKind::Note,
 			live: false,
 			instructions: None,
+			sent: false,
+			movement_kind: None,
+			target_repetitions: None,
+			motion: None,
+			quick_check: None,
 		});
 		let (mut ui, _) = screen(item);
 		ui.resize(390.0, 844.0).unwrap();
@@ -835,6 +984,67 @@ mod tests {
 		assert!(text("Be there").y < text("Describe the weather").y);
 		assert!(text("Describe the weather").y < text("Written note").y);
 		assert!(!ui.tree().contains("Capture live in Verily."));
+	}
+
+	#[test]
+	fn a_counted_movement_says_how_many_and_where_the_phone_goes() {
+		let mut item = action();
+		item.proofs.truncate(1);
+		item.proofs[0].kind = ProofKind::Video;
+		item.proofs[0].title = "10 squats".into();
+		item.proofs[0].movement_kind = Some("squats".into());
+		item.proofs[0].target_repetitions = Some(10);
+		let guide = "Side view · keep your hips, knees and ankles in frame";
+		let (ui, _) = screen(item.clone());
+		// The creator already named the target, so it isn't said twice.
+		for text in ["10 squats", "Reps on camera", guide] {
+			assert_eq!(ui.find_all(&Finder::text(text)).len(), 1, "{text}");
+		}
+		item.proofs[0].title = "Warm up".into();
+		let (ui, _) = screen(item);
+		for text in ["Warm up", "Reps on camera", "10 squats", guide] {
+			assert_eq!(ui.find_all(&Finder::text(text)).len(), 1, "{text}");
+		}
+	}
+
+	#[test]
+	fn a_step_says_how_to_move_the_phone() {
+		use crate::model::PhoneMotion;
+		let mut item = action();
+		item.proofs[1].kind = ProofKind::Movement;
+		item.proofs[1].motion = Some(PhoneMotion::Stillness { seconds: 5 });
+		let still = "Hold the phone steady for 5 seconds";
+		let (mut ui, _) = screen(item);
+		ui.resize(390.0, 844.0).unwrap();
+		ui.pump();
+		assert_eq!(ui.find_all(&Finder::text(still)).len(), 1, "{still}");
+	}
+
+	#[test]
+	fn a_step_says_what_its_quick_check_looks_for() {
+		use crate::model::QuickCheckFor;
+		use crate::model::QuickTask;
+		for (task, label, line) in [
+			(
+				QuickTask::Gesture,
+				"Thumb_Up",
+				"Verily checks for “Thumbs up” after you finish",
+			),
+			// A newer server can name something that this app has no words for.
+			(
+				QuickTask::Sound,
+				"Tuba_solo",
+				"Verily listens for “Tuba solo” after you finish",
+			),
+		] {
+			let mut item = action();
+			item.proofs[0].quick_check = Some(QuickCheckFor {
+				task,
+				label: label.into(),
+			});
+			let (ui, _) = screen(item);
+			assert_eq!(ui.find_all(&Finder::text(line)).len(), 1, "{}", ui.tree());
+		}
 	}
 
 	#[test]
@@ -865,10 +1075,7 @@ mod tests {
 			assert!(start.height >= 44.0 && start.width >= 44.0);
 			let exhausted = payouts_remaining == Some(0);
 			let tree = ui.tree();
-			assert_eq!(
-				tree.contains("Spots go to approved proofs. See Me for wallet setup."),
-				!exhausted
-			);
+			assert_eq!(tree.contains(REWARD_RULE), !exhausted);
 			assert_eq!(tree.contains("in escrow"), !exhausted);
 			assert!(tree.contains("2 USDC"));
 		}
@@ -888,10 +1095,7 @@ mod tests {
 				..action()
 			});
 			let tree = ui.tree();
-			assert!(
-				!tree.contains("in escrow")
-					&& !tree.contains("Spots go to approved proofs. See Me for wallet setup.")
-			);
+			assert!(!tree.contains("in escrow") && !tree.contains(REWARD_RULE));
 			assert!(!tree.contains("rewards left"));
 			assert_eq!(tree.contains("needs funding"), rewarded);
 			assert!(tree.contains("Capture live in Verily."));
@@ -975,7 +1179,7 @@ mod tests {
 	}
 
 	fn enabled(ui: &WidgetTester) -> bool {
-		start(ui).props.enabled.unwrap_or(true)
+		ButtonState::of(&start(ui)) == ButtonState::Ready
 	}
 
 	/// Start is on the screen, below the scrolling details.
@@ -1011,6 +1215,78 @@ mod tests {
 		]
 		.map(y);
 		assert!(order.is_sorted(), "{order:?}");
+	}
+
+	#[test]
+	fn anyone_but_the_creator_can_report_an_action() {
+		let report = Finder::aria_role(AriaRole::Button, "Report this action");
+		let (mut ui, _) = screen(action());
+		ui.resize(390.0, 1600.0).unwrap();
+		ui.pump();
+		ui.tap(&report).unwrap();
+		ui.pump();
+		assert_eq!(
+			ui.find_all(&Finder::text("What's wrong with this action?"))
+				.len(),
+			1
+		);
+		let (ui, _) = screen(ActionDetail {
+			viewer_is_creator: true,
+			..action()
+		});
+		assert_eq!(ui.find_all(&report).len(), 0);
+	}
+
+	#[test]
+	fn a_held_action_shows_its_creator_the_decision() {
+		const HOLD: &str = "We put this on hold for safety.";
+		for (held, status, decision) in [
+			(true, "held", HOLD),
+			(true, "removed", "We removed this for safety."),
+			(false, "held", HOLD),
+		] {
+			let mut item = action();
+			item.viewer_is_creator = true;
+			item.availability = Some(if held {
+				ActionAvailability::Held
+			} else {
+				ActionAvailability::Open
+			});
+			let (mut ui, _) = screen_with(item, || {
+				use_query_client().set_query_data(
+					&query_scope::<ListMyModerationCases>(),
+					ListMyModerationCases {
+						about: Some("river".into()),
+					}
+					.into(),
+					vec![ModerationCaseRow {
+						id: "case".into(),
+						target_kind: "action".into(),
+						target_id: "river".into(),
+						reason: "privacy".into(),
+						status: status.into(),
+						notes: None,
+						held: true,
+						can_appeal: true,
+						owned: true,
+						title: Some("River".into()),
+					}],
+				);
+			});
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			for text in [
+				"We've hidden this action for safety, so nobody can start it.",
+				decision,
+				"Reported for: Privacy",
+			] {
+				assert_eq!(
+					ui.find_all(&Finder::text(text)).len(),
+					usize::from(held),
+					"{status} {text}"
+				);
+			}
+		}
 	}
 
 	#[test]
@@ -1077,6 +1353,11 @@ mod tests {
 			title: "Trail club".into(),
 			live: false,
 			instructions: None,
+			sent: false,
+			movement_kind: None,
+			target_repetitions: None,
+			motion: None,
+			quick_check: None,
 		};
 		for (availability, creator, proof, reason) in [
 			(
@@ -1114,11 +1395,17 @@ mod tests {
 				ActionAvailability::Held,
 				true,
 				None,
-				"We're reviewing this action for safety, so people can't see it right now.",
+				"We've hidden this action for safety, so nobody can start it.",
 			),
 			(
 				ActionAvailability::AppUnavailable,
 				false,
+				Some(own_app.clone()),
+				"This action can't be started right now.",
+			),
+			(
+				ActionAvailability::AppUnavailable,
+				true,
 				Some(own_app.clone()),
 				"This action can't be started right now.",
 			),
@@ -1136,7 +1423,11 @@ mod tests {
 			item.opens_at = Some("2999-01-03T09:00:00+00:00".into());
 			item.closes_at = Some("2999-01-05T18:30:00+00:00".into());
 			let (ui, navigation) = screen(item);
-			assert!(!enabled(&ui), "{availability:?}");
+			assert_eq!(
+				ButtonState::of(&start(&ui)),
+				ButtonState::Disabled,
+				"{availability:?}"
+			);
 			// Only true while other people can open it.
 			let live = creator && availability == ActionAvailability::Open;
 			assert_eq!(ui.tree().contains("It's live."), live, "{availability:?}");
@@ -1215,6 +1506,160 @@ mod tests {
 			ui.find_all(&Finder::aria_role(AriaRole::Button, "Edit"))
 				.is_empty()
 		);
+	}
+
+	/// Every way to copy the page's address.
+	fn copy_links(ui: &WidgetTester) -> usize {
+		ui.find_all(&Finder::aria_role(AriaRole::Button, "Copy link"))
+			.len()
+	}
+
+	#[test]
+	fn a_creator_copies_the_address_of_their_live_action() {
+		crate::partner_test::serve_from("https://app.example.com");
+		let (mut ui, navigation) = screen(creators(ActionAvailability::Open, None));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Copy link"))
+			.unwrap();
+		crate::test_runtime::settle();
+		let link = crate::partner_test::copied().unwrap();
+		assert_eq!(link, "https://app.example.com/actions/river");
+		// Whoever opens it comes to this page.
+		let path = link.strip_prefix("https://app.example.com").unwrap();
+		assert_eq!(crate::initial_route(path), navigation.current());
+	}
+
+	#[test]
+	fn a_link_that_did_not_copy_is_written_out_in_full() {
+		crate::partner_test::serve_from("https://app.example.com");
+		let id = "0198a1b2-6c3d-7e4f-8a90-b1c2d3e4f506";
+		let navigation = Navigation::new(Action { action: id.into() });
+		let (mut ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+			answer(ActionDetail {
+				id: id.into(),
+				..creators(ActionAvailability::Open, None)
+			});
+		});
+		assert!(!ui.tree().contains("https://"));
+		// A test has no clipboard, so this fails.
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Copy link"))
+			.unwrap();
+		crate::test_runtime::settle();
+		let words = format!("That didn't copy. The link is https://app.example.com/actions/{id}");
+		for width in [320.0, 390.0] {
+			ui.resize(width, 1400.0).unwrap();
+			ui.pump();
+			let place = ui.find(&Finder::text(&words)).unwrap().frame;
+			assert!(
+				place.x >= 28.0 && place.x + place.width <= width - 28.0,
+				"{width}: {place:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn only_the_creator_reads_that_their_app_cannot_confirm_and_can_copy_it() {
+		const WHY: &str = "Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.";
+		let copy = || button("Make a copy");
+		for state in [
+			ActionAvailability::Draft,
+			ActionAvailability::NotYetOpen,
+			ActionAvailability::Open,
+			ActionAvailability::Paused,
+			ActionAvailability::Closed,
+			ActionAvailability::Held,
+			ActionAvailability::AppUnavailable,
+		] {
+			let (ui, _) = screen(creators(state, None));
+			let shown = usize::from(state == ActionAvailability::AppUnavailable);
+			assert_eq!(ui.find_all(&Finder::text(WHY)).len(), shown, "{state:?}");
+			assert_eq!(ui.find_all(&copy()).len(), shown, "{state:?}");
+		}
+
+		let (mut ui, navigation) = screen(creators(ActionAvailability::AppUnavailable, None));
+		for width in [320.0, 390.0, 1200.0] {
+			ui.resize(width, 1400.0).unwrap();
+			ui.pump();
+			let why = ui.find(&Finder::text(WHY)).unwrap().frame;
+			let press = ui.find(&copy()).unwrap().frame;
+			assert!(why.y + why.height <= press.y && press.height >= 44.0);
+			assert!(why.x >= 28.0 && why.x + why.width <= width - 28.0);
+		}
+		ui.tap(&copy()).unwrap();
+		let copied = crate::CopyAction {
+			action: "river".into(),
+		};
+		assert_eq!(navigation.current(), copied.into());
+
+		let (ui, _) = screen(ActionDetail {
+			availability: Some(ActionAvailability::AppUnavailable),
+			..action()
+		});
+		assert_eq!(status(&ui), "This action can't be started right now.");
+		assert!(!ui.tree().contains("App"), "{}", ui.tree());
+		assert!(ui.find_all(&copy()).is_empty());
+	}
+
+	#[test]
+	fn a_place_without_a_pin_shows_its_name_and_no_distance() {
+		for (radius_meters, near) in [(150, true), (0, false)] {
+			let (ui, _) = screen(ActionDetail {
+				radius_meters,
+				..action()
+			});
+			let tree = ui.tree();
+			assert!(tree.contains("\"Westminster Bridge\""), "{tree}");
+			let line = Finder::text("Be within 150 m of the pin");
+			assert_eq!(ui.find_all(&line).len(), usize::from(near));
+			for word in ["Be within", "Map of"] {
+				assert_eq!(tree.contains(word), near, "{word} in {tree}");
+			}
+		}
+	}
+
+	#[test]
+	fn only_the_creator_gets_the_link() {
+		crate::partner_test::serve_from("https://app.example.com");
+		for (viewer_is_creator, links) in [(true, 1), (false, 0)] {
+			let (ui, _) = screen(ActionDetail {
+				viewer_is_creator,
+				..action()
+			});
+			assert_eq!(copy_links(&ui), links, "{viewer_is_creator}");
+		}
+	}
+
+	#[test]
+	fn a_link_is_there_while_other_people_can_open_the_page() {
+		crate::partner_test::serve_from("https://app.example.com");
+		for (state, links) in [
+			(ActionAvailability::Draft, 0),
+			(ActionAvailability::Held, 0),
+			(ActionAvailability::NotYetOpen, 1),
+			(ActionAvailability::Open, 1),
+			(ActionAvailability::Paused, 1),
+			(ActionAvailability::AppUnavailable, 1),
+			(ActionAvailability::Closed, 1),
+			(ActionAvailability::Full, 1),
+			(ActionAvailability::Completed, 1),
+		] {
+			let (mut ui, _) = screen(creators(state, None));
+			// The panel can say more than a small phone shows at once.
+			ui.resize(320.0, 1400.0).unwrap();
+			ui.pump();
+			assert_eq!(copy_links(&ui), links, "{state:?}");
+		}
+	}
+
+	#[test]
+	fn a_build_that_knows_no_address_offers_no_link() {
+		for (origin, links) in [(None, 0), (Some("https://app.example.com"), 1)] {
+			if let Some(origin) = origin {
+				crate::partner_test::serve_from(origin);
+			}
+			let (ui, _) = screen(creators(ActionAvailability::Open, None));
+			ui.find(&Finder::text("This is your action")).unwrap();
+			assert_eq!(copy_links(&ui), links, "{origin:?}");
+		}
 	}
 
 	const NOBODY: &str = "Nobody else has started this yet. When someone does, you'll see it here.";
@@ -1394,6 +1839,7 @@ mod tests {
 				returning: amount("36 USDC"),
 				returnable_from_unix: Some(32_472_349_200),
 				creator_wallet: Some("7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU".into()),
+				mismatch: None,
 			},
 		);
 	}
@@ -1575,6 +2021,112 @@ mod tests {
 		}
 	}
 
+	/// A server that has no such action until it was asked this often, and how
+	/// often it was asked.
+	fn missing(
+		until: usize,
+	) -> (
+		QueryScope<Args<GetAction>, ActionDetail, FnError>,
+		Arc<AtomicUsize>,
+	) {
+		crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		let server = QueryScope::new(move |_: Args<GetAction>| {
+			let is_there = count.fetch_add(1, Ordering::SeqCst) >= until;
+			std::future::ready(if is_there { Ok(action()) } else { Err(gone()) })
+		})
+		.with_name(query_scope::<GetAction>().name());
+		(server, asked)
+	}
+
+	/// Opens the page after `before`, does `then` there, and lets 25 seconds
+	/// pass. An answer stays fresh for thirty.
+	fn left_open(before: impl FnOnce(), then: impl FnOnce(&mut WidgetTester)) -> WidgetTester {
+		let begin = MutationScope::new(|_: BeginAttempt| {
+			std::future::ready(Err::<AttemptOpened, _>(gone()))
+		});
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, begin, before);
+		then(&mut ui);
+		for _ in 0..5 {
+			crate::test_runtime::advance(Duration::from_secs(5));
+			ui.pump();
+		}
+		ui
+	}
+
+	/// One read. The query itself tries three times more.
+	const TRIES: usize = 4;
+
+	#[test]
+	fn a_withdrawn_action_is_not_asked_for_again_with_every_redraw() {
+		let (server, asked) = missing(usize::MAX);
+		let start = |ui: &mut WidgetTester| {
+			ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+				.unwrap();
+		};
+		let ui = left_open(|| answer_from(&server, action()), start);
+		assert!(ui.find(&Finder::text("This action isn't here")).is_ok());
+		assert_eq!(asked.load(Ordering::SeqCst), TRIES);
+	}
+
+	#[test]
+	fn a_link_that_led_nowhere_is_asked_about_once_on_the_next_visit() {
+		for (until, title, asks) in [
+			(TRIES, action().title.as_str(), 1),
+			(usize::MAX, "This action isn't here", TRIES),
+		] {
+			let (server, asked) = missing(until);
+			let before = || {
+				let earlier = Owner::new();
+				earlier.with(|| {
+					let read = Args::new(GetAction {
+						action_id: "river".into(),
+					});
+					use_query(server.clone(), move || read.clone());
+				});
+				crate::test_runtime::advance(Duration::from_secs(10));
+				earlier.cleanup();
+				assert_eq!(asked.load(Ordering::SeqCst), TRIES);
+				// They saved an action of their own since, which calls every action
+				// out of date.
+				drop(use_query_client().invalidate_scope(&server));
+			};
+			let ui = left_open(before, |_| {});
+			assert!(ui.find(&Finder::text(title)).is_ok(), "{}", ui.tree());
+			assert_eq!(asked.load(Ordering::SeqCst) - TRIES, asks, "{title}");
+		}
+	}
+
+	#[test]
+	fn a_refusal_is_over_once_the_action_can_be_started_again() {
+		let paused = ActionDetail {
+			availability: Some(ActionAvailability::Paused),
+			..action()
+		};
+		let server = server(Ok(paused));
+		let begin = MutationScope::new(|_: BeginAttempt| {
+			std::future::ready(Err(FnError::Server("actionUnavailable".into())))
+		});
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, client) = visit(&navigation, begin, || answer_from(&server, action()));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert_eq!(status(&ui), "It's paused, so nobody can start it.");
+		let action_id = "river".into();
+		client.set_query_data(&server, GetAction { action_id }.into(), action());
+		ui.pump();
+		assert!(enabled(&ui));
+		assert!(!ui.tree().contains("can't be started"), "{}", ui.tree());
+	}
+
 	#[test]
 	fn a_refused_start_on_a_withdrawn_action_leaves_nothing_of_it() {
 		let fresh = fresh_visit_to_nothing();
@@ -1635,41 +2187,50 @@ mod tests {
 		/// When the page asked, in seconds after the action opens on the phone.
 		asked: Arc<Mutex<Vec<i64>>>,
 		down: Arc<AtomicBool>,
+		withdrawn: Arc<AtomicBool>,
 		/// How many seconds the phone's clock is ahead of the server's.
-		fast: Arc<AtomicI64>,
+		fast: Arc<AtomicU64>,
 	}
 
 	impl Dated {
 		/// Opens the page when the phone, `fast` seconds ahead, shows `at`.
-		fn open(at: &str, fast: i64) -> Self {
+		fn open(at: &str, fast: u64) -> Self {
+			Self::serving(at, fast, |now| ActionDetail {
+				availability: Some(if now >= time(CLOSES) {
+					ActionAvailability::Closed
+				} else if now >= time(OPENS) {
+					ActionAvailability::Open
+				} else {
+					ActionAvailability::NotYetOpen
+				}),
+				opens_at: Some(OPENS.into()),
+				closes_at: Some(CLOSES.into()),
+				..action()
+			})
+		}
+
+		/// The same for a server that says what `answer` does at its own time.
+		fn serving(at: &str, fast: u64, answer: fn(Timestamp) -> ActionDetail) -> Self {
 			crate::test_runtime::set_clock(time(at).timestamp_millis());
 			let asked = Arc::new(Mutex::new(Vec::new()));
 			let down = Arc::new(AtomicBool::new(false));
-			let fast = Arc::new(AtomicI64::new(fast));
+			let withdrawn = Arc::new(AtomicBool::new(false));
+			let fast = Arc::new(AtomicU64::new(fast));
 			let ahead = fast.clone();
 			let current = move || {
-				let now = leptoskit::query::now_ms() / 1000;
-				let now = i64::try_from(now).unwrap() - ahead.load(Ordering::SeqCst);
-				ActionDetail {
-					availability: Some(if now >= time(CLOSES).timestamp() {
-						ActionAvailability::Closed
-					} else if now >= time(OPENS).timestamp() {
-						ActionAvailability::Open
-					} else {
-						ActionAvailability::NotYetOpen
-					}),
-					opens_at: Some(OPENS.into()),
-					closes_at: Some(CLOSES.into()),
-					..action()
-				}
+				let ahead = Duration::from_secs(ahead.load(Ordering::SeqCst));
+				answer(availability::now() - ahead)
 			};
 			let first = current();
 			let (requests, broken) = (asked.clone(), down.clone());
+			let away = withdrawn.clone();
 			let server = QueryScope::new(move |_: Args<GetAction>| {
 				let after = availability::now() - time(OPENS);
 				requests.lock().unwrap().push(after.num_seconds());
 				std::future::ready(if broken.load(Ordering::SeqCst) {
 					Err(FnError::Server("unavailable".into()))
+				} else if away.load(Ordering::SeqCst) {
+					Err(gone())
 				} else {
 					Ok(current())
 				})
@@ -1687,6 +2248,7 @@ mod tests {
 				navigation,
 				asked,
 				down,
+				withdrawn,
 				fast,
 			}
 		}
@@ -1789,6 +2351,33 @@ mod tests {
 		assert!(page.start().0);
 	}
 
+	/// It can be held for safety while someone's proof is being checked, or
+	/// before it was due to open or close.
+	#[test]
+	fn an_action_that_goes_away_is_not_asked_about_without_end() {
+		let visits: [fn() -> Dated; 3] = [
+			|| Dated::open("2026-12-24T08:59:50Z", 0),
+			|| Dated::open("2026-12-24T09:29:50Z", 0),
+			|| {
+				Dated::serving(OPENS, 0, |_| ActionDetail {
+					mine: Some(mine(AttemptStatus::Verifying)),
+					..action()
+				})
+			},
+		];
+		for visit in visits {
+			let mut page = visit();
+			page.withdrawn.store(true, Ordering::SeqCst);
+			for _ in 0..60 {
+				page.pass(5);
+			}
+			page.ui
+				.find(&Finder::text("This action isn't here"))
+				.unwrap();
+			assert_eq!(page.asked().len(), TRIES, "{:?}", page.asked());
+		}
+	}
+
 	#[test]
 	fn a_phone_that_slept_past_the_opening_time_asks_when_it_wakes() {
 		let mut page = Dated::open("2026-12-20T09:00:00Z", 0);
@@ -1798,6 +2387,252 @@ mod tests {
 		page.pass(5);
 		assert_eq!(page.asked().len(), 1);
 		assert!(page.start().0);
+	}
+
+	#[test]
+	fn proof_that_is_being_checked_shows_its_answer_by_itself() {
+		let mut page = Dated::serving(OPENS, 0, |now| {
+			let checked = now >= time("2026-12-24T09:00:12Z");
+			ActionDetail {
+				mine: Some(AttemptRow {
+					reason: checked.then_some(ProofReason::OutsideArea),
+					..mine(if checked {
+						AttemptStatus::Rejected
+					} else {
+						AttemptStatus::Verifying
+					})
+				}),
+				..action()
+			}
+		});
+		page.ui.find(&Finder::text("Checking your proof")).unwrap();
+		page.pass(10);
+		assert_eq!(page.asked(), [5, 10]);
+		let why = "Your phone put you outside this action's area.";
+		assert!(!page.ui.tree().contains(why));
+		page.pass(5);
+		page.ui.find(&Finder::text(why)).unwrap();
+		// That is the last word on it.
+		page.pass(60 * 60);
+		assert_eq!(page.asked(), [5, 10, 15]);
+	}
+
+	#[test]
+	fn proof_is_asked_about_again_right_after_the_clock_is_set_back() {
+		for failed in [false, true] {
+			let mut page = Dated::serving("2026-12-24T10:00:00Z", 60 * 60, |now| ActionDetail {
+				mine: Some(mine(if now >= time("2026-12-24T09:01:30Z") {
+					AttemptStatus::PendingReview
+				} else {
+					AttemptStatus::Verifying
+				})),
+				..action()
+			});
+			// The last answer or failure is about an hour ahead of what follows.
+			page.down.store(failed, Ordering::SeqCst);
+			page.pass(60);
+			page.down.store(false, Ordering::SeqCst);
+			page.fast.store(0, Ordering::SeqCst);
+			crate::test_runtime::set_clock(time("2026-12-24T09:01:00Z").timestamp_millis());
+			let early = page.asked().len();
+			page.pass(40);
+			let asked = page.asked().len() - early;
+			assert!((6..=8).contains(&asked), "{failed}: {asked}");
+			assert!(!page.ui.tree().contains("Checking your proof"));
+		}
+	}
+
+	#[test]
+	fn no_divider_stands_over_nothing_once_an_action_is_finished() {
+		for (rewarded, status, dividers) in [
+			(false, AttemptStatus::Verified, 0),
+			(true, AttemptStatus::Verified, 1),
+			(false, AttemptStatus::CollectingEvidence, 1),
+		] {
+			let mut item = action();
+			item.rewarded = rewarded;
+			item.mine = Some(mine(status));
+			let (ui, _) = screen(item);
+			let shown = ui.find_all(&Finder::test_id("action-divider")).len();
+			assert_eq!(shown, dividers, "{rewarded} {status:?}");
+		}
+	}
+
+	#[test]
+	fn a_finished_daily_action_says_why_there_is_no_next_time() {
+		let paused = "It's paused, so nobody can start it.";
+		let full = "Everyone this action could take has already finished it.";
+		for (state, recurrence, says) in [
+			(
+				ActionAvailability::Paused,
+				DraftRecurrence::Daily,
+				Some(paused),
+			),
+			(ActionAvailability::Full, DraftRecurrence::Daily, Some(full)),
+			// There was never going to be a next time.
+			(ActionAvailability::Paused, DraftRecurrence::Once, None),
+		] {
+			let mut item = action();
+			item.availability = Some(state);
+			item.recurrence = Some(recurrence);
+			item.mine = Some(mine(AttemptStatus::Verified));
+			let (ui, _) = screen(item);
+			assert!(ui.find_all(&button("Start")).is_empty());
+			for words in [paused, full] {
+				let shown = !ui.find_all(&Finder::text(words)).is_empty();
+				assert_eq!(shown, says == Some(words), "{state:?} {recurrence:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_daily_action_can_be_started_again_once_the_next_day_begins() {
+		const NEXT_DAY: &str = "2026-12-25T00:00:00Z";
+		let mut page = Dated::serving("2026-12-24T23:59:30Z", 0, |now| {
+			let today = now < time(NEXT_DAY);
+			ActionDetail {
+				recurrence: Some(DraftRecurrence::Daily),
+				closes_at: Some("2026-12-31T00:00:00Z".into()),
+				mine: today.then(|| mine(AttemptStatus::PendingReview)),
+				again_at: today.then(|| NEXT_DAY.into()),
+				..action()
+			}
+		});
+		assert_eq!(
+			status(&page.ui),
+			"You can do it again from 25 December, 00:00 UTC"
+		);
+		assert!(page.ui.find_all(&button("Start")).is_empty());
+		page.pass(30);
+		assert!(enabled(&page.ui));
+		assert!(page.ui.find_all(&Finder::test_id("own-attempt")).is_empty());
+	}
+
+	/// The person's own attempt, in `status`.
+	fn mine(status: AttemptStatus) -> AttemptRow {
+		AttemptRow {
+			id: "walk".into(),
+			action_id: Some("river".into()),
+			action_title: action().title,
+			status,
+			appeal: AppealStatus::Unavailable,
+			appeal_until: None,
+			appeal_proof_gone: false,
+			appeal_answer: None,
+			started_at: Some(OPENS.into()),
+			reason: None,
+			no_reward: None,
+			can_continue: status == AttemptStatus::CollectingEvidence,
+		}
+	}
+
+	#[test]
+	fn an_unfinished_attempt_ticks_what_is_sent_and_carries_on() {
+		let mut item = action();
+		item.proofs[0].sent = true;
+		item.mine = Some(mine(AttemptStatus::CollectingEvidence));
+		let (ui, _) = screen(item);
+		ui.find(&Finder::text("Your proof")).unwrap();
+		let ticks = ui.find_all(&Finder::aria_role(AriaRole::Img, "Sent"));
+		assert_eq!(ticks.len(), 1);
+		let first = ui.find(&Finder::text("Photo")).unwrap().frame;
+		let tick = ticks[0].frame;
+		assert!(tick.x + tick.width <= first.x && tick.y <= first.y + first.height);
+		// The step that is left keeps its number.
+		assert!(ui.find_all(&Finder::text("1")).is_empty());
+		ui.find(&Finder::text("2")).unwrap();
+		let carry_on = ui.find(&button("Carry on")).unwrap();
+		assert!(carry_on.props.enabled.unwrap_or(true));
+		assert!(ui.find_all(&button("Start")).is_empty());
+		assert!(ui.find_all(&Finder::test_id("own-attempt")).is_empty());
+	}
+
+	#[test]
+	fn a_finished_attempt_stands_on_the_page_and_cannot_be_started() {
+		for (status, words) in [
+			(AttemptStatus::Verifying, "Checking your proof"),
+			(AttemptStatus::PendingReview, "With a reviewer"),
+			(AttemptStatus::Verified, "Verified"),
+			(AttemptStatus::Rejected, "Not accepted"),
+			(AttemptStatus::CapacityReached, "This action is full"),
+		] {
+			let mut item = action();
+			for proof in &mut item.proofs {
+				proof.sent = true;
+			}
+			item.mine = Some(mine(status));
+			let (mut ui, _) = screen(item);
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			ui.find(&Finder::test_id("own-attempt")).unwrap();
+			assert!(ui.tree().contains(words), "{status:?}: {}", ui.tree());
+			for label in ["Start", "Carry on"] {
+				assert!(ui.find_all(&button(label)).is_empty(), "{status:?}");
+			}
+			assert!(
+				ui.find_all(&Finder::test_id("action-start-reason"))
+					.is_empty()
+			);
+		}
+	}
+
+	#[test]
+	fn the_reward_says_how_often_one_person_can_win_it() {
+		for (won, most, words) in [
+			(0, 1, "One reward per person"),
+			(1, 3, "Up to 3 per person"),
+			(3, 3, "You've earned the most this action allows"),
+		] {
+			let mut item = action();
+			item.win_limit = Some(WinLimit { won, most });
+			let (mut ui, _) = screen(item.clone());
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			ui.find(&Finder::text(words)).unwrap();
+			assert_eq!(ui.tree().contains(REWARD_RULE), won < most, "{words}");
+			for still_true in ["2 USDC · in escrow", "20 rewards left"] {
+				ui.find(&Finder::text(still_true)).unwrap();
+			}
+			// Nobody can win it any more, so the limit doesn't matter.
+			item.payouts_remaining = Some(0);
+			let (mut ui, _) = screen(item);
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			assert!(!ui.tree().contains(words), "{words}");
+		}
+	}
+
+	/// The page no longer says how to get paid, and this win still needs it.
+	#[test]
+	fn a_last_win_that_waits_for_a_wallet_says_so_on_its_attempt() {
+		let mut item = action();
+		item.win_limit = Some(WinLimit { won: 1, most: 1 });
+		item.mine = Some(mine(AttemptStatus::Verified));
+		let payout = PayoutRow {
+			id: "payout".into(),
+			attempt_id: item.mine.as_ref().map(|mine| mine.id.clone()),
+			action_title: item.title.clone(),
+			amount_label: "2 USDC".into(),
+			status: PayoutStatus::AwaitingWallet,
+			link_wallet_by: Some("2026-12-25T12:00:00Z".into()),
+		};
+		let (mut ui, _) = screen_with(item, || {
+			use_query_client().set_query_data(
+				&query_scope::<ListMyPayouts>(),
+				ListMyPayouts {}.into(),
+				vec![payout],
+			);
+		});
+		ui.resize(390.0, 1600.0).unwrap();
+		ui.pump();
+		assert!(!ui.tree().contains(REWARD_RULE));
+		for words in [
+			"Add a wallet to receive 2 USDC",
+			"Link a wallet by 25 December",
+		] {
+			assert!(ui.tree().contains(words), "{words}: {}", ui.tree());
+		}
+		ui.find(&button("Add a wallet")).unwrap();
 	}
 
 	/// The page of an open action whose server takes three seconds to start it.
@@ -1859,9 +2694,9 @@ mod tests {
 			self.sent.load(Ordering::SeqCst)
 		}
 
-		/// Start is off, and the line above it says why.
+		/// Start waits for its answer, and the line above it says so.
 		fn assert_starting(&self) {
-			assert!(!enabled(&self.ui), "Start is still on");
+			assert_eq!(ButtonState::of(&start(&self.ui)), ButtonState::BUSY);
 			assert_eq!(status(&self.ui), "Starting…");
 		}
 
@@ -1965,6 +2800,208 @@ mod tests {
 			page.navigation.back();
 			page.ui.pump();
 			page.assert_start_works();
+		}
+	}
+
+	const LIVE_IN_THE_APP: &str = "You take the proof live, in the Verily app on your phone.";
+
+	fn open_app() -> Finder {
+		Finder::aria_role(AriaRole::Button, "Open the Verily app")
+	}
+
+	/// Whether the page leads to the app, which takes the place of Start.
+	fn leads_to_the_app(ui: &WidgetTester) -> bool {
+		let leads = ui.find(&open_app()).is_ok();
+		assert_eq!(ui.find(&Finder::text(LIVE_IN_THE_APP)).is_ok(), leads);
+		let starts = ["Start", "Carry on"].map(|label| ui.find(&button(label)).is_ok());
+		assert_eq!(starts.contains(&true), !leads, "{}", ui.tree());
+		leads
+	}
+
+	/// The page of `item`, and how many attempts it has asked the server for.
+	fn counted(item: ActionDetail) -> (WidgetTester, Navigation, Arc<AtomicUsize>) {
+		let sent = Arc::new(AtomicUsize::new(0));
+		let counted = sent.clone();
+		let begin = MutationScope::new(move |_: BeginAttempt| {
+			counted.fetch_add(1, Ordering::SeqCst);
+			std::future::ready(Ok(AttemptOpened {
+				attempt_id: "walk".into(),
+				requirement_id: "photo".into(),
+			}))
+		});
+		let navigation = Navigation::new(Action {
+			action: item.id.clone(),
+		});
+		let (ui, _) = visit(&navigation, begin, || answer(item));
+		(ui, navigation, sent)
+	}
+
+	fn proven_by(kinds: &[ProofKind]) -> ActionDetail {
+		let mut item = action();
+		let need = item.proofs[0].clone();
+		item.proofs = kinds
+			.iter()
+			.map(|kind| ProofNeed {
+				id: format!("{kind:?}"),
+				kind: *kind,
+				..need.clone()
+			})
+			.collect();
+		item
+	}
+
+	#[test]
+	fn a_browser_leads_to_the_app_and_makes_no_attempt() {
+		let _browser = handoff::on(Device::Browser);
+		for kind in [
+			ProofKind::Photo,
+			ProofKind::Video,
+			ProofKind::Audio,
+			ProofKind::Presence,
+			ProofKind::Movement,
+			ProofKind::VenueCode,
+		] {
+			let (mut ui, navigation, sent) = counted(proven_by(&[kind]));
+			assert!(leads_to_the_app(&ui), "{kind:?}");
+			let way = ui.find(&open_app()).unwrap().frame;
+			assert!(way.y + way.height <= 700.0, "{way:?} is off the screen");
+			let here = navigation.current();
+			ui.tap(&open_app()).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			assert_eq!(sent.load(Ordering::SeqCst), 0, "{kind:?}");
+			assert_eq!(navigation.current(), here);
+		}
+	}
+
+	#[test]
+	fn a_browser_still_starts_what_the_creators_app_confirms() {
+		let _browser = handoff::on(Device::Browser);
+		let (mut ui, navigation, sent) = counted(proven_by(&[ProofKind::App]));
+		assert!(!leads_to_the_app(&ui));
+		assert!(enabled(&ui));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(sent.load(Ordering::SeqCst), 1);
+		assert_eq!(navigation.current(), Slow::capture());
+	}
+
+	#[test]
+	fn a_browser_leads_an_unfinished_attempt_to_where_it_can_go_on() {
+		let _browser = handoff::on(Device::Browser);
+		let unfinished = |mut item: ActionDetail| {
+			item.mine = Some(mine(AttemptStatus::CollectingEvidence));
+			item
+		};
+		let mut item = unfinished(action());
+		item.proofs[0].sent = true;
+		let (mut ui, navigation, sent) = counted(item.clone());
+		assert!(leads_to_the_app(&ui));
+		let here = navigation.current();
+		ui.tap(&open_app()).unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(sent.load(Ordering::SeqCst), 0);
+		assert_eq!(navigation.current(), here);
+
+		item.availability = Some(ActionAvailability::Paused);
+		let (ui, ..) = counted(item);
+		assert!(!leads_to_the_app(&ui));
+		assert_eq!(status(&ui), "It's paused, so nobody can start it.");
+
+		let (mut ui, navigation, sent) = counted(unfinished(proven_by(&[ProofKind::App])));
+		assert!(!leads_to_the_app(&ui));
+		ui.tap(&button("Carry on")).unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(sent.load(Ordering::SeqCst), 1);
+		assert_eq!(navigation.current(), Slow::capture());
+	}
+
+	#[test]
+	fn a_browser_shows_how_a_finished_attempt_went_and_no_way_to_the_app() {
+		let _browser = handoff::on(Device::Browser);
+		for (status, words) in [
+			(AttemptStatus::Verifying, "Checking your proof"),
+			(AttemptStatus::PendingReview, "With a reviewer"),
+			(AttemptStatus::Verified, "Verified"),
+			(AttemptStatus::Rejected, "Not accepted"),
+			(AttemptStatus::CapacityReached, "This action is full"),
+		] {
+			for again in [None, Some("2026-12-25T00:00:00Z")] {
+				let mut item = action();
+				item.mine = Some(mine(status));
+				item.again_at = again.map(str::to_owned);
+				let (ui, _) = screen(item);
+				ui.find(&Finder::test_id("own-attempt")).unwrap();
+				assert!(ui.tree().contains(words), "{status:?}: {}", ui.tree());
+				for label in ["Start", "Carry on", "Open the Verily app"] {
+					assert!(ui.find_all(&button(label)).is_empty(), "{label}");
+				}
+				assert!(!ui.tree().contains(LIVE_IN_THE_APP));
+				let next = ui.tree().contains("You can do it again from 25 December");
+				assert_eq!(next, again.is_some(), "{status:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_browser_gives_the_reason_and_no_way_to_what_nobody_can_do() {
+		let _browser = handoff::on(Device::Browser);
+		for (availability, reason) in [
+			(
+				ActionAvailability::NotYetOpen,
+				"This action can't be started right now.",
+			),
+			(
+				ActionAvailability::Closed,
+				"This action can't be started right now.",
+			),
+			(
+				ActionAvailability::Full,
+				"Everyone this action could take has already finished it.",
+			),
+			(
+				ActionAvailability::Paused,
+				"It's paused, so nobody can start it.",
+			),
+		] {
+			let mut item = action();
+			item.availability = Some(availability);
+			let (ui, ..) = counted(item);
+			assert!(!leads_to_the_app(&ui), "{availability:?}");
+			assert!(!enabled(&ui));
+			assert_eq!(status(&ui), reason);
+		}
+		let mut own = proven_by(&[ProofKind::App]);
+		own.viewer_is_creator = true;
+		let (ui, ..) = counted(own);
+		assert!(!leads_to_the_app(&ui) && !enabled(&ui));
+		assert!(status(&ui).starts_with("Your App can't confirm you"));
+	}
+
+	#[test]
+	fn a_browser_leads_to_the_app_once_the_action_opens() {
+		let _browser = handoff::on(Device::Browser);
+		let mut page = Dated::open("2026-12-24T08:59:40Z", 0);
+		assert!(!leads_to_the_app(&page.ui));
+		page.pass(20);
+		assert!(leads_to_the_app(&page.ui));
+		assert_eq!(status(&page.ui), "It's open now, so you can start.");
+		page.pass(30 * 60);
+		assert!(!leads_to_the_app(&page.ui));
+		assert_eq!(page.start(), said(false, "Closed 24 December, 09:30 UTC"));
+	}
+
+	#[test]
+	fn the_phone_app_starts_every_kind_of_proof_itself() {
+		for kind in [ProofKind::Photo, ProofKind::Presence, ProofKind::App] {
+			let (mut ui, navigation, sent) = counted(proven_by(&[kind]));
+			assert!(!leads_to_the_app(&ui), "{kind:?}");
+			ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+				.unwrap();
+			crate::test_runtime::settle();
+			assert_eq!(sent.load(Ordering::SeqCst), 1);
+			assert_eq!(navigation.current(), Slow::capture());
 		}
 	}
 }

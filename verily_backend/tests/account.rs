@@ -221,6 +221,7 @@ async fn closing_needs_the_phrase_then_stops_everything_and_keeps_history() {
 					longitude: None,
 					..DraftInput::blank()
 				},
+				new_id: None,
 			},
 		)
 		.await

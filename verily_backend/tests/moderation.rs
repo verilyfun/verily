@@ -2,10 +2,12 @@
 
 mod support;
 
+use leptoskit_db::Id;
 use support::*;
 use verily_api::ActionAvailability;
 use verily_api::ActionFilter;
 use verily_api::DraftInput;
+use verily_api::ModerationCaseDetail;
 use verily_api::ModerationCaseRow;
 use verily_api::ProofKind;
 use verily_api::ReportCategory;
@@ -23,6 +25,8 @@ use verily_app::ops::PublishAction;
 use verily_app::ops::ReportContent;
 use verily_app::ops::ReviewModerationCase;
 use verily_app::ops::SaveAction;
+use verily_backend::schema::ModerationCaseRow as StoredCase;
+use verily_backend::schema::NewModerationCaseRow;
 
 const DETAILS: &str = "The crossing beside the mural has no signal.";
 const REASON: &str = "The council reopened this crossing last week.";
@@ -69,10 +73,26 @@ impl Scene {
 		.unwrap()
 	}
 
+	/// Decides a case as it is now.
 	async fn review(
 		&self,
 		who: &Person,
 		case: &str,
+		status: &str,
+	) -> leptoskit_rpc::Result<ModerationCaseRow> {
+		let system = self.world.db.system("read a case in a test");
+		let now = StoredCase::get(&system, Id::from_uuid(case.parse().unwrap()))
+			.await
+			.unwrap();
+		self.review_seen(who, case, &now.status, status).await
+	}
+
+	/// Decides a case whose status was `seen` when `who` opened it.
+	async fn review_seen(
+		&self,
+		who: &Person,
+		case: &str,
+		seen: &str,
 		status: &str,
 	) -> leptoskit_rpc::Result<ModerationCaseRow> {
 		self.world
@@ -80,6 +100,7 @@ impl Scene {
 				&who.identity,
 				ReviewModerationCase {
 					case_id: case.to_owned(),
+					seen_status: seen.to_owned(),
 					new_status: status.to_owned(),
 					note: "Checked against the street view.".into(),
 				},
@@ -124,9 +145,26 @@ impl Scene {
 		Ok(detail.availability.unwrap())
 	}
 
+	async fn detail(&self, who: &Person, case: &str) -> ModerationCaseDetail {
+		let case_id = case.to_owned();
+		self.world
+			.call(&who.identity, GetModerationCase { case_id })
+			.await
+			.unwrap()
+	}
+
 	async fn mine(&self, who: &Person) -> Vec<ModerationCaseRow> {
 		self.world
-			.call(&who.identity, ListMyModerationCases {})
+			.call(&who.identity, ListMyModerationCases { about: None })
+			.await
+			.unwrap()
+	}
+
+	/// What the page of one action asks for.
+	async fn about(&self, who: &Person, target: &str) -> Vec<ModerationCaseRow> {
+		let about = Some(target.to_owned());
+		self.world
+			.call(&who.identity, ListMyModerationCases { about })
 			.await
 			.unwrap()
 	}
@@ -152,6 +190,7 @@ async fn draft(world: &World, creator: &Person, title: &str) -> String {
 					longitude: None,
 					..DraftInput::blank()
 				},
+				new_id: None,
 			},
 		)
 		.await
@@ -512,10 +551,14 @@ async fn only_the_reporter_and_the_owner_see_a_case() {
 	let reported = scene.mine(&scene.reporter).await;
 	assert_eq!(reported.len(), 1);
 	assert_eq!(reported[0].notes.as_deref(), Some(DETAILS));
+	assert!(!reported[0].owned);
+	assert_eq!(reported[0].title, None);
 	let owned = scene.mine(&scene.creator).await;
 	assert_eq!(owned.len(), 1);
 	assert!(owned[0].held);
 	assert_eq!(owned[0].notes, None);
+	assert!(owned[0].owned);
+	assert_eq!(owned[0].title.as_deref(), Some("Mural crossing"));
 	assert_eq!(scene.mine(&scene.other_staff).await, []);
 
 	for person in [&scene.creator, &scene.reporter] {
@@ -699,6 +742,10 @@ async fn an_appeal_keeps_the_hold_until_someone_else_decides_it() {
 	assert!(!scene.listed().await);
 	assert_conflict(scene.appeal(&scene.creator, &case.id).await, "cannotAppeal");
 
+	// Both reviewers can read it, and each knows who has to answer it.
+	for (who, decided) in [(&scene.staff, true), (&scene.other_staff, false)] {
+		assert_eq!(scene.detail(who, &case.id).await.decided_by_viewer, decided);
+	}
 	assert_forbidden(
 		scene.review(&scene.staff, &case.id, "cleared").await,
 		"independentReviewer",
@@ -734,6 +781,39 @@ async fn an_appeal_keeps_the_hold_until_someone_else_decides_it() {
 	assert_eq!(trail[2].note, REASON);
 }
 
+/// The owner can appeal once, so nobody may answer it by accident.
+#[tokio::test]
+async fn a_decision_on_a_report_never_answers_an_appeal_that_came_in_since() {
+	let scene = Scene::new().await;
+	let case = scene.report(ReportCategory::Other).await;
+	// Both reviewers open the report. One decides it, and its owner appeals.
+	scene.review(&scene.staff, &case.id, "held").await.unwrap();
+	assert_conflict(
+		scene
+			.review_seen(&scene.other_staff, &case.id, "open", "cleared")
+			.await,
+		"caseChanged",
+	);
+	scene.appeal(&scene.creator, &case.id).await.unwrap();
+	// Whoever decided it can have it open in a second tab, too.
+	for late in [&scene.other_staff, &scene.staff] {
+		for status in ["cleared", "removed"] {
+			assert_conflict(
+				scene.review_seen(late, &case.id, "open", status).await,
+				"caseChanged",
+			);
+		}
+	}
+	let detail = scene.detail(&scene.other_staff, &case.id).await;
+	assert_eq!(detail.case.status, "appealed");
+	assert_eq!(detail.audit.len(), 3);
+	let lifted = scene
+		.review_seen(&scene.other_staff, &case.id, "appealed", "cleared")
+		.await
+		.unwrap();
+	assert!(!lifted.held);
+}
+
 #[tokio::test]
 async fn an_upheld_appeal_is_final() {
 	let scene = Scene::new().await;
@@ -762,4 +842,192 @@ async fn lifting_one_case_leaves_another_hold_in_place() {
 		.await
 		.unwrap();
 	assert!(!scene.listed().await);
+}
+
+#[tokio::test]
+async fn a_reviewer_reads_what_was_reported() {
+	let scene = Scene::new().await;
+	let app = scene
+		.world
+		.call(
+			&scene.creator.identity,
+			CreateApp {
+				name: "Mural club".into(),
+				slug: "mural-club".into(),
+				webhook_url: None,
+			},
+		)
+		.await
+		.unwrap();
+	let attempt = scene
+		.world
+		.call(
+			&scene.reporter.identity,
+			BeginAttempt {
+				action_id: scene.action.clone(),
+			},
+		)
+		.await
+		.unwrap()
+		.attempt_id;
+	let creator = scene.creator.account().to_string();
+	let mut reported = Vec::new();
+	for (kind, id) in [
+		("action", scene.action.as_str()),
+		("attempt", &attempt),
+		("app", &app.app.id),
+		("account", &creator),
+	] {
+		let category = ReportCategory::DangerousActivity;
+		let case = report(&scene.world, &scene.reporter, kind, id, category).await;
+		let detail = scene.detail(&scene.staff, &case.unwrap().id).await;
+		reported.push(detail.reported.unwrap());
+	}
+	// A held action is hidden from everyone else, but not from its reviewer.
+	assert_eq!(reported[0].title, "Mural crossing");
+	let shown = &reported[0].text;
+	assert!(
+		shown
+			.iter()
+			.any(|line| line == "Take a photo of the mural.")
+	);
+	assert!(shown.iter().any(|line| line == "Mill Lane"), "{shown:?}");
+	assert_eq!(reported[1].title, "Mural crossing");
+	assert_eq!(reported[2].title, "Mural club");
+	assert!(!reported[3].title.contains('@'), "{:?}", reported[3]);
+}
+
+#[tokio::test]
+async fn newer_reports_never_hide_a_decision_from_its_owner() {
+	for (category, listed, held) in [
+		(ReportCategory::Spam, 52, 2),
+		// Each of these holds the action, and 50 of them are listed.
+		(ReportCategory::Violence, 51, 51),
+	] {
+		let scene = Scene::new().await;
+		let case = scene.report(ReportCategory::DangerousActivity).await;
+		scene.review(&scene.staff, &case.id, "held").await.unwrap();
+		let waiting = scene.report(ReportCategory::Violence).await;
+		for index in 0..3 {
+			let who = scene.world.person(&format!("fan{index}@example.com")).await;
+			for count in 0..20 {
+				scene
+					.world
+					.call(
+						&who.identity,
+						ReportContent {
+							target_kind: "action".into(),
+							target_id: scene.action.clone(),
+							category,
+							details: format!("{DETAILS} Report {count}."),
+						},
+					)
+					.await
+					.unwrap();
+			}
+		}
+		let mine = scene.mine(&scene.creator).await;
+		assert_eq!(mine.len(), listed);
+		assert_eq!(mine[0].id, case.id);
+		assert!(mine[0].can_appeal);
+		assert_eq!(mine.iter().filter(|row| row.held).count(), held);
+		if category == ReportCategory::Spam {
+			assert_eq!(mine[1].id, waiting.id);
+		}
+	}
+}
+
+#[tokio::test]
+async fn the_page_of_one_action_finds_its_decision_among_many() {
+	const MANY: u128 = 60;
+	let scene = Scene::new().await;
+	let decided = scene.report(ReportCategory::DangerousActivity).await;
+	scene
+		.review(&scene.staff, &decided.id, "held")
+		.await
+		.unwrap();
+	let waiting = scene.report(ReportCategory::Violence).await;
+	let cleared = scene.report(ReportCategory::Spam).await;
+	scene
+		.review(&scene.staff, &cleared.id, "cleared")
+		.await
+		.unwrap();
+	let db = scene.world.db.system("report many other things in a test");
+	for index in 0..MANY {
+		for (status, holds_on_report) in [("held", false), ("open", true)] {
+			NewModerationCaseRow {
+				reporter_id: scene.reporter.account(),
+				owner_id: Some(scene.creator.account()),
+				target_kind: "action".into(),
+				target_id: uuid::Uuid::from_u128(index).to_string(),
+				reason: "privacy".into(),
+				holds_on_report,
+				status: status.into(),
+				notes: Some(DETAILS.into()),
+				assigned_moderator_id: None,
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+		}
+	}
+	let ids = |cases: &[ModerationCaseRow]| cases.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+	let all = ids(&scene.mine(&scene.creator).await);
+	assert!(!all.contains(&decided.id) && !all.contains(&waiting.id));
+
+	let about = scene.about(&scene.creator, &scene.action).await;
+	assert_eq!(ids(&about), [decided.id.as_str(), waiting.id.as_str()]);
+	for case in &about {
+		assert!(case.owned && case.held);
+		assert_eq!(case.notes, None, "what the report says stays with staff");
+		assert_eq!(case.title.as_deref(), Some("Mural crossing"));
+	}
+	assert!(about[0].can_appeal);
+	// Only its owner can ask, not even whoever reported it.
+	for who in [&scene.reporter, &scene.staff] {
+		assert_eq!(scene.about(who, &scene.action).await, []);
+	}
+	assert_eq!(scene.about(&scene.creator, "nothing").await, []);
+	// An older app asks for all of them, as before.
+	let older: ListMyModerationCases = serde_json::from_value(serde_json::json!({})).unwrap();
+	assert_eq!(older.about, None);
+}
+
+#[tokio::test]
+async fn an_owner_reads_the_name_of_what_was_reported() {
+	let scene = Scene::new().await;
+	let attempt = scene
+		.world
+		.call(
+			&scene.reporter.identity,
+			BeginAttempt {
+				action_id: scene.action.clone(),
+			},
+		)
+		.await
+		.unwrap()
+		.attempt_id;
+	let participant = scene.reporter.account().to_string();
+	for (kind, id) in [("attempt", attempt), ("account", participant)] {
+		report(
+			&scene.world,
+			&scene.creator,
+			kind,
+			&id,
+			ReportCategory::Fraud,
+		)
+		.await
+		.unwrap();
+	}
+	let mine = scene.mine(&scene.reporter).await;
+	assert_eq!(mine.len(), 2);
+	for case in mine {
+		assert!(case.owned && case.held);
+		assert_eq!(case.notes, None);
+		let title = case.title.unwrap();
+		match case.target_kind.as_str() {
+			"attempt" => assert_eq!(title, "Mural crossing"),
+			_ => assert!(!title.trim().is_empty() && !title.contains('@'), "{title}"),
+		}
+	}
 }

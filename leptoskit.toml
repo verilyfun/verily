@@ -109,8 +109,8 @@ apps = false
 tasks = false
 events = false
 
-# LeptosKit Cloud. A merge to `main` deploys `production` once its checks pass
-# (`.github/workflows/deploy.yml`). `docs/deploying.md` lists the secrets.
+# LeptosKit Cloud. A stable release tag deploys `production` once its checks
+# pass (`.github/workflows/deploy.yml`). `docs/deploying.md` lists the secrets.
 [cloud]
 project = "verily"
 
@@ -125,12 +125,6 @@ size = "l"
 min = 1
 max = 1
 sleep = "never"
-
-[cloud.environments.staging]
-size = "l"
-min = 0
-max = 1
-sleep = "when-idle"
 
 # A capitalized function that returns a view is a component, so it carries
 # `#[component]`. `lk lint` denies a missing attribute.

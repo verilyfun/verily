@@ -444,6 +444,43 @@ async fn a_busy_action_does_not_send_everyone_to_a_person() {
 }
 
 #[tokio::test]
+async fn a_burst_is_still_noticed_when_its_check_took_an_hour() {
+	let scene = Scene::new().await;
+	let ada = scene.world.person("ada@example.com").await;
+	for n in 0..4 {
+		let who = scene.world.person(&format!("other{n}@example.com")).await;
+		let proof = scene.accepted(&who, |_| {}).await;
+		scene
+			.db()
+			.execute(Statement::new(
+				"UPDATE attempts SET participant_id = $1, period_key = $2, idempotency_key = $2
+					WHERE id = $3",
+				vec![
+					Value::Uuid(ada.account().uuid()),
+					Value::Text(format!("day {n}")),
+					Value::Uuid(proof.attempt_id.uuid()),
+				],
+			))
+			.await
+			.unwrap();
+	}
+	let proof = scene.accepted(&ada, |_| {}).await;
+	scene
+		.db()
+		.execute(Statement::new(
+			"UPDATE evidence SET submitted_at = $1, captured_at = $1",
+			vec![Value::Timestamp(Utc::now() - chrono::Duration::hours(1))],
+		))
+		.await
+		.unwrap();
+	assert_eq!(
+		scene.complete(&ada, &proof).await,
+		AttemptStatus::PendingReview
+	);
+	scene.assert_held(&proof, "account_velocity").await;
+}
+
+#[tokio::test]
 async fn a_replay_is_refused_however_old_the_original_is() {
 	let scene = Scene::new().await;
 	let ada = scene.world.person("ada@example.com").await;
@@ -591,7 +628,7 @@ async fn an_assessment_names_nobody() {
 		(row.phase.as_str(), row.disposition.as_str(), row.score),
 		("value_authorization", "allow", 0)
 	);
-	assert_eq!(row.policy_version, "verily-abuse-v1");
+	assert_eq!(row.policy_version, "verily-abuse-v2");
 	let stored = format!("{} {} {}", row.assessment_key, row.signals, row.phase);
 	for secret in [
 		ada.account().to_string(),

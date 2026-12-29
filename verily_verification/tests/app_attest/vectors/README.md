@@ -21,8 +21,7 @@ the SHA-256 of the key (the key identifier is). The verifier follows the
 data.
 
 Apple publishes no sample assertion, so assertions come from the termakan
-recording and from the synthetic authority in
-`test/integration/test_tools/app_attest_test_authority.dart`.
+recording.
 
 `termakan-ios27-attestation.json` is licensed under the MIT License:
 

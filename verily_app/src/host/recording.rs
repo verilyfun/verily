@@ -12,6 +12,13 @@ use crate::model::{CaptureWindow, RecordingLimits};
 /// past it.
 const MARGIN_MS: u64 = 700;
 
+/// How long people see that they reached their target before the recording
+/// stops by itself.
+const TARGET_HOLD: Duration = Duration::from_millis(1_500);
+
+/// How soon a recording ends once its screen isn't open any more.
+const SCREEN_CHECK: Duration = Duration::from_millis(250);
+
 /// The lengths this window takes. A server that doesn't say still gets a
 /// recording of up to a minute.
 pub(crate) fn limits(window: &CaptureWindow) -> RecordingLimits {
@@ -87,6 +94,48 @@ impl Clock {
 			}
 		});
 	}
+
+	/// Calls `stop` soon after the target was reached, so that nobody has to
+	/// walk back to the phone. A recording that is still too short goes on
+	/// until it's long enough.
+	pub(crate) fn finish(
+		self,
+		current: impl Fn() -> bool + 'static,
+		stop: impl FnOnce() + 'static,
+	) {
+		Executor::spawn_local(async move {
+			let mut wait = TARGET_HOLD;
+			while try_sleep(wait).await.is_ok() && current() {
+				if self.length.get_untracked() != Length::TooShort {
+					stop();
+					return;
+				}
+				wait = Duration::from_millis(200);
+			}
+		});
+	}
+}
+
+/// Calls `left` once the recording's screen isn't `open` any more, so that the
+/// camera and the microphone never run where nobody sees that they do. Does
+/// nothing when `current` says that the recording was over before.
+pub(crate) fn watch_screen(
+	current: impl Fn() -> bool + 'static,
+	open: impl Fn() -> bool + 'static,
+	left: impl FnOnce() + 'static,
+) {
+	Executor::spawn_local(async move {
+		while current() {
+			if !open() {
+				left();
+				return;
+			}
+			if try_sleep(SCREEN_CHECK).await.is_err() {
+				// The phone still ends the recording at the limit.
+				return;
+			}
+		}
+	});
 }
 
 #[cfg(test)]
@@ -164,6 +213,64 @@ mod tests {
 		});
 	}
 
+	struct Watched {
+		running: Cell<bool>,
+		open: Cell<bool>,
+		/// How often leaving the screen ended the recording.
+		lefts: Cell<u32>,
+	}
+
+	fn watched(open: bool) -> Rc<Watched> {
+		set_clock(1_000);
+		let state = Rc::new(Watched {
+			running: Cell::new(true),
+			open: Cell::new(open),
+			lefts: Cell::new(0),
+		});
+		let (current, screen, left) = (Rc::clone(&state), Rc::clone(&state), Rc::clone(&state));
+		watch_screen(
+			move || current.running.get(),
+			move || screen.open.get(),
+			move || {
+				left.running.set(false);
+				left.lefts.set(left.lefts.get() + 1);
+			},
+		);
+		after(0);
+		state
+	}
+
+	#[test]
+	fn leaving_the_screen_ends_a_recording_at_once() {
+		let state = watched(true);
+		after(60_000);
+		assert_eq!(state.lefts.get(), 0);
+		state.open.set(false);
+		after(250);
+		assert_eq!(state.lefts.get(), 1);
+		// Coming back doesn't bring it back, and leaving again changes nothing.
+		state.open.set(true);
+		after(1_000);
+		state.open.set(false);
+		after(1_000);
+		assert_eq!(state.lefts.get(), 1);
+	}
+
+	#[test]
+	fn a_recording_that_started_after_the_person_left_ends_first_thing() {
+		assert_eq!(watched(false).lefts.get(), 1);
+	}
+
+	#[test]
+	fn a_recording_that_the_person_stopped_is_kept_when_they_leave() {
+		let state = watched(true);
+		after(1_000);
+		state.running.set(false);
+		state.open.set(false);
+		after(1_000);
+		assert_eq!(state.lefts.get(), 0);
+	}
+
 	#[test]
 	fn a_recording_that_ended_is_not_stopped_again() {
 		Owner::new().with(|| {
@@ -173,6 +280,37 @@ mod tests {
 			after(60_000);
 			assert_eq!(clock.seconds.get_untracked(), 4);
 			assert_eq!(clock.length.get_untracked(), Length::LongEnough);
+			assert_eq!(stops.get(), 0);
+		});
+	}
+
+	#[test]
+	fn a_reached_target_ends_a_recording_that_is_long_enough() {
+		Owner::new().with(|| {
+			for (reached, end) in [(1_000, 5_100), (6_000, 7_500)] {
+				let (clock, running, stops) = started(5, 60);
+				let stopped = Rc::clone(&stops);
+				let current = Rc::clone(&running);
+				after(reached);
+				clock.finish(
+					move || current.get(),
+					move || stopped.set(stopped.get() + 1),
+				);
+				after(end - reached - 1);
+				assert_eq!(stops.get(), 0, "reached after {reached} ms");
+				after(1);
+				assert_eq!(stops.get(), 1, "reached after {reached} ms");
+			}
+			// Somebody who stopped it already isn't followed into the next one.
+			let (clock, running, stops) = started(5, 60);
+			let stopped = Rc::clone(&stops);
+			let current = Rc::clone(&running);
+			clock.finish(
+				move || current.get(),
+				move || stopped.set(stopped.get() + 1),
+			);
+			running.set(false);
+			after(30_000);
 			assert_eq!(stops.get(), 0);
 		});
 	}

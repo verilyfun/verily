@@ -1,5 +1,8 @@
 //! Verily Apps partner management and account linking on the app's RPC server.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Duration;
@@ -14,23 +17,36 @@ use leptoskit_rpc as rpc;
 use rand::RngCore;
 use sha2::Digest;
 use sha2::Sha256;
+use verily_api::ActionAvailability;
 use verily_api::AppLinkRedirect;
 use verily_api::AppLinkView;
+use verily_api::ConfirmationMode;
+use verily_api::SigningSecretState;
+use verily_api::VerilyAppAction;
+use verily_api::VerilyAppConfirmation;
 use verily_api::VerilyAppCreated;
 use verily_api::VerilyAppDeliveryRow as VerilyAppDeliveryDto;
 use verily_api::VerilyAppKey;
 use verily_api::VerilyAppKeyRotated;
 use verily_api::VerilyAppRow as VerilyAppDto;
 use verily_api::VerilyAppSecretRotated;
+use verily_rewards::schema::ActionRow;
+use verily_shared::ActionDefinitionStatus;
+use verily_shared::AppVerificationMode;
 use verily_verification::asn1::hex_lower;
 
 use super::backend;
+use super::catalogue::availability;
 use super::db;
+use super::external::requirement;
 use super::me;
 use super::moderation::held_targets;
+use super::name;
 use super::parse_id;
 use super::require_active;
+use super::requirements;
 use super::signed_in;
+use crate::events;
 use crate::partner_http::validate_outbound_url;
 use crate::schema::AccountClosureRow;
 use crate::schema::NewVerilyAppKeyRow;
@@ -38,12 +54,39 @@ use crate::schema::NewVerilyAppLinkCodeRow;
 use crate::schema::NewVerilyAppRedirectUriRow;
 use crate::schema::NewVerilyAppRow;
 use crate::schema::VerificationRequestRow;
+use crate::schema::VerilyAppConfirmationReceiptRow;
+use crate::schema::VerilyAppConfirmationRow;
 use crate::schema::VerilyAppKeyRow;
 use crate::schema::VerilyAppLinkCodeRow;
 use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppRedirectUriRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
+use crate::webhook::WebhookMaster;
+
+/// How long an App has to exchange a link code.
+const LINK_CODE_LIFETIME: Duration = Duration::minutes(5);
+
+/// How many link codes one person may ask for from one App in an hour.
+const LINK_CODES_PER_HOUR: u64 = 20;
+
+/// How many tests an App's server can get in [`WEBHOOK_TEST_WINDOW`], so the
+/// button can't flood one.
+const WEBHOOK_TESTS: u64 = 10;
+const WEBHOOK_TEST_WINDOW: Duration = Duration::minutes(10);
+
+/// How many calls, confirmations and actions of an App its owner can see, of
+/// each.
+const LISTED: u8 = 50;
+
+/// How many of an owner's actions are read to find those that an App confirms.
+const ACTIONS_READ: u64 = 200;
+
+/// The longest name of an App or a creator, as their tables limit it.
+const NAME_LENGTH: usize = 80;
+
+/// The longest slug, as the table limits it.
+const SLUG_LENGTH: usize = 64;
 
 pub(crate) async fn active_owner(
 	connection: &impl Read,
@@ -81,15 +124,19 @@ pub async fn list_my_apps(cx: &rpc::QueryCx) -> rpc::Result<Vec<VerilyAppDto>> {
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	let master = &backend(cx.context())?.webhook_master;
 	let mut out = Vec::with_capacity(rows.len());
 	for row in rows {
-		out.push(app_dto(cx.db(), row).await?);
+		out.push(app_dto(cx.db(), master, row).await?);
 	}
 	Ok(out)
 }
 
 /// Registers a new Verily App, generating a one-time API key (`vly_...`) and
 /// webhook HMAC secret. Only hashes are persisted for the API key.
+///
+/// `slug` is a wish that the caller derives from the name. One that is empty
+/// or taken never stops a registration.
 pub async fn create_app(
 	cx: &rpc::MutationCx,
 	name: String,
@@ -98,14 +145,9 @@ pub async fn create_app(
 ) -> rpc::Result<VerilyAppCreated> {
 	let owner = me(cx.context())?;
 	active_owner(cx.tx(), owner).await?;
-	let name = name.trim().to_owned();
+	let name = check_name(&name).map_err(|_| rpc::Error::invalid("invalidRequest"))?;
 	let slug = slug.trim().to_ascii_lowercase();
-	if name.is_empty()
-		|| name.len() > 80
-		|| name.chars().any(unsafe_display_char)
-		|| slug.is_empty()
-		|| slug.len() > 64
-	{
+	if slug.len() > SLUG_LENGTH {
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
 	if !slug
@@ -120,6 +162,11 @@ pub async fn create_app(
 	if let Some(url) = &webhook_url {
 		validate_outbound_url(url).map_err(|_| rpc::Error::invalid("invalidWebhookUrl"))?;
 	}
+
+	// Without this, a second press or a request sent again after a lost answer
+	// would make another App.
+	name_is_free(cx.tx(), owner, &name).await?;
+	let slug = free_slug(cx.tx(), slug).await?;
 
 	let master = &backend(cx.context())?.webhook_master;
 	let app_row = NewVerilyAppRow {
@@ -137,7 +184,12 @@ pub async fn create_app(
 	}
 	.insert(cx.tx())
 	.await
-	.map_err(db)?;
+	.map_err(|error| match error {
+		// Another registration took the slug since the look. Running again
+		// finds it taken and picks another.
+		DbError::Conflict { .. } => rpc::Error::Contended,
+		error => db(error),
+	})?;
 
 	let webhook_secret = master.derive(app_row.id, app_row.webhook_secret_version);
 	let (api_key_once, key_prefix, key_hash) = generate_api_key();
@@ -146,17 +198,54 @@ pub async fn create_app(
 		key_prefix,
 		key_hash,
 		revoked_at: None,
+		last_used_at: None,
 	}
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
 
-	let dto = app_dto(cx.tx(), app_row).await?;
+	let dto = app_dto(cx.tx(), master, app_row).await?;
 	Ok(VerilyAppCreated {
 		app: dto,
 		api_key_once,
 		webhook_secret_once: webhook_secret,
 	})
+}
+
+/// Refuses a name that an active App of `owner` has. The transaction is
+/// serializable, so two requests at once can't both pass.
+async fn name_is_free(
+	connection: &impl Read,
+	owner: Id<AuthAccount>,
+	name: &str,
+) -> rpc::Result<()> {
+	let taken = VerilyAppRow::query()
+		.filter(|r| r.owner_id.eq(owner) & r.name.eq(name.to_owned()) & r.active.eq(true))
+		.exists(connection)
+		.await
+		.map_err(db)?;
+	if taken {
+		return Err(rpc::Error::conflict("duplicateAppName"));
+	}
+	Ok(())
+}
+
+/// The wished slug, or one with a random ending if it is empty or taken.
+async fn free_slug(connection: &impl Read, wish: String) -> rpc::Result<String> {
+	if !wish.is_empty()
+		&& !VerilyAppRow::query()
+			.filter(|r| r.slug.eq(wish.clone()))
+			.exists(connection)
+			.await
+			.map_err(db)?
+	{
+		return Ok(wish);
+	}
+	let ending = hex_lower(&rand::random::<[u8; 4]>());
+	let room = SLUG_LENGTH - ending.len() - 1;
+	let stem = wish.get(..room).unwrap_or(&wish).trim_matches('-');
+	let stem = if stem.is_empty() { "app" } else { stem };
+	Ok(format!("{stem}-{ending}"))
 }
 
 /// Revocation is terminal. An edit can never write the active flag or signing secret.
@@ -171,10 +260,13 @@ pub async fn update_app(
 	let update = VerilyAppRow::update()
 		.filter(|r| r.id.eq(row.id) & r.owner_id.eq(row.owner_id) & r.active.eq(true));
 	let changed = if active {
-		row.name = name.trim().to_owned();
-		if row.name.is_empty() || row.name.len() > 80 || row.name.chars().any(unsafe_display_char) {
-			return Err(rpc::Error::invalid("invalidRequest"));
+		let name = check_name(&name).map_err(|_| rpc::Error::invalid("invalidRequest"))?;
+		// Apps from before this rule can share a name, and keep it when their
+		// other settings change.
+		if name != row.name {
+			name_is_free(cx.tx(), row.owner_id, &name).await?;
 		}
+		row.name = name;
 		row.webhook_url = webhook_url
 			.map(|u| u.trim().to_owned())
 			.filter(|u| !u.is_empty());
@@ -195,19 +287,27 @@ pub async fn update_app(
 	if changed != 1 {
 		return Err(rpc::Error::conflict("appChanged"));
 	}
-	app_dto(cx.tx(), row).await
+	app_dto(cx.tx(), &backend(cx.context())?.webhook_master, row).await
 }
 
 /// Advance exactly one version. A second rotation retires the older predecessor.
+///
+/// `seen_version` is the one that the owner's page showed. An older app sends
+/// none.
 pub async fn rotate_app_webhook_secret(
 	cx: &rpc::MutationCx,
 	app_id: String,
+	seen_version: Option<i64>,
 ) -> rpc::Result<VerilyAppSecretRotated> {
 	let app = editable_app(cx, &app_id).await?;
 	let master = &backend(cx.context())?.webhook_master;
-	master
-		.keys(&app)
-		.map_err(|_| rpc::Error::retry("webhooksUnavailable"))?;
+	if master.secret_state(&app) == SigningSecretState::Unavailable {
+		return Err(rpc::Error::retry("webhooksUnavailable"));
+	}
+	// Another tab or device made a secret since. Nobody asked to replace that one.
+	if seen_version.is_some_and(|seen| seen != app.webhook_secret_version) {
+		return Err(rpc::Error::conflict("secretChanged"));
+	}
 	let version = app
 		.webhook_secret_version
 		.checked_add(1)
@@ -236,6 +336,42 @@ pub async fn rotate_app_webhook_secret(
 	})
 }
 
+/// Sends one `webhook.test` event to the App's saved address right away, and
+/// returns the id it has in [`list_app_deliveries`].
+pub async fn send_webhook_test(cx: &rpc::MutationCx, app_id: String) -> rpc::Result<String> {
+	let app = editable_app(cx, &app_id).await?;
+	// The owner is active and so is the App, so only a hold is left.
+	if !in_use(cx.tx(), &app).await.map_err(db)? {
+		return Err(rpc::Error::conflict("safetyHold"));
+	}
+	if app.webhook_url.is_none() {
+		return Err(rpc::Error::conflict("webhookMissing"));
+	}
+	if app.webhook_identity().is_none() {
+		return Err(rpc::Error::conflict("webhookSecretMissing"));
+	}
+	backend(cx.context())?
+		.webhook_master
+		.keys(&app)
+		.map_err(|_| rpc::Error::retry("webhooksUnavailable"))?;
+	// The transaction is serializable, so two presses at once can't both take
+	// the last place.
+	let counted = Utc::now() - WEBHOOK_TEST_WINDOW;
+	let sent = VerilyAppWebhookDeliveryRow::query()
+		.filter(|row| {
+			row.app_id.eq(app.id)
+				& row.event_type.eq(events::WEBHOOK_TEST)
+				& row.created_at.gt(counted)
+		})
+		.count(cx.tx())
+		.await
+		.map_err(db)?;
+	if sent >= WEBHOOK_TESTS {
+		return Err(rpc::Error::conflict("tooManyTests"));
+	}
+	Ok(events::send_test(cx, &app).await?.to_string())
+}
+
 /// Rotates a partner app's API key (issuing a fresh key without revoking old keys immediately).
 pub async fn rotate_app_key(
 	cx: &rpc::MutationCx,
@@ -258,6 +394,7 @@ pub async fn rotate_app_key(
 		key_prefix: key_prefix.clone(),
 		key_hash,
 		revoked_at: None,
+		last_used_at: None,
 	}
 	.insert(cx.tx())
 	.await
@@ -317,7 +454,7 @@ pub async fn add_app_redirect_uri(
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
-	app_dto(cx.tx(), app).await
+	app_dto(cx.tx(), &backend(cx.context())?.webhook_master, app).await
 }
 
 /// Remove every matching registration (older clients allowed duplicates).
@@ -344,26 +481,31 @@ pub async fn remove_app_redirect_uri(
 	Ok(true)
 }
 
+/// The signed-in person's own App, also once it's revoked, so that they can
+/// still read what it did.
+async fn readable_app(cx: &rpc::QueryCx, app_id: &str) -> rpc::Result<VerilyAppRow> {
+	let owner = me(cx.context())?;
+	active_owner(cx.db(), owner).await?;
+	let id = Id::<VerilyAppRow>::from_uuid(parse_id(app_id)?);
+	VerilyAppRow::query()
+		.filter(|r| r.id.eq(id) & r.owner_id.eq(owner))
+		.first(cx.db())
+		.await
+		.map_err(db)?
+		.ok_or_else(|| rpc::Error::not_found("notFound"))
+}
+
 /// Lists recent webhook deliveries for a partner app.
 pub async fn list_app_deliveries(
 	cx: &rpc::QueryCx,
 	app_id: String,
 ) -> rpc::Result<Vec<VerilyAppDeliveryDto>> {
-	let owner = me(cx.context())?;
-	active_owner(cx.db(), owner).await?;
-	let aid = Id::<VerilyAppRow>::from_uuid(parse_id(&app_id)?);
-	let Some(app) = VerilyAppRow::query()
-		.filter(|r| r.id.eq(aid) & r.owner_id.eq(owner))
-		.first(cx.db())
-		.await
-		.map_err(db)?
-	else {
-		return Err(rpc::Error::not_found("notFound"));
-	};
+	let app = readable_app(cx, &app_id).await?;
 	let rows = VerilyAppWebhookDeliveryRow::query()
 		.filter(|r| r.app_id.eq(app.id))
 		.order_by(|r| r.created_at.desc())
-		.limit(50)
+		.order_by(|r| r.id.desc())
+		.limit(LISTED.into())
 		.all(cx.db())
 		.await
 		.map_err(db)?;
@@ -375,7 +517,137 @@ pub async fn list_app_deliveries(
 			status: r.status,
 			attempts: r.attempts,
 			last_status_code: r.last_status_code,
+			failure: r.failure,
+			created_at_unix: Some(r.created_at.timestamp()),
 		})
+		.collect())
+}
+
+/// Lists the newest of the owner's actions that this App confirms, also once
+/// it's revoked, because the live ones still have to be paused.
+///
+/// Only an action's own requirements name its App, so this reads the owner's
+/// newest [`ACTIONS_READ`] actions. An older one isn't found.
+pub async fn list_app_actions(
+	cx: &rpc::QueryCx,
+	app_id: String,
+) -> rpc::Result<Vec<VerilyAppAction>> {
+	let app = readable_app(cx, &app_id).await?;
+	let private = name(&ActionDefinitionStatus::Private);
+	let actions = ActionRow::query()
+		.filter(|r| r.creator_id.eq(app.owner_id.uuid()) & r.status.ne(private))
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.limit(ACTIONS_READ)
+		.all(cx.db())
+		.await
+		.map_err(db)?;
+	let mut bound = Vec::new();
+	for action in actions {
+		let rules = requirements(&action)?;
+		let rule = requirement(&rules).ok();
+		let Some(rule) = rule.filter(|rule| rule.app_id == Some(app.id.uuid())) else {
+			continue;
+		};
+		let mode = if rule.app_verification_mode == Some(AppVerificationMode::Pull) {
+			ConfirmationMode::Pull
+		} else {
+			ConfirmationMode::Push
+		};
+		bound.push((action, mode));
+		if bound.len() == usize::from(LISTED) {
+			break;
+		}
+	}
+	let ids = bound.iter().map(|(action, _)| action.id.to_string());
+	let held = held_targets(cx.db(), "action", ids).await.map_err(db)?;
+	let now = Utc::now();
+	Ok(bound
+		.into_iter()
+		.map(|(action, mode)| {
+			let id = action.id.to_string();
+			let availability = if held.contains(&id) {
+				ActionAvailability::Held
+			} else {
+				availability(&action, now)
+			};
+			VerilyAppAction {
+				id,
+				action_key: action.action_key,
+				title: action.title,
+				availability,
+				opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
+				mode,
+			}
+		})
+		.collect())
+}
+
+/// Lists what became of the newest events an App sent to confirm someone.
+/// Verily keeps the refused ones in a table of their own.
+///
+/// It never says whom an event was about. The event's id is the App's own, so
+/// the App can look that up.
+pub async fn list_app_confirmations(
+	cx: &rpc::QueryCx,
+	app_id: String,
+) -> rpc::Result<Vec<VerilyAppConfirmation>> {
+	let app = readable_app(cx, &app_id).await?;
+	let confirmations = VerilyAppConfirmationRow::query()
+		.filter(|r| r.app_id.eq(app.id))
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.limit(LISTED.into())
+		.all(cx.db())
+		.await
+		.map_err(db)?;
+	let refusals = VerilyAppConfirmationReceiptRow::query()
+		.filter(|r| r.app_id.eq(app.id))
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.limit(LISTED.into())
+		.all(cx.db())
+		.await
+		.map_err(db)?;
+	let titles: HashMap<_, _> = ActionRow::query()
+		.filter(|r| r.id.in_list(confirmations.iter().map(|row| row.action_id)))
+		.all(cx.db())
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|action| (action.id, action.title))
+		.collect();
+	let confirmations = confirmations.into_iter().map(|row| {
+		// Only the request form from before the events could say that someone
+		// didn't do it, and its answer had no code.
+		let title = titles.get(&row.action_id).filter(|_| row.verified);
+		let entry = VerilyAppConfirmation {
+			id: row.id.to_string(),
+			event_id: row.idempotency_key,
+			accepted: row.verified,
+			code: row.verified.then(|| "accepted".to_owned()),
+			action_title: title.cloned(),
+			received_at_unix: row.created_at.timestamp(),
+		};
+		((row.created_at, row.id.uuid()), entry)
+	});
+	let refusals = refusals.into_iter().map(|row| {
+		let entry = VerilyAppConfirmation {
+			id: row.id.to_string(),
+			event_id: row.event_id,
+			accepted: false,
+			code: Some(row.rejection_code),
+			action_title: None,
+			received_at_unix: row.created_at.timestamp(),
+		};
+		((row.created_at, row.id.uuid()), entry)
+	});
+	let mut newest: Vec<_> = confirmations.chain(refusals).collect();
+	newest.sort_unstable_by_key(|(received, _)| Reverse(*received));
+	Ok(newest
+		.into_iter()
+		.take(LISTED.into())
+		.map(|(_, entry)| entry)
 		.collect())
 }
 
@@ -401,7 +673,13 @@ pub async fn describe_app_link(
 		app.owner_id,
 	)
 	.await?;
+	let already_linked = VerilyAppLinkRow::query()
+		.filter(|row| row.app_id.eq(app.id) & row.account_id.eq(person.account))
+		.exists(cx.db())
+		.await
+		.map_err(db)?;
 	Ok(AppLinkView {
+		already_linked,
 		app_id: app.id.to_string(),
 		app_name: app.name,
 		redirect_uri,
@@ -440,13 +718,14 @@ pub async fn decide_app_link(
 	.await?;
 
 	let code = if approve {
+		limit_link_codes(cx.tx(), app.id, person.account).await?;
 		let code = format!("vlc_{}", random_token(24));
 		NewVerilyAppLinkCodeRow {
 			app_id: app.id,
 			account_id: person.account,
 			code_hash: hex_lower(&Sha256::digest(code.as_bytes())),
 			redirect_uri: request.redirect_uri.clone(),
-			expires_at: Utc::now() + Duration::minutes(5),
+			expires_at: Utc::now() + LINK_CODE_LIFETIME,
 			exchanged_at: None,
 		}
 		.insert(cx.tx())
@@ -466,6 +745,30 @@ pub async fn decide_app_link(
 		params.append_pair("state", &state);
 	}
 	Ok(registered_return(request.redirect_uri, &params.finish()))
+}
+
+/// Refuses another code to someone who asked for many, and forgets the codes
+/// that no longer count.
+async fn limit_link_codes(
+	tx: &leptoskit_db::Tx,
+	app: Id<VerilyAppRow>,
+	person: Id<AuthAccount>,
+) -> rpc::Result<()> {
+	// A code from the last hour expires no earlier than this.
+	let counted = Utc::now() + LINK_CODE_LIFETIME - Duration::hours(1);
+	let theirs = || {
+		VerilyAppLinkCodeRow::query()
+			.filter(move |row| row.app_id.eq(app) & row.account_id.eq(person))
+	};
+	theirs()
+		.filter(|row| row.expires_at.lt(counted))
+		.delete(tx)
+		.await
+		.map_err(db)?;
+	if theirs().count(tx).await.map_err(db)? >= LINK_CODES_PER_HOUR {
+		return Err(rpc::Error::conflict("tooManyLinks"));
+	}
+	Ok(())
 }
 
 // Serializing a parsed URL would normalize the registered spelling.
@@ -602,8 +905,49 @@ async fn link_partner(
 	Ok(app)
 }
 
+/// `name` without the space around it, or the code for why other people can't be
+/// shown it.
+pub(super) fn check_name(name: &str) -> Result<String, &'static str> {
+	let name = name.trim();
+	if name.chars().all(shows_nothing) {
+		Err("nameRequired")
+	} else if name.chars().count() > NAME_LENGTH {
+		Err("nameTooLong")
+	} else if name.chars().any(unsafe_display_char) {
+		Err("nameUnsafe")
+	} else {
+		Ok(name.to_owned())
+	}
+}
+
+/// Whether nobody can see `c`: white space, the empty Braille pattern, and all
+/// that Unicode lists as `Default_Ignorable_Code_Point`. Some words and emoji
+/// need such characters between others, so they're only refused when a name has
+/// nothing else.
+pub(super) fn shows_nothing(c: char) -> bool {
+	c.is_whitespace()
+		|| matches!(
+			c,
+			'\u{2800}'
+				| '\u{ad}' | '\u{34f}'
+				| '\u{61c}' | '\u{115f}'..='\u{1160}'
+				| '\u{17b4}'..='\u{17b5}'
+				| '\u{180b}'..='\u{180f}'
+				| '\u{200b}'..='\u{200f}'
+				| '\u{202a}'..='\u{202e}'
+				| '\u{2060}'..='\u{206f}'
+				| '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+				| '\u{feff}' | '\u{ffa0}'
+				| '\u{fff0}'..='\u{fff8}'
+				| '\u{1bca0}'..='\u{1bca3}'
+				| '\u{1d173}'..='\u{1d17a}'
+				| '\u{e0000}'..='\u{e0fff}'
+		)
+}
+
+/// Whether `c` breaks a line or changes how the text around it is read.
 pub(super) fn unsafe_display_char(c: char) -> bool {
-	c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffd}')
+	c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffd}')
 }
 
 /// Registrations can predate these checks. Never turn a parseable but
@@ -748,7 +1092,11 @@ fn returnable(uri: &str) -> bool {
 		})
 }
 
-async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppDto, rpc::Error> {
+async fn app_dto(
+	connection: &impl Read,
+	master: &WebhookMaster,
+	row: VerilyAppRow,
+) -> Result<VerilyAppDto, rpc::Error> {
 	let keys = VerilyAppKeyRow::query()
 		.filter(|k| k.app_id.eq(row.id))
 		.order_by(|k| k.created_at.desc())
@@ -761,6 +1109,9 @@ async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppD
 			id: k.id.to_string(),
 			prefix: k.key_prefix,
 			revoked: !row.active || k.revoked_at.is_some(),
+			created_at_unix: Some(k.created_at.timestamp()),
+			last_used_at_unix: k.last_used_at.map(|used| used.timestamp()),
+			revoked_at_unix: k.revoked_at.map(|revoked| revoked.timestamp()),
 		})
 		.collect();
 	let key_prefix = keys
@@ -776,8 +1127,18 @@ async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppD
 		.into_iter()
 		.map(|u| u.uri)
 		.collect();
+	// What signs a call decides this. A secret that the server can't make now
+	// signs none.
+	let previous_until = master
+		.keys(&row)
+		.ok()
+		.and_then(|keys| keys.previous_until(Utc::now()));
 	Ok(VerilyAppDto {
 		id: row.id.to_string(),
+		webhook_signed: row.webhook_identity().is_some(),
+		signing_secret_state: Some(master.secret_state(&row)),
+		signing_secret_version: Some(row.webhook_secret_version),
+		previous_secret_until_unix: previous_until.map(|until| until.timestamp()),
 		name: row.name,
 		slug: row.slug,
 		webhook_url: row.webhook_url,

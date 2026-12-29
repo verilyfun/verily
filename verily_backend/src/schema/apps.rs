@@ -57,6 +57,9 @@ pub struct VerilyAppKeyRow {
 	#[db(private, min_len = 1, max_len = 64)]
 	pub key_hash: String,
 	pub revoked_at: Option<Timestamp>,
+	/// When the last request that it authenticated came in, to about a minute.
+	/// A key from before this was kept has none until its next use.
+	pub last_used_at: Option<Timestamp>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 }
@@ -76,7 +79,7 @@ pub struct VerilyAppRedirectUriRow {
 /// Durable link between a Verily account and an external partner user id.
 #[table(
 	name = "verily_app_links",
-	index(app_id),
+	index(app_id, external_user_id),
 	index(account_id),
 	unique(subject)
 )]
@@ -114,7 +117,12 @@ pub struct VerilyAppLinkCodeRow {
 }
 
 /// Partner-posted confirmation that an external requirement was met.
-#[table(name = "verily_app_confirmations", index(app_id), index(action_id))]
+#[table(
+	name = "verily_app_confirmations",
+	index(app_id, created_at),
+	index(app_id, idempotency_key),
+	index(action_id)
+)]
 pub struct VerilyAppConfirmationRow {
 	pub id: Id<VerilyAppConfirmationRow>,
 	#[db(on_delete = cascade)]
@@ -123,11 +131,15 @@ pub struct VerilyAppConfirmationRow {
 	pub action_id: Id<ActionRow>,
 	#[db(min_len = 1, max_len = 128)]
 	pub external_user_id: String,
+	/// The App's event id. In rows of the request form that is gone, the key
+	/// that form had for a retry.
 	#[db(min_len = 1, max_len = 128)]
 	pub idempotency_key: String,
+	/// Always true now. Only the request form that is gone could store a no.
 	pub verified: bool,
-	/// Fingerprint of the event fields this event id first carried. Verdict
-	/// receipts from before the event wire format keep it empty.
+	/// Fingerprint of the event fields this event id first carried. Empty in
+	/// rows of the request form that is gone, and in events from before it was
+	/// kept.
 	#[db(private, max_len = 64)]
 	pub payload_digest: Option<String>,
 	#[db(created_at)]
@@ -140,7 +152,11 @@ pub struct VerilyAppConfirmationRow {
 /// before the delivery wrote anything, so a retry reproduces it exactly. The
 /// row keeps the decision and a digest of the normalized event fields; the
 /// subject, action, occurrence time, attempt, and body never reach it.
-#[table(name = "verily_app_confirmation_receipts", unique(app_id, event_id))]
+#[table(
+	name = "verily_app_confirmation_receipts",
+	index(app_id, created_at),
+	unique(app_id, event_id)
+)]
 pub struct VerilyAppConfirmationReceiptRow {
 	pub id: Id<VerilyAppConfirmationReceiptRow>,
 	#[db(on_delete = cascade)]
@@ -190,7 +206,7 @@ pub struct VerilyAppPullCheckRow {
 /// Partner webhook event and delivery attempt tracking.
 #[table(
 	name = "verily_app_webhook_deliveries",
-	index(app_id),
+	index(app_id, created_at),
 	index(status),
 	unique(app_id, dedupe_key)
 )]
@@ -200,8 +216,8 @@ pub struct VerilyAppWebhookDeliveryRow {
 	pub app_id: Id<VerilyAppRow>,
 	#[db(min_len = 1, max_len = 64)]
 	pub event_type: String,
-	/// What the event reports, so the same fact is queued once. Null on rows
-	/// from before events had one.
+	/// What the event reports, so the same fact is queued once. Null on tests,
+	/// which report nothing, and on rows from before events had one.
 	#[db(max_len = 160)]
 	pub dedupe_key: Option<String>,
 	/// The event's `data`. The rest of the body comes from the other columns.
@@ -211,6 +227,20 @@ pub struct VerilyAppWebhookDeliveryRow {
 	pub status: String,
 	pub attempts: i64,
 	pub last_status_code: Option<i64>,
+	/// Why the last call got no answer, or why Verily made none. Null when the
+	/// App answered, and on rows from before this was kept.
+	#[db(one_of(
+		"timeout",
+		"connection_failed",
+		"tls_failure",
+		"host_not_public",
+		"invalid_url",
+		"no_secret",
+		"unavailable",
+		"withheld",
+		"other"
+	))]
+	pub failure: Option<String>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
@@ -224,6 +254,7 @@ pub struct VerilyAppWebhookDeliveryRow {
 #[table(
 	name = "verification_requests",
 	index(app_id, created_at),
+	index(app_id, participant_id, accepted_at),
 	index(status, expires_at),
 	index(attempt_id),
 	unique(code_hash)

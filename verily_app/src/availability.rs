@@ -14,6 +14,8 @@ use verily_shared::Timestamp;
 use crate::l10n::L10n;
 use crate::model::ActionAvailability;
 use crate::model::ActionDetail;
+use crate::model::AttemptRow;
+use crate::model::AttemptStatus;
 use crate::model::DraftRecurrence;
 use crate::model::ProofKind;
 
@@ -21,6 +23,8 @@ use crate::model::ProofKind;
 /// same way.
 pub(crate) const SOONEST: Duration = Duration::from_secs(1);
 const LATEST: Duration = Duration::from_mins(1);
+/// How often to ask about proof that is being checked.
+const CHECKING: Duration = Duration::from_secs(5);
 
 /// The phone's clock.
 pub(crate) fn now() -> Timestamp {
@@ -43,29 +47,80 @@ pub(crate) fn state(item: &ActionDetail) -> ActionAvailability {
 	})
 }
 
-/// How long until the server should be asked again because the action was due
-/// to open or close, or nothing when no date will change its state.
+/// Whether the server says that there's no such action.
+pub(crate) fn is_gone(error: &FnError) -> bool {
+	error.message() == "notFound"
+}
+
+/// How long until the server should be asked again, because the action was due
+/// to open or close, or the person's proof is being checked. Nothing when only
+/// something unforeseen will change the answer, or when the action is gone.
 ///
 /// The phone's clock can be fast, and a question can fail. The longer the last
 /// one came after the date without an answer that moves on, the longer the
 /// next one waits.
 pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<Duration> {
+	// What was known before stays, and says nothing about an action that's gone.
+	if known.error.as_ref().is_some_and(is_gone) {
+		return None;
+	}
 	let item = known.data.as_ref()?;
+	let now = now();
+	// A question from the future was asked before the clock was set back, so
+	// nobody knows how long ago that was.
+	let asked = [known.meta.data_updated_at, known.meta.error_updated_at]
+		.into_iter()
+		.flatten()
+		.map(time)
+		.filter(|asked| *asked <= now)
+		.max();
+	let being_checked = |mine: &AttemptRow| mine.status == AttemptStatus::Verifying;
+	if item.mine.as_ref().is_some_and(being_checked) {
+		let next = asked.map_or(now, |asked| asked + CHECKING);
+		return Some((next - now).to_std().unwrap_or_default());
+	}
 	let due = match state(item) {
 		ActionAvailability::NotYetOpen => &item.opens_at,
+		// It closes later than that, or there would be no next time.
+		ActionAvailability::Open if item.again_at.is_some() => &item.again_at,
 		ActionAvailability::Open => &item.closes_at,
 		_ => return None,
 	};
 	let due = due.as_deref()?.parse::<Timestamp>().ok()?;
-	let now = now();
-	let meta = &known.meta;
-	let asked = time(meta.data_updated_at.max(meta.error_updated_at)?);
-	let next = match (asked - due).to_std() {
-		// Unless the clock was set back, and the last question is in the future.
-		Ok(late) if asked <= now => asked + late.clamp(SOONEST, LATEST),
-		_ => due,
-	};
+	let next = asked
+		.and_then(|asked| {
+			let late = (asked - due).to_std().ok()?;
+			Some(asked + late.clamp(SOONEST, LATEST))
+		})
+		.unwrap_or(due);
 	Some((next - now).to_std().unwrap_or_default())
+}
+
+/// Where an action stands, in a few words for the lists its creator reads.
+pub(crate) fn standing(
+	state: ActionAvailability,
+	opens_at_unix: Option<i64>,
+	l10n: &L10n,
+) -> String {
+	match state {
+		ActionAvailability::Draft => l10n.hub_status_draft(),
+		ActionAvailability::Open => l10n.hub_status_live(),
+		ActionAvailability::Paused => l10n.hub_status_paused(),
+		ActionAvailability::Full => l10n.attempt_status_capacity_reached(),
+		ActionAvailability::Closed | ActionAvailability::Completed => {
+			l10n.editor_status_completed()
+		}
+		ActionAvailability::Held => l10n.hub_status_held(),
+		ActionAvailability::NotYetOpen => {
+			let opens = opens_at_unix.and_then(|at| Timestamp::from_timestamp(at, 0));
+			return match opens {
+				Some(opens) => l10n.action_opens_at(&date(opens, now(), l10n)),
+				None => l10n.action_start_unavailable().to_owned(),
+			};
+		}
+		ActionAvailability::AppUnavailable => l10n.action_start_unavailable(),
+	}
+	.to_owned()
 }
 
 /// Why Start is off, or nothing when it can be tried.
@@ -143,7 +198,7 @@ fn passed(instant: Option<&str>, now: Timestamp) -> bool {
 		.is_some_and(|at| at <= now)
 }
 
-fn words(instant: &str, now: Timestamp, l10n: &L10n) -> Option<String> {
+pub(crate) fn words(instant: &str, now: Timestamp, l10n: &L10n) -> Option<String> {
 	instant.parse().ok().map(|instant| date(instant, now, l10n))
 }
 
@@ -186,6 +241,9 @@ mod tests {
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
 			uptake: None,
+			win_limit: None,
+			mine: None,
+			again_at: None,
 		}
 	}
 
@@ -266,7 +324,7 @@ mod tests {
 			(ActionAvailability::Completed, Some("It's finished."), &[]),
 			(
 				ActionAvailability::Held,
-				Some("We're reviewing this action for safety, so people can't see it right now."),
+				Some("We've hidden this action for safety, so nobody can start it."),
 				&[
 					"Opens 26 December, 09:00 UTC",
 					"Closes 28 December, 18:30 UTC",
@@ -311,7 +369,7 @@ mod tests {
 			),
 			(
 				ActionAvailability::Held,
-				"We're reviewing this action for safety, so people can't see it right now.",
+				"We've hidden this action for safety, so nobody can start it.",
 			),
 		] {
 			let mut action = item(state);
@@ -340,6 +398,11 @@ mod tests {
 			title: "Trail club".into(),
 			live: false,
 			instructions: None,
+			sent: false,
+			movement_kind: None,
+			target_repetitions: None,
+			motion: None,
+			quick_check: None,
 		}];
 		assert_eq!(said(&action).0, None);
 		action.viewer_is_creator = true;

@@ -145,7 +145,8 @@ internal class CameraViewfinder(
                 width = (availableWidth * 0.42).toInt().coerceAtLeast(1)
                 height = (availableHeight * 0.38).toInt().coerceAtLeast(1)
                 gravity = Gravity.TOP or Gravity.END
-                marginEnd = dp(16)
+                // Not marginEnd: these params are resolved once, before this runs.
+                rightMargin = dp(16)
                 topMargin = dp(12)
             }
         }

@@ -15,7 +15,7 @@ use crate::schema::NewVerilyAppRow;
 use crate::schema::RewardPayoutRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 
-pub(super) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
+pub(crate) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
 	let mut rewards = crate::rewards::mount_development().unwrap();
 	rewards.review_threshold_atoms = i64::MAX;
 	crate::seed_development(db, &rewards).await.unwrap();
@@ -40,7 +40,7 @@ pub(super) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
 	(backend, action, auth)
 }
 
-pub(super) async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &str) -> Attempt {
+pub(crate) async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &str) -> Attempt {
 	let participant = auth
 		.dev_sign_in(email, &RequestInfo::default())
 		.await
@@ -330,6 +330,69 @@ async fn a_large_reward_waits_for_a_reviewer_before_anything_is_reserved() {
 		.unwrap();
 		assert_eq!(settle(&db, &backend, &mut attempt).await.unwrap(), status);
 	}
+	assert_eq!(RewardPayoutRow::query().count(&db).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn nobody_waits_for_a_reviewer_once_the_last_large_reward_is_gone() {
+	let db = leptoskit_db::testing::sqlite()
+		.await
+		.system("last large reward test");
+	let (mut backend, action, auth) = fixture(&db, 5).await;
+	let mut rewards = crate::rewards::mount_development().unwrap();
+	rewards.review_threshold_atoms = 0;
+	backend.rewards = Arc::new(rewards);
+	let mut pool = RewardPoolRow::query()
+		.filter(|row| row.action_id.eq(action.id))
+		.one(&db)
+		.await
+		.unwrap();
+	pool.payouts_reserved = pool.max_payouts - 1;
+	pool.save(&db).await.unwrap();
+	let mut first = accepted(&db, &auth, &action, "first@example.com").await;
+	let mut second = accepted(&db, &auth, &action, "second@example.com").await;
+	for attempt in [&mut first, &mut second] {
+		// Settling twice asks for a reviewer once.
+		for _ in 0..2 {
+			assert_eq!(
+				settle(&db, &backend, attempt).await.unwrap(),
+				AttemptStatus::PendingReview
+			);
+		}
+	}
+	assert_eq!(EvidenceDecision::query().count(&db).await.unwrap(), 4);
+	let sweep = || crate::serve::settle_lost_rewards(&db, &backend);
+	assert_eq!(sweep().await.unwrap(), 0);
+
+	let reviewer = auth
+		.dev_sign_in("staff@example.com", &RequestInfo::default())
+		.await
+		.unwrap()
+		.signed_in()
+		.account;
+	crate::serve::grant_reviewer(&db, reviewer).await.unwrap();
+	record_decision(
+		&db,
+		newest(&db, &first).await.evidence_id,
+		EvidenceDecisionStatus::Accepted,
+		"human-review",
+		"manual_review_accepted",
+		Some(reviewer),
+		"Looks right.",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		settle(&db, &backend, &mut first).await.unwrap(),
+		AttemptStatus::Verified
+	);
+	assert_eq!(first.reward_outcome.as_deref(), Some("won"));
+
+	assert_eq!(sweep().await.unwrap(), 1);
+	let second = Attempt::get(&db, second.id).await.unwrap();
+	assert_eq!(second.status, "verified");
+	assert_eq!(second.reward_outcome.as_deref(), Some("pool_empty"));
+	assert_eq!(sweep().await.unwrap(), 0);
 	assert_eq!(RewardPayoutRow::query().count(&db).await.unwrap(), 1);
 }
 

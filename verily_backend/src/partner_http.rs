@@ -5,20 +5,25 @@
 mod actions;
 mod address;
 pub(crate) mod confirmation;
+mod refusal;
+mod turns;
 mod verification;
 
 pub use address::validate_outbound_url;
 pub(crate) use confirmation::ConfirmationBody;
 use confirmation::fresh_timestamp;
-use confirmation::problem;
+use refusal::Refusal;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use turns::Turns;
 
 use crate::schema::VerilyAppLinkRow;
 use crate::webhook::WebhookKeys;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use chrono::TimeDelta;
 use chrono::Utc;
 use ed25519_dalek::Signer;
 use ed25519_dalek::SigningKey;
@@ -32,7 +37,6 @@ use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::extract::Path;
 use leptoskit_axum::axum::extract::Query;
 use leptoskit_axum::axum::extract::State;
-use leptoskit_axum::axum::extract::rejection::JsonRejection;
 use leptoskit_axum::axum::http::HeaderMap;
 use leptoskit_axum::axum::http::HeaderValue;
 use leptoskit_axum::axum::http::StatusCode;
@@ -40,17 +44,25 @@ use leptoskit_axum::axum::http::header;
 use leptoskit_axum::axum::middleware;
 use leptoskit_axum::axum::response::IntoResponse;
 use leptoskit_axum::axum::response::Response;
+use leptoskit_axum::axum::routing::any;
 use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post;
+use leptoskit_db::Connection as _;
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Tx;
+use leptoskit_db::Value as DbValue;
 use leptoskit_rpc as rpc;
 use rand::Rng as _;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
+use tokio::time::error::Elapsed;
+use url::Url;
 use verily_rewards::schema::ActionRow;
 use verily_verification::asn1::hex_lower;
 use verily_verification::storage::EvidenceStore;
@@ -68,6 +80,30 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// How long an App has to answer one call, resolving its host included.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a request that loses to another transaction runs from the start.
+/// Losing is ordinary when several overlap: Postgres keeps track of whole index
+/// pages, and rows stored at the same time share one.
+const ATTEMPTS: u32 = 8;
+
+/// How long a request may take once its App's budget is charged and its body is
+/// read, with the wait for its turn, before the App is told to send it again.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// How much longer than its request a transaction may last, so that the App hears
+/// 503 and never that Postgres ended it.
+const LINGER: Duration = Duration::from_millis(250);
+
+/// How much longer than its request the work for it may last. Postgres has ended
+/// its transaction by then, unless the database doesn't answer at all.
+const LAST_CALL: Duration = LINGER.saturating_mul(2);
+
+/// How long a key's recorded use stands for the ones after it, so that a busy
+/// App's requests don't all write.
+const USE_STANDS_FOR: TimeDelta = TimeDelta::minutes(1);
+
+/// How long recording a key's use may take. It's lost after that.
+const RECORD_WAIT: Duration = Duration::from_secs(1);
 
 /// Signs receipts with one Ed25519 key, and publishes it with every retired
 /// key at `/.well-known/jwks.json`, so older receipts keep verifying.
@@ -284,27 +320,56 @@ pub(crate) async fn post_signed(
 	let address = tokio::time::timeout(CALL_TIMEOUT, address::resolve(&parsed))
 		.await
 		.map_err(|_| "timeout")??;
+	let left = CALL_TIMEOUT.saturating_sub(started.elapsed());
+	post_to(address, parsed, left, keys, event, payload).await
+}
+
+/// Makes the call to an address that has already passed the checks.
+async fn post_to(
+	address: SocketAddr,
+	url: Url,
+	timeout: Duration,
+	keys: &WebhookKeys,
+	event: WebhookEvent<'_>,
+	payload: &[u8],
+) -> Result<reqwest::Response, &'static str> {
 	let mut client = reqwest::Client::builder()
-		.timeout(CALL_TIMEOUT.saturating_sub(started.elapsed()))
+		.timeout(timeout)
 		.user_agent("Verily-Webhooks/1")
 		.no_proxy()
 		.redirect(reqwest::redirect::Policy::none());
-	if let Some(name) = parsed.domain() {
+	if let Some(name) = url.domain() {
 		client = client.resolve(name, address);
 	}
 	let client = client.build().map_err(|_| "http_client_failed")?;
 
 	event
-		.signed_request(client.post(parsed), keys, Utc::now(), payload)
+		.signed_request(client.post(url), keys, Utc::now(), payload)
 		.send()
 		.await
 		.map_err(|error| {
 			if error.is_timeout() {
 				"timeout"
+			} else if is_tls_failure(&error) {
+				"tls_failed"
+			} else if error.is_connect() {
+				"connection_failed"
 			} else {
 				"delivery_failed"
 			}
 		})
+}
+
+/// Whether TLS failed, as with an expired certificate. reqwest itself calls
+/// that a failure to connect.
+fn is_tls_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+	// An I/O error names the source of the error it wraps, and never that error.
+	let wrapped = error
+		.downcast_ref::<std::io::Error>()
+		.and_then(std::io::Error::get_ref);
+	error.is::<rustls::Error>()
+		|| wrapped.is_some_and(|error| is_tls_failure(error))
+		|| error.source().is_some_and(is_tls_failure)
 }
 
 /// Strict verdict returned by a partner pull-check endpoint.
@@ -402,10 +467,13 @@ fn append_pull_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), &'static s
 	Ok(())
 }
 
-#[derive(Clone)]
 struct HttpState {
 	db: Db,
 	backend: BackendHandle,
+	/// For charging an App's budget.
+	charging: Arc<Turns>,
+	/// For what it asked for, which takes longer.
+	answering: Turns,
 }
 
 /// Mounts `/api/v1/health`, `/.well-known/jwks.json`, `/api/v1/*`, and dev local evidence routes.
@@ -413,12 +481,16 @@ struct HttpState {
 /// Liveness (`/healthz`) and readiness (`/readyz`) are owned by `leptoskit::server::Readiness`
 /// on the binary host so graceful shutdown can drain probes cleanly.
 pub fn router(db: Db, backend: BackendHandle) -> Router {
-	let state = Arc::new(HttpState { db, backend });
+	let state = Arc::new(HttpState {
+		db,
+		backend,
+		charging: Arc::new(Turns::new()),
+		answering: Turns::new(),
+	});
 	Router::new()
-		.route("/api/v1/health", get(healthz))
-		.route("/.well-known/jwks.json", get(jwks))
 		.route("/api/v1/confirmations", post(post_confirmation))
-		.route("/api/v1/actions", post(actions::create))
+		.route("/api/v1/actions", get(actions::find).post(actions::create))
+		.route("/api/v1/actions/{action_id}", get(actions::read))
 		.route(
 			"/api/v1/actions/{action_id}/publish",
 			post(actions::publish),
@@ -430,6 +502,13 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 			"/api/v1/verification-requests/{request_id}/receipt",
 			post(verification::receipt),
 		)
+		// Only for the routes above. The rest aren't an App's to call.
+		.method_not_allowed_fallback(wrong_method)
+		// Without these an App that mistypes a path gets the web app's page.
+		.route("/api/v1/", any(unknown_path))
+		.route("/api/v1/{*path}", any(unknown_path))
+		.route("/api/v1/health", get(healthz))
+		.route("/.well-known/jwks.json", get(jwks))
 		.route(
 			"/_verily/local-evidence/{*path}",
 			get(get_local_evidence)
@@ -438,6 +517,23 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 				.layer(middleware::map_response(private_evidence_response)),
 		)
 		.with_state(state)
+}
+
+/// The router adds the `Allow` header.
+async fn wrong_method() -> Refusal {
+	Refusal::new(
+		StatusCode::METHOD_NOT_ALLOWED,
+		"method_not_allowed",
+		"This path takes the methods in the Allow header.",
+	)
+}
+
+async fn unknown_path() -> Refusal {
+	Refusal::new(
+		StatusCode::NOT_FOUND,
+		"unknown_path",
+		"The API has no such path.",
+	)
 }
 
 async fn healthz(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
@@ -483,7 +579,159 @@ async fn wait_for_winner(attempt: u32) {
 	}
 }
 
+/// What `work` comes to, or an error when it takes longer than `wait`. `work` is
+/// given the moment that this ends, for its transactions and its turn.
+///
+/// It runs in a task, which goes on when its request is given up, at the end or
+/// because the App hung up. So its turn lasts until Postgres is done with it, and
+/// the App's next request doesn't start to wait there beside one that nobody
+/// needs any more. A database that doesn't answer can't say when it's done, so
+/// after [`LAST_CALL`] the work is dropped, its transaction closes its connection,
+/// and the turn is free again.
+///
+/// Its transaction may still commit then. The App can send the same request
+/// again either way, because an event id and an action's key are each stored
+/// once, and nobody answers a verification request whose link the App never got.
+/// A pause that did commit is refused then, because the action isn't live any
+/// more. So is a code that was used up, which [`commit`] makes rare.
+async fn in_time<F>(wait: Duration, work: impl FnOnce(Instant) -> F) -> Result<F::Output, Elapsed>
+where
+	F: Future<Output: Send> + Send + 'static,
+{
+	let end = Instant::now() + wait;
+	let work = tokio::time::timeout_at((end + LAST_CALL).into(), work(end));
+	let done = tokio::time::timeout_at(end.into(), tokio::spawn(work)).await?;
+	done.expect("a partner request doesn't panic")
+}
+
+/// [`in_time`] for the answer to an App, which hears that it can send the request
+/// again when `wait` is over.
+async fn answer_in_time<T, F>(wait: Duration, work: impl FnOnce(Instant) -> F) -> Result<T, Refusal>
+where
+	T: Send + 'static,
+	F: Future<Output = Result<T, Refusal>> + Send + 'static,
+{
+	in_time(wait, work).await.unwrap_or_else(|_| {
+		tracing::warn!("a partner request was not answered in time");
+		Err(Refusal::unavailable())
+	})
+}
+
+/// Begins a serializable transaction that Postgres ends soon after `end`, or none
+/// if that has passed.
+async fn begin_until(db: &Db, end: Instant) -> Result<Option<Tx>, DbError> {
+	ending(db.begin_serializable().await?, end).await
+}
+
+/// `tx`, which Postgres now ends soon after `end`, or none if that has passed.
+///
+/// Nobody hears its answer then, and it keeps what it has locked. The limits for
+/// one statement or one lock start again with the next.
+async fn ending(tx: Tx, end: Instant) -> Result<Option<Tx>, DbError> {
+	let Some(tx) = unless_over(tx, end).await? else {
+		return Ok(None);
+	};
+	if tx.dialect() == Dialect::Postgres {
+		tx.execute(Statement::new(
+			"SELECT set_config('transaction_timeout', $1, true)",
+			vec![time_left(end)],
+		))
+		.await?;
+	}
+	Ok(Some(tx))
+}
+
+/// `tx`, or none if `end` has passed. It can take any time until a connection is
+/// free for it, and its App has heard by then that nothing happened.
+async fn unless_over(tx: Tx, end: Instant) -> Result<Option<Tx>, DbError> {
+	if Instant::now() < end {
+		return Ok(Some(tx));
+	}
+	// Dropped, it would close its connection.
+	tx.rollback().await?;
+	Ok(None)
+}
+
+/// The `transaction_timeout` that is over [`LINGER`] after `end`. It counts from
+/// when it's set, and then Postgres closes the connection.
+fn time_left(end: Instant) -> DbValue {
+	let left = end.saturating_duration_since(Instant::now()) + LINGER;
+	DbValue::Text(format!("{}ms", left.as_millis()))
+}
+
+/// Authenticates a request the first time that Verily looks at it, and records
+/// that its key was used. What becomes of the request doesn't matter for that.
+async fn use_key(
+	db: &Db,
+	reader: &impl Read,
+	headers: &HeaderMap,
+) -> Result<VerilyAppRow, StatusCode> {
+	let (app, key) = authenticate(reader, headers).await?;
+	record_use(db, &key);
+	Ok(app)
+}
+
+/// Records that a key authenticated a request.
+///
+/// The request doesn't wait for the record, and a failed one is only logged. It
+/// has a short transaction of its own, at Postgres's default level, so it can't
+/// make a serializable transaction that read the key lose.
+fn record_use(db: &Db, key: &VerilyAppKeyRow) {
+	let now = Utc::now();
+	let before = now - USE_STANDS_FOR;
+	if key.last_used_at.is_some_and(|used| used > before) {
+		return;
+	}
+	let (db, id) = (db.clone(), key.id);
+	let end = Instant::now() + RECORD_WAIT;
+	tokio::spawn(async move {
+		let recorded = async {
+			let Some(tx) = ending(db.begin().await?, end).await? else {
+				return Ok(false);
+			};
+			// Requests that came together all get here. The first one writes.
+			VerilyAppKeyRow::update()
+				.filter(|row| {
+					row.id.eq(id) & (row.last_used_at.is_null() | row.last_used_at.lte(before))
+				})
+				.set(|row| row.last_used_at, Some(now))
+				.run(&tx)
+				.await?;
+			tx.commit().await?;
+			Ok::<_, DbError>(true)
+		};
+		match tokio::time::timeout_at((end + LAST_CALL).into(), recorded).await {
+			Ok(Ok(true)) => {}
+			Ok(Err(error)) => tracing::warn!(%error, "the use of an app key was not recorded"),
+			Ok(Ok(false)) | Err(_) => {
+				tracing::warn!("the use of an app key was not recorded in time");
+			}
+		}
+	});
+}
+
+/// Authenticates a request again, in the transaction that answers it, because
+/// its key could have been revoked since [`use_key`].
 async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow, StatusCode> {
+	let (app, _) = authenticate(db, headers).await?;
+	Ok(app)
+}
+
+async fn authenticate(
+	db: &impl Read,
+	headers: &HeaderMap,
+) -> Result<(VerilyAppRow, VerilyAppKeyRow), StatusCode> {
+	let key = working_key(db, headers).await?;
+	let app = VerilyAppRow::query()
+		.filter(|a| a.id.eq(key.app_id))
+		.first(db)
+		.await
+		.map_err(|error| database_status(&error))?;
+	Ok((working_app(db, app).await?, key))
+}
+
+/// The key that a request carries, unless it's wrong or revoked.
+async fn working_key(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppKeyRow, StatusCode> {
 	let auth = headers
 		.get("authorization")
 		.and_then(|v| v.to_str().ok())
@@ -492,26 +740,26 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 		.filter(|s| !s.is_empty())
 		.ok_or(StatusCode::UNAUTHORIZED)?;
 	let key_hash = hex_lower(&Sha256::digest(auth.as_bytes()));
-	let key = VerilyAppKeyRow::query()
+	VerilyAppKeyRow::query()
 		.filter(|k| k.key_hash.eq(key_hash))
 		.first(db)
 		.await
 		.map_err(|error| database_status(&error))?
-		.ok_or(StatusCode::UNAUTHORIZED)?;
-	if key.revoked_at.is_some() {
-		return Err(StatusCode::UNAUTHORIZED);
-	}
-	let app = VerilyAppRow::query()
-		.filter(|a| a.id.eq(key.app_id))
-		.first(db)
-		.await
-		.map_err(|error| database_status(&error))?
-		.ok_or(StatusCode::UNAUTHORIZED)?;
+		.filter(|key| key.revoked_at.is_none())
+		.ok_or(StatusCode::UNAUTHORIZED)
+}
+
+/// The App of a working key, unless its keys don't work any more.
+async fn working_app(
+	db: &impl Read,
+	app: Option<VerilyAppRow>,
+) -> Result<VerilyAppRow, StatusCode> {
+	let app = app.ok_or(StatusCode::UNAUTHORIZED)?;
 	if !crate::serve::keys_work(db, &app)
 		.await
 		.map_err(|error| database_status(&error))?
 	{
-		return Err(StatusCode::FORBIDDEN);
+		return Err(StatusCode::UNAUTHORIZED);
 	}
 	Ok(app)
 }
@@ -520,38 +768,54 @@ async fn post_confirmation(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
 	body: Body,
-) -> Response {
+) -> Result<Response, Refusal> {
 	let db = state.db.system("settle authenticated partner confirmation");
 	// The slot is spent before the body is read: a delivery the App gets wrong
 	// still counts, and the settlement loop below can never charge a second.
-	match confirmation::consume(&db, &headers).await {
-		Ok(confirmation::Budget::Charged) => {}
-		Ok(confirmation::Budget::Limited(retry_after)) => {
-			return confirmation::rate_limited(retry_after);
+	let app = match confirmation::consume(&db, &state.charging, &headers).await? {
+		confirmation::Budget::Charged(app) => app,
+		confirmation::Budget::Limited(retry_after) => {
+			return Err(confirmation::rate_limited(retry_after));
 		}
-		Err(status) => return status.into_response(),
-	}
-	let Ok(bytes) = to_bytes(body, confirmation::MAX_BODY_BYTES).await else {
-		return confirmation::payload_too_large();
 	};
-	let body = match confirmation::parse(&headers, &bytes) {
-		Ok(body) => body,
-		Err(refusal) => return refusal.response(),
-	};
-	if let Some(error) = body.validation_error(&headers) {
-		return error;
-	}
-	for attempt in 0..3 {
+	let body = refusal::read_body(body).await?;
+	refusal::check_content_type(&headers)?;
+	let body = confirmation::parse(&body)?;
+	body.validate(&headers)?;
+	in_time(ANSWER_WAIT, |end| {
+		settle_confirmation(state, db, headers, app, body, end)
+	})
+	.await
+	.map_err(|_| {
+		tracing::warn!("a confirmation was not settled in time");
+		Refusal::unavailable()
+	})
+}
+
+/// Settles a well-formed confirmation when it's its turn among the App's others,
+/// and gives up at `end`.
+async fn settle_confirmation(
+	state: Arc<HttpState>,
+	db: Db,
+	headers: HeaderMap,
+	app: Id<VerilyAppRow>,
+	body: confirmation::ConfirmationBody,
+	end: Instant,
+) -> Response {
+	for attempt in 0..ATTEMPTS {
 		wait_for_winner(attempt).await;
-		let Ok(tx) = db.begin_serializable().await else {
-			return StatusCode::SERVICE_UNAVAILABLE.into_response();
+		let Some(_turn) = state.answering.next(app, end).await else {
+			break;
+		};
+		let Ok(Some(tx)) = begin_until(&db, end).await else {
+			break;
 		};
 		// Recheck the key in the transaction that settles, because the key
 		// could have been revoked since the budget was spent.
 		let app = match authenticate_app(&tx, &headers).await {
 			Ok(app) => app,
 			Err(StatusCode::SERVICE_UNAVAILABLE) => continue,
-			Err(status) => return status.into_response(),
+			Err(status) => return Refusal::from(status).into_response(),
 		};
 		// Only a decided outcome commits: a confirmation with everything it
 		// settled, or the rejection receipt that answers this event id from
@@ -574,29 +838,61 @@ async fn post_confirmation(
 			Err(error) => return body.failed(&error),
 		}
 	}
-	StatusCode::SERVICE_UNAVAILABLE.into_response()
+	Refusal::unavailable().into_response()
 }
 
+/// The fields of `POST /api/v1/links/exchange`, as they came.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkExchangeFields {
+	code: Option<serde_json::Value>,
+	redirect_uri: Option<serde_json::Value>,
+	#[serde(default, deserialize_with = "refusal::sent")]
+	external_user_id: Option<serde_json::Value>,
+}
+
 struct LinkExchangeBody {
 	code: String,
 	redirect_uri: String,
-	#[serde(default, deserialize_with = "external_id")]
 	external_user_id: Option<String>,
 }
 
-fn external_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
-	let value = String::deserialize(de)?;
-	let id = value.trim();
-	if !(1..=128).contains(&id.chars().count()) || value.chars().any(char::is_control) {
-		return Err(serde::de::Error::custom("invalid externalUserId"));
+impl LinkExchangeBody {
+	/// Reads the form of a request. Whether its code is any good is for
+	/// [`exchange_grant`], and never said here.
+	fn parse(body: &[u8]) -> Result<Self, Refusal> {
+		let fields: LinkExchangeFields =
+			refusal::fields(body, "code, redirectUri, externalUserId")?;
+		Ok(Self {
+			code: refusal::string("code", fields.code, "must be text")?,
+			redirect_uri: refusal::string("redirectUri", fields.redirect_uri, "must be text")?,
+			external_user_id: fields
+				.external_user_id
+				.map(|id| external_id(&id))
+				.transpose()?,
+		})
 	}
-	Ok(Some(id.to_owned()))
 }
 
-fn invalid_grant() -> Response {
-	problem(
+fn external_id(value: &serde_json::Value) -> Result<String, Refusal> {
+	value
+		.as_str()
+		.filter(|value| !value.chars().any(char::is_control))
+		.map(str::trim)
+		.filter(|id| (1..=128).contains(&id.chars().count()))
+		.map(str::to_owned)
+		.ok_or_else(|| {
+			Refusal::wrong(
+				"externalUserId",
+				"must be 1 to 128 characters of text, without control characters",
+			)
+		})
+}
+
+/// One answer for every code that can't be redeemed, so that nobody learns
+/// anything about a code that isn't theirs.
+fn invalid_grant() -> Refusal {
+	Refusal::new(
 		StatusCode::BAD_REQUEST,
 		"invalid_grant",
 		"The code is wrong, used or expired.",
@@ -604,24 +900,14 @@ fn invalid_grant() -> Response {
 }
 
 /// The App whose live key and current clock a request carries, or the answer
-/// that refuses it. A revoked App gets the same answer as a wrong key.
-async fn calling_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow, Box<Response>> {
-	let app = authenticate_app(db, headers)
-		.await
-		.map_err(|status| match status {
-			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => problem(
-				StatusCode::UNAUTHORIZED,
-				"invalid_credentials",
-				"The API key is missing, wrong or revoked.",
-			),
-			status => status.into_response(),
-		})?;
+/// that refuses it.
+fn calling_app(
+	authenticated: Result<VerilyAppRow, StatusCode>,
+	headers: &HeaderMap,
+) -> Result<VerilyAppRow, Refusal> {
+	let app = authenticated?;
 	if !fresh_timestamp(headers) {
-		return Err(Box::new(problem(
-			StatusCode::UNAUTHORIZED,
-			"invalid_timestamp",
-			"Verily-Timestamp must be Unix seconds within 5 minutes of now.",
-		)));
+		return Err(Refusal::invalid_timestamp());
 	}
 	Ok(app)
 }
@@ -629,26 +915,62 @@ async fn calling_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow
 async fn post_link_exchange(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
-	body: Result<Json<LinkExchangeBody>, JsonRejection>,
-) -> Response {
-	let app = match calling_app(&state.db, &headers).await {
-		Ok(app) => app,
-		Err(refused) => return *refused,
-	};
-	let Ok(Json(body)) = body else {
-		return invalid_grant();
-	};
-	// Concurrent grants for the same pair must agree even on the first link.
-	for attempt in 0..3 {
-		wait_for_winner(attempt).await;
-		match exchange_grant(&state.db, app.id, &headers, &body).await {
-			Ok(response) => return Json(response).into_response(),
-			Err(error) if error.is_contended() => {}
-			Err(error) if error.status() < 500 => return invalid_grant(),
-			Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+	body: Body,
+) -> Result<Response, Refusal> {
+	// Read before the App is looked at, so a key that is revoked while the body
+	// arrives is refused as one.
+	let body = refusal::read_body(body).await;
+	answer_in_time(ANSWER_WAIT, |end| async move {
+		let app = calling_app(use_key(&state.db, &state.db, &headers).await, &headers)?;
+		refusal::check_content_type(&headers)?;
+		let body = LinkExchangeBody::parse(&body?)?;
+		// Concurrent grants for the same pair must agree even on the first link.
+		for attempt in 0..ATTEMPTS {
+			wait_for_winner(attempt).await;
+			let Some(_turn) = state.answering.next(app.id, end).await else {
+				break;
+			};
+			match exchange_grant(&state.db, app.id, &headers, &body, end).await {
+				Ok(response) => return Ok(Json(response).into_response()),
+				Err(error) if error.is_contended() => {}
+				Err(error) if error.status() < 500 => return Err(invalid_grant()),
+				Err(error) => return Err(Refusal::failed(&error)),
+			}
 		}
+		Err(Refusal::unavailable())
+	})
+	.await
+}
+
+/// Begins the transaction that answers an App, unless `end` has passed.
+async fn begin(db: &Db, end: Instant) -> rpc::Result<Tx> {
+	let tx = begin_until(db, end).await.map_err(database_error)?;
+	tx.ok_or_else(out_of_time)
+}
+
+/// Commits what an App is about to hear, unless less than [`LINGER`] is left for
+/// that before `end`.
+///
+/// Nothing stops a commit that has begun. One that is still on its way at `end`
+/// uses up a code, although the App hears that it can send it again. That leaves
+/// the ones that take longer than [`LINGER`].
+async fn commit(tx: Tx, end: Instant) -> rpc::Result<()> {
+	let last_moment = end.checked_sub(LINGER).unwrap_or(end);
+	let tx = unless_over(tx, last_moment).await?;
+	Ok(tx.ok_or_else(out_of_time)?.commit().await?)
+}
+
+/// The App may try again, because nothing has happened.
+fn out_of_time() -> rpc::Error {
+	rpc::Error::retry("outOfTime")
+}
+
+/// An App may try again when the database can't be reached.
+fn database_error(error: DbError) -> rpc::Error {
+	match error {
+		DbError::Connection(_) if !error.is_contended() => rpc::Error::retry("databaseUnavailable"),
+		error => error.into(),
 	}
-	StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
 async fn exchange_grant(
@@ -656,8 +978,9 @@ async fn exchange_grant(
 	app_id: Id<VerilyAppRow>,
 	headers: &HeaderMap,
 	body: &LinkExchangeBody,
+	end: Instant,
 ) -> rpc::Result<serde_json::Value> {
-	let tx = db.begin_serializable().await?;
+	let tx = begin(db, end).await?;
 	let code_hash = hex_lower(&Sha256::digest(body.code.as_bytes()));
 	let invalid = || rpc::Error::invalid("invalid_grant");
 	let code = VerilyAppLinkCodeRow::query()
@@ -725,7 +1048,7 @@ async fn exchange_grant(
 		.insert(&tx)
 		.await?
 	};
-	tx.commit().await?;
+	commit(tx, end).await?;
 	let mut response = serde_json::json!({"subject": subject});
 	if let Some(id) = &body.external_user_id {
 		response["linkId"] = link.id.to_string().into();
@@ -953,7 +1276,11 @@ mod tests {
 			Some(keys.current.as_str())
 		);
 		assert_eq!(rotated.previous_at(deadline), None);
-		for (kind, attempt) in [("attempt.verified", Some(3)), ("attempt.verify", None)] {
+		for (kind, attempt) in [
+			("attempt.verified", Some(3)),
+			("webhook.test", Some(3)),
+			("attempt.verify", None),
+		] {
 			let event = WebhookEvent {
 				kind,
 				id: Some(app.id.uuid()),
@@ -1017,6 +1344,87 @@ mod tests {
 				.count(),
 			1
 		);
+	}
+
+	/// What comes of a call to a server that sends `answer`, or that never
+	/// says a word. It has passed the address checks, which refuse this one.
+	async fn call(scheme: &str, answer: Option<&'static [u8]>) -> Result<u16, &'static str> {
+		use tokio::io::AsyncReadExt as _;
+		use tokio::io::AsyncWriteExt as _;
+
+		let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = server.local_addr().unwrap();
+		let url = format!("{scheme}://partner.example:{}/hook", address.port());
+		let url = Url::parse(&url).unwrap();
+		let keys = WebhookKeys::single("whsec_test");
+		let event = WebhookEvent {
+			kind: "webhook.test",
+			id: None,
+			attempt: Some(1),
+		};
+		let patience = Duration::from_millis(if answer.is_some() { 5_000 } else { 50 });
+		let answers = async {
+			let (mut call, _) = server.accept().await.unwrap();
+			let _ = call.read(&mut [0; 4096]).await.unwrap();
+			let Some(answer) = answer else {
+				return std::future::pending().await;
+			};
+			call.write_all(answer).await.unwrap();
+		};
+		let response = post_to(address, url, patience, &keys, event, b"{}");
+		tokio::pin!(answers, response);
+		let response = tokio::select! {
+			response = &mut response => response,
+			() = &mut answers => response.await,
+		};
+		response.map(|response| response.status().as_u16())
+	}
+
+	/// A database that doesn't answer can't end a transaction either, and the
+	/// App's next request waits for this one's turn.
+	#[tokio::test]
+	async fn work_that_never_ends_gives_its_turn_back() {
+		let turn = Arc::new(tokio::sync::Mutex::new(()));
+		let held = turn.clone().lock_owned().await;
+		let asked = in_time(Duration::from_millis(20), |_| async move {
+			let _held = held;
+			std::future::pending::<()>().await;
+		});
+		assert!(asked.await.is_err());
+		assert!(turn.try_lock().is_err(), "Postgres gets to end it first");
+		let next = tokio::time::timeout(Duration::from_secs(5), turn.lock());
+		assert!(next.await.is_ok());
+	}
+
+	#[tokio::test]
+	async fn a_call_without_an_answer_says_why() {
+		let ok = b"HTTP/1.1 204 No Content\r\n\r\n";
+		assert_eq!(call("http", Some(ok)).await, Ok(204));
+		assert_eq!(call("http", None).await, Err("timeout"));
+		assert_eq!(call("https", None).await, Err("timeout"));
+		// It hangs up, or says something that isn't HTTP.
+		assert_eq!(call("http", Some(b"")).await, Err("delivery_failed"));
+		assert_eq!(
+			call("http", Some(b"hi\r\n\r\n")).await,
+			Err("delivery_failed")
+		);
+		// It has no certificate, or refuses the handshake.
+		assert_eq!(call("https", Some(ok)).await, Err("tls_failed"));
+		let refusal = b"\x15\x03\x03\x00\x02\x02\x28";
+		assert_eq!(call("https", Some(refusal)).await, Err("tls_failed"));
+
+		let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = closed.local_addr().unwrap();
+		drop(closed);
+		let keys = WebhookKeys::single("whsec_test");
+		let event = WebhookEvent {
+			kind: "webhook.test",
+			id: None,
+			attempt: None,
+		};
+		let url = Url::parse(&format!("https://partner.example:{}/", address.port())).unwrap();
+		let refused = post_to(address, url, CALL_TIMEOUT, &keys, event, b"{}").await;
+		assert_eq!(refused.err(), Some("connection_failed"));
 	}
 
 	#[test]

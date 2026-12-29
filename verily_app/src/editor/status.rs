@@ -2,17 +2,20 @@
 //! be saved: once it's published, the server keeps the details as they are.
 
 use leptoskit::native::{Live, Role};
-use leptoskit::prelude::{
-	Element, Fragment, Get, GetUntracked, RwSignal, Set, View, remember_keyed,
-};
+use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, RwSignal, Set, View};
 use leptoskit::query::QueryClient;
-use leptoskit::rpc::client::query_scope;
+use leptoskit::reactive::{Executor, use_context};
+use leptoskit::rpc::FnError;
+#[cfg(not(test))]
+use leptoskit::rpc::client::call;
 
+#[cfg(test)]
+use self::tests::call;
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
-use crate::model::{DraftFunding, DraftInput, DraftStatus};
-use crate::ops::{GetAction, GetDraft, ListMyActions};
-use crate::state::remember;
+use crate::model::{DraftFunding, DraftInput, DraftSaved, DraftStatus};
+use crate::ops::{GetAction, GetDraft, ListMyActions, SaveAction};
+use crate::state::{Store, is_final, query_scope, remember};
 use crate::theme;
 
 /// The form as it was last saved. Publishing makes that version live, so
@@ -56,25 +59,155 @@ pub(super) fn can_edit(draft: &DraftInput) -> bool {
 			.is_none_or(|schedule| schedule.funding == DraftFunding::Editable)
 }
 
-/// The key of the form `/actions/new` shows. A published action uses its form
-/// up, so the next visit starts a blank one.
-pub(super) fn new_action_key() -> String {
-	let used = remember("editor.new.used", || 0_u32);
-	let form = remember_keyed("editor.new", || {
-		let form = used.get_untracked();
-		let status = remember(&format!("editor.new.{form}.status"), DraftStatus::default);
-		if status.get_untracked().is_draft() {
-			return form;
+/// The key of the form for the creator's own action `id`. A draft stays in the
+/// form it was made in, with everything typed there since it was saved.
+pub(super) fn own_action_key(id: &str) -> String {
+	use_context::<Store>()
+		.and_then(|store| {
+			store.form_holding(id).or_else(|| {
+				// The answer to its first save got lost, or is still on its way.
+				let form = store.form_making(id)?;
+				hold(&store, &form, id.to_owned());
+				Some(form)
+			})
+		})
+		.unwrap_or_else(|| format!("editor.{id}"))
+}
+
+/// The new form `key` holds the draft `id` from here on, with what was typed
+/// since its first save. That made the first version, so it's what the form is
+/// based on.
+fn hold(store: &Store, key: &str, id: String) {
+	store
+		.signal(&format!("{key}.revision"), || None)
+		.set(Some(1_i64));
+	store.signal(&format!("{key}.saved"), || None).set(Some(id));
+}
+
+/// The id that a new form chooses once for the draft it will make. It goes
+/// with the first save every time that's sent, so the server knows a save that
+/// it already stored.
+///
+/// A phone takes a moment to answer. Until it has, or when it can't, the server
+/// chooses the id, and only that save's own answer tells the form which.
+pub(super) fn new_draft_id(key: &str) -> RwSignal<Option<String>> {
+	remember(&format!("{key}.new_id"), || {
+		let id = RwSignal::new(None);
+		Executor::spawn_local(async move {
+			let _ = id.try_set(random_id().await);
+		});
+		id
+	})
+	.get()
+}
+
+async fn random_id() -> Option<String> {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	let id = leptoskit_plugin_crypto::guest::Crypto::new()
+		.ok()?
+		.uuid_v4()
+		.await;
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	let id = leptoskit_plugin_crypto::uuid_v4();
+	Some(id.ok()?.to_string())
+}
+
+/// What a new form sent first, for as long as nobody knows what became of it. The
+/// server may have stored it, or it's still on its way, and other words under the
+/// same id would be refused as soon as it's there. So the form sends exactly that
+/// again until it's answered, and then what it says by now.
+#[derive(Clone, Copy)]
+pub(super) struct FirstSave(RwSignal<Option<SaveAction>>);
+
+impl FirstSave {
+	pub fn new(key: &str) -> Self {
+		Self(remember(&format!("{key}.first_save"), || None))
+	}
+
+	/// Sends `save`, after the first one if that has no answer yet. What the
+	/// server says about the first goes to `keep` at once, so the form has its
+	/// draft even if the second then fails.
+	pub async fn send(
+		self,
+		save: SaveAction,
+		keep: impl Fn(DraftInput, DraftSaved) + Send,
+	) -> Result<DraftSaved, FnError> {
+		// Without an id of its own, the server can't know a first save again.
+		if save.draft.id.is_some() || save.new_id.is_none() {
+			return call(save).await;
 		}
-		used.set(form + 1);
-		form + 1
-	});
-	format!("editor.new.{}", form.get())
+		let first = self.0.get_untracked();
+		if let Some(first) = first.filter(|first| first.draft != save.draft) {
+			match self.send_first(first.clone()).await {
+				Ok(saved) => {
+					let draft = DraftInput {
+						id: Some(saved.id.clone()),
+						revision: Some(saved.revision),
+						..save.draft
+					};
+					keep(first.draft, saved);
+					let new_id = None;
+					return call(SaveAction { draft, new_id }).await;
+				}
+				Err(error) if is_unanswered(&error) => return Err(error),
+				// Nothing was stored. What was wrong with it can be put right by now.
+				Err(_) => {}
+			}
+		}
+		self.send_first(save).await
+	}
+
+	/// Sends `first`, and remembers it until it's answered.
+	async fn send_first(self, first: SaveAction) -> Result<DraftSaved, FnError> {
+		self.0.set(Some(first.clone()));
+		let answer = call(first).await;
+		// A refusal is an answer, too: the same words would be refused again,
+		// however often they're sent.
+		if !answer.as_ref().is_err_and(is_unanswered) {
+			self.0.set(None);
+		}
+		answer
+	}
+}
+
+/// Whether a failed save leaves open what becomes of it: the answer got lost, or
+/// the server had no time for it.
+fn is_unanswered(error: &FnError) -> bool {
+	match error {
+		FnError::Refused { code, .. } => matches!(code.as_str(), "rate_limited" | "timed_out"),
+		error => !is_final(error),
+	}
+}
+
+/// Whether the app knows that the new form `key` was saved. The answer to its
+/// first save can get lost. The creator's list, or the draft itself, tells then.
+pub(super) fn is_known_saved(store: &Store, client: &QueryClient, key: &str) -> bool {
+	let saved = store.held::<Option<String>>(&format!("{key}.saved"));
+	if saved.flatten().is_some() {
+		return true;
+	}
+	let chosen = store.held::<RwSignal<Option<String>>>(&format!("{key}.new_id"));
+	let Some(id) = chosen.and_then(|id| id.try_get_untracked().flatten()) else {
+		return false;
+	};
+	let draft = GetDraft {
+		action_id: id.clone(),
+	};
+	let stored = client
+		.get_query_data(&query_scope::<ListMyActions>(), &ListMyActions {}.into())
+		.is_some_and(|rows| rows.iter().any(|row| row.id == id))
+		|| client
+			.get_query_data(&query_scope::<GetDraft>(), &draft.into())
+			.is_some();
+	if stored {
+		hold(store, key, id);
+	}
+	stored
 }
 
 /// Reads the action and the creator's list again, here, on the hub, and on its
 /// own page.
-pub(super) fn refresh(client: &QueryClient) {
+pub(crate) fn refresh(client: &QueryClient) {
 	drop(client.invalidate_scope(&query_scope::<GetDraft>()));
 	drop(client.invalidate_scope(&query_scope::<ListMyActions>()));
 	drop(client.invalidate_scope(&query_scope::<GetAction>()));
@@ -122,10 +255,12 @@ pub(super) fn outdated(on_load: impl Fn() + Send + Sync + 'static) -> Element {
 }
 
 /// Asks once before an action goes live, in place of the buttons. A draft that
-/// was funded says whether its reward is still on offer.
+/// was funded says whether its reward is still on offer. `unnamed` says that its
+/// creator has no name yet.
 pub(super) fn confirmation(
 	title: &str,
 	funding: Option<DraftFunding>,
+	unnamed: Option<Element>,
 	busy: bool,
 	on_cancel: impl Fn() + Send + Sync + 'static,
 	on_publish: impl Fn() + Send + Sync + 'static,
@@ -142,6 +277,7 @@ pub(super) fn confirmation(
 			.with(chrome::Title(l10n.editor_publish_confirm_title(title)))
 			.with(reward.map(chrome::Body))
 			.with(chrome::Body(l10n.editor_publish_confirm_body()))
+			.with(unnamed)
 			.with(chrome::Quiet(l10n.dialog_cancel(), on_cancel, busy, 233))
 			.with(chrome::Primary(
 				l10n.editor_publish_confirm(),
@@ -193,61 +329,88 @@ pub(super) fn published(
 pub(super) mod tests {
 	use std::any::Any;
 	use std::cell::RefCell;
+	use std::pin::Pin;
+	use std::time::Duration;
 
-	use leptoskit::native::Role;
-	use leptoskit::query::{MutationScope, RetryPolicy, use_query_client};
+	use leptoskit::native::{NativeEvent, NativeKind, Role};
+	use leptoskit::query::{MutationScope, RetryPolicy, try_sleep, use_query_client};
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
-	use leptoskit::rpc::{FnError, Operation};
+	use leptoskit::rpc::{Error, Operation};
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
-	use crate::model::{DraftSaved, DraftSchedule, ProofKind, ProofRule};
-	use crate::ops::{PublishAction, SaveAction};
-	use crate::partner_test::button;
-	use crate::test_runtime::{install, settle};
-	use crate::wallet::{FUNDING, LinkFault};
-	use crate::{Action, EditAction, Navigation, Route, Shared};
+	use crate::editor::problems::tests::{NO_TIME, PASSED};
+	use crate::editor::schedule::dates::tests::at;
+	use crate::model::{DraftRow, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
+	use crate::ops::{PauseAction, PublishAction};
+	use crate::partner_test::{ButtonState, button};
+	use crate::test_runtime::{advance, install, set_clock, settle};
+	use crate::wallet::{FUNDING, LinkFault, StepFault};
+	use crate::{Action, CopyAction, EditAction, Navigation, Route, Shared};
 
 	pub(in crate::editor) const PUBLISH: &str = "Publish";
 	const PAUSE: &str = "Pause";
 	pub(in crate::editor) const SAVE: &str = "Save draft";
-	const VIEW: &str = "View action";
+	pub(in crate::editor) const VIEW: &str = "View action";
 	const READ_ONLY: &str = "This action has been published, so its details can't change.";
 	const CONFIRM: &str = "Publish “Photograph the river”?";
+	/// The ways out of a draft that can't change any more.
+	const WAYS: [&str; 2] = ["Your reward", "Make a copy"];
 	// Calls can't leave a unit test, so a request that was made ends here.
-	const FAILED: &str = "Part of this action can't be saved yet. Check each step and try again.";
+	const FAILED: &str = "Something went wrong. Try again in a moment.";
+	const INVALID: &str = "Part of this action can't be saved yet. Check each step and try again.";
 
 	thread_local! {
 		static ANSWERS: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
 		static SENT: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
 	}
 
-	/// Sends what the editor sends, unless [`server_answers`] it. Calls can't
+	type Answer<M> =
+		Pin<Box<dyn Future<Output = Result<<M as Operation>::Output, FnError>> + Send>>;
+
+	/// Sends what a page sends, unless [`server_answers`] it. Calls can't
 	/// leave a unit test, so every other one fails.
-	pub(in crate::editor) fn mutation_scope<M>() -> MutationScope<M, M::Output, FnError>
+	pub(in crate::editor) fn call<M>(
+		op: M,
+	) -> impl Future<Output = Result<M::Output, FnError>> + Send
+	where
+		M: Operation + Clone,
+	{
+		SENT.with_borrow_mut(|sent| sent.push(Box::new(op.clone())));
+		let answer = ANSWERS.with_borrow_mut(|answers| {
+			let next = answers.iter().position(|answer| answer.is::<Answer<M>>())?;
+			answers.remove(next).downcast::<Answer<M>>().ok()
+		});
+		async move {
+			match answer {
+				Some(answer) => answer.await,
+				None => leptoskit::rpc::client::call(op).await,
+			}
+		}
+	}
+
+	pub(crate) fn mutation_scope<M>() -> MutationScope<M, M::Output, FnError>
 	where
 		M: Operation + Clone,
 		M::Output: Clone,
 	{
-		MutationScope::new(|op: M| {
-			SENT.with_borrow_mut(|sent| sent.push(Box::new(op.clone())));
-			let answer = ANSWERS.with_borrow_mut(|answers| {
-				let next = answers
-					.iter()
-					.position(|answer| answer.is::<Result<M::Output, FnError>>())?;
-				answers.remove(next).downcast().ok()
-			});
-			async move {
-				match answer {
-					Some(answer) => *answer,
-					None => leptoskit::rpc::client::call(op).await,
-				}
-			}
-		})
+		MutationScope::new(call::<M>)
 	}
 
-	fn server_answers<M: Operation>(answer: Result<M::Output, FnError>) {
+	pub(crate) fn server_answers<M: Operation>(answer: Result<M::Output, FnError>) {
+		answers_with::<M>(Box::pin(std::future::ready(answer)));
+	}
+
+	/// The server takes a second for this one, until [`advance`] lets it pass.
+	fn server_answers_late<M: Operation>(answer: Result<M::Output, FnError>) {
+		answers_with::<M>(Box::pin(async {
+			try_sleep(Duration::from_secs(1)).await.unwrap();
+			answer
+		}));
+	}
+
+	fn answers_with<M: Operation>(answer: Answer<M>) {
 		ANSWERS.with_borrow_mut(|answers| answers.push(Box::new(answer)));
 	}
 
@@ -256,7 +419,7 @@ pub(super) mod tests {
 	}
 
 	/// The last `M` that the editor sent.
-	fn sent<M: Operation + Clone>() -> M {
+	pub(in crate::editor) fn sent<M: Operation + Clone>() -> M {
 		SENT.with_borrow(|sent| {
 			sent.iter()
 				.rev()
@@ -264,6 +427,11 @@ pub(super) mod tests {
 				.cloned()
 		})
 		.expect("a request")
+	}
+
+	/// How often the editor sent an `M`.
+	pub(in crate::editor) fn times_sent<M: Operation>() -> usize {
+		SENT.with_borrow(|sent| sent.iter().filter(|op| op.is::<M>()).count())
 	}
 
 	pub(in crate::editor) fn action(status: DraftStatus) -> DraftInput {
@@ -287,7 +455,7 @@ pub(super) mod tests {
 
 	pub(in crate::editor) struct Screen {
 		pub ui: WidgetTester,
-		navigation: Navigation,
+		pub navigation: Navigation,
 		pub owner: Owner,
 	}
 
@@ -340,17 +508,75 @@ pub(super) mod tests {
 		}
 
 		pub fn answer(&mut self, draft: DraftInput) {
+			let action_id = draft.id.clone().expect("a stored action");
 			self.owner.with(|| {
 				use_query_client().set_query_data(
 					&query_scope::<GetDraft>(),
-					GetDraft {
-						action_id: "river".into(),
-					}
-					.into(),
+					GetDraft { action_id }.into(),
 					draft,
 				);
 			});
 			self.ui.pump();
+		}
+
+		/// Opens the action `id` the way its creator does, in the list.
+		pub fn open_from_list(&mut self, id: &str, status: DraftStatus) {
+			self.list(id, status);
+			self.navigation.navigate(Route::Create);
+			self.ui.pump();
+			self.press(if status.is_draft() { "Edit" } else { "Details" });
+			let editor = EditAction { action: id.into() };
+			assert_eq!(self.navigation.current(), editor.into());
+		}
+
+		/// The server's answer about the creator's list: only the action `id`.
+		fn list(&mut self, id: &str, status: DraftStatus) {
+			let row = DraftRow {
+				id: id.into(),
+				title: "Photograph the river".into(),
+				rewarded: false,
+				funded: false,
+				has_escrow: false,
+				live: !status.is_draft(),
+				paused: false,
+				availability: None,
+				closed_for_good: false,
+				opens_at_unix: None,
+				uptake: None,
+			};
+			self.owner.with(|| {
+				use_query_client().set_query_data(
+					&query_scope::<ListMyActions>(),
+					ListMyActions {}.into(),
+					vec![row],
+				);
+			});
+			self.ui.pump();
+		}
+
+		/// Starts another action the way its creator does, under Create.
+		pub fn post_an_action(&mut self) {
+			self.navigation.navigate(Route::Create);
+			self.ui.pump();
+			self.press("Post an action");
+		}
+
+		/// Goes back, as the browser's button does.
+		pub fn back(&mut self) {
+			assert!(self.navigation.back());
+			self.ui.pump();
+		}
+
+		/// Publishes the draft on the screen, which has no reward.
+		pub fn publish(&mut self) {
+			server_answers::<PublishAction>(Ok(PublishOutcome {
+				published: true,
+				rewarded: false,
+				funded: false,
+			}));
+			self.press(PUBLISH);
+			self.press("Publish now");
+			self.settle();
 		}
 
 		pub fn press(&mut self, name: &str) {
@@ -358,12 +584,24 @@ pub(super) mod tests {
 			self.ui.pump();
 		}
 
-		fn settle(&mut self) {
+		/// Presses `name` twice before the page redraws.
+		pub fn press_twice(&mut self, name: &str) {
+			let frame = self.ui.find(&button(name)).unwrap().frame;
+			let surface = self.ui.surface();
+			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+			let target = surface.hit_test(x, y).unwrap();
+			for _ in 0..2 {
+				surface.dispatch_event(target, &NativeEvent::Press);
+			}
+			self.ui.pump();
+		}
+
+		pub fn settle(&mut self) {
 			settle();
 			self.ui.pump();
 		}
 
-		fn buttons(&self, names: &[&str]) -> Vec<usize> {
+		pub fn buttons(&self, names: &[&str]) -> Vec<usize> {
 			names
 				.iter()
 				.map(|name| self.ui.find_all(&button(name)).len())
@@ -372,6 +610,41 @@ pub(super) mod tests {
 
 		pub fn shows(&self, text: &str) -> usize {
 			self.ui.find_all(&Finder::text(text)).len()
+		}
+
+		/// The view that scrolls the page, and everything in it that takes the
+		/// focus. A phone and a browser keep each for as long as it's the same.
+		fn parts(&self) -> Vec<impl PartialEq + use<>> {
+			let page = self.ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			let mut parts = Vec::new();
+			while let Some(id) = left.pop() {
+				if matches!(
+					page.kind(id),
+					NativeKind::ScrollView
+						| NativeKind::TextInput
+						| NativeKind::TextArea
+						| NativeKind::Checkbox
+						| NativeKind::Pressable
+				) {
+					parts.push(id);
+				}
+				left.extend(page.children(id));
+			}
+			parts
+		}
+
+		/// What the page was asked to scroll to. A later request has a higher
+		/// number.
+		pub fn scrolls(&self) -> Vec<u64> {
+			let page = self.ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			let mut serials = Vec::new();
+			while let Some(id) = left.pop() {
+				serials.extend(page.props(id).reveal.map(|reveal| reveal.serial));
+				left.extend(page.children(id));
+			}
+			serials
 		}
 	}
 
@@ -403,6 +676,60 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_safety_hold_is_not_repeated_once_the_action_has_moved_on() {
+		let held = "We've hidden this action for safety, so it can't go live. Its page says why.";
+		let refused = || {
+			let mut screen = Screen::editing(action(DraftStatus::Paused));
+			screen.settle();
+			screen.press(PUBLISH);
+			server_answers::<PauseAction>(Err(refused("safetyHold")));
+			screen.press("Publish now");
+			screen.settle();
+			assert_eq!(screen.shows(held), 1);
+			screen
+		};
+		// It was published from the hub, and then paused again.
+		let mut screen = refused();
+		for status in [DraftStatus::Live, DraftStatus::Paused] {
+			screen.later(action(status));
+			assert_eq!(screen.shows(held), 0, "{status:?}");
+		}
+		// The same, while this page was out of sight.
+		let mut screen = refused();
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.navigation.navigate(EditAction {
+			action: "river".into(),
+		});
+		screen.ui.pump();
+		assert_eq!(screen.buttons(&[PUBLISH]), [1]);
+		assert_eq!(screen.shows(held), 0);
+	}
+
+	#[test]
+	fn a_fixed_form_whose_app_is_off_says_what_to_do_about_it() {
+		let off = "The App that confirms this action is turned off or has no webhook \
+			address. Check it under Your Apps, or post a new action with another App.";
+		let choose = "Choose the App that confirms this.";
+		for (draft, ways) in [
+			// Its money is locked, and the App stays off once it's revoked.
+			(rewarded(DraftFunding::Locked), [1, 1]),
+			// It's above the form of everything that was published.
+			(action(DraftStatus::Paused), [0, 1]),
+		] {
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			screen.press(PUBLISH);
+			server_answers::<PublishAction>(Err(refused("appUnavailable")));
+			server_answers::<PauseAction>(Err(refused("appUnavailable")));
+			screen.press("Publish now");
+			screen.settle();
+			assert_eq!([screen.shows(off), screen.shows(choose)], [1, 0]);
+			assert_eq!(screen.buttons(&WAYS), ways);
+		}
+	}
+
+	#[test]
 	fn a_finished_action_can_only_be_seen() {
 		let screen = Screen::editing(action(DraftStatus::Completed));
 		assert_eq!(screen.buttons(&[SAVE, PUBLISH, PAUSE, VIEW]), [0, 0, 0, 1]);
@@ -418,7 +745,7 @@ pub(super) mod tests {
 			l10n.editor_description_label(),
 			l10n.editor_place_pin(),
 			l10n.editor_proof_title_label(),
-			l10n.editor_opens_label(),
+			l10n.editor_max_completions_label(),
 			l10n.editor_reward_amount_label(),
 		];
 		let mut draft = Screen::editing(action(DraftStatus::Draft));
@@ -474,6 +801,738 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_second_press_before_the_page_redraws_sends_nothing() {
+		let open = |status| {
+			let mut screen = Screen::editing(action(status));
+			screen.settle();
+			screen
+		};
+		let mut screen = open(DraftStatus::Draft);
+		screen.press_twice(SAVE);
+		screen.settle();
+		let saves = times_sent::<SaveAction>();
+		screen.press(PUBLISH);
+		screen.press_twice("Publish now");
+		screen.settle();
+		let publishes = times_sent::<PublishAction>();
+
+		let mut screen = open(DraftStatus::Live);
+		screen.press_twice(PAUSE);
+		screen.settle();
+		assert!(sent::<PauseAction>().paused);
+		let pauses = times_sent::<PauseAction>();
+
+		let mut screen = open(DraftStatus::Paused);
+		screen.press(PUBLISH);
+		screen.press_twice("Publish now");
+		screen.settle();
+		assert!(!sent::<PauseAction>().paused);
+		let resumes = times_sent::<PauseAction>() - pauses;
+		assert_eq!([saves, publishes, pauses, resumes], [1; 4]);
+
+		// Once it's answered, the next press counts.
+		let mut screen = open(DraftStatus::Draft);
+		screen.press_twice(SAVE);
+		screen.settle();
+		assert_eq!(times_sent::<SaveAction>(), saves + 1);
+	}
+
+	/// The answer got lost, or the server broke down. Nobody knows then
+	/// whether it did what was asked, and nothing is wrong with the form.
+	#[test]
+	fn only_a_refused_form_is_told_to_check_its_steps() {
+		let invalid = FnError::Invalid("invalidRequest".into());
+		for (error, says) in [
+			(FnError::Network("offline".into()), FAILED),
+			(FnError::Decode("cut off".into()), FAILED),
+			(refused("something went wrong; try again"), FAILED),
+			(invalid, INVALID),
+		] {
+			let only = |screen: &Screen| {
+				let shown = [FAILED, INVALID].map(|words| screen.shows(words));
+				assert_eq!(
+					shown,
+					[FAILED, INVALID].map(|words| usize::from(words == says))
+				);
+			};
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			server_answers::<SaveAction>(Err(error.clone()));
+			screen.press(SAVE);
+			screen.settle();
+			only(&screen);
+
+			server_answers::<PublishAction>(Err(error.clone()));
+			screen.press(PUBLISH);
+			screen.press("Publish now");
+			screen.settle();
+			only(&screen);
+
+			let mut screen = Screen::editing(action(DraftStatus::Live));
+			screen.settle();
+			server_answers::<PauseAction>(Err(error));
+			screen.press(PAUSE);
+			screen.settle();
+			only(&screen);
+		}
+	}
+
+	/// Fills in the blank form at `/actions/new`, with a reward.
+	fn fill(screen: &mut Screen) {
+		let l10n = L10n::new(&[]);
+		screen.settle();
+		for (label, text) in [
+			(l10n.editor_title_label(), "Photograph the river"),
+			(l10n.editor_place_pin(), "Westminster Bridge"),
+			(
+				l10n.editor_verifier_prompt_label(),
+				"Show the water and one bank.",
+			),
+			(l10n.editor_reward_amount_label(), "1.25"),
+		] {
+			let field = Finder::aria_role(Role::TextBox, label);
+			screen.ui.enter_text(&field, text).unwrap();
+			screen.ui.pump();
+		}
+	}
+
+	fn new_form() -> Screen {
+		let mut screen = Screen::open(Route::NewAction);
+		fill(&mut screen);
+		screen
+	}
+
+	fn lose_the_answer(screen: &mut Screen) -> SaveAction {
+		server_answers::<SaveAction>(Err(FnError::Network("offline".into())));
+		screen.press(SAVE);
+		screen.settle();
+		sent()
+	}
+
+	#[test]
+	fn a_first_save_is_sent_again_under_the_same_id() {
+		let mut screen = new_form();
+		let first = lose_the_answer(&mut screen);
+		let id = first.new_id.expect("an id for the draft");
+		assert_eq!((first.draft.id, id.len()), (None, 36));
+
+		// Neither typing nor a look at another page makes it another form.
+		screen.type_title("Film the river");
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.navigation.navigate(Route::NewAction);
+		screen.ui.pump();
+		screen.settle();
+		assert_eq!(screen.title(), "Film the river");
+		let again = lose_the_answer(&mut screen);
+		assert_eq!((again.draft.id, again.new_id), (None, Some(id.clone())));
+
+		// The answer that arrives in the end counts like any first one, and
+		// without a change there is nothing to send after it.
+		screen.type_title("Photograph the river");
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 1,
+		}));
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(times_sent::<SaveAction>(), 3);
+		assert_eq!(sent::<SaveAction>().new_id, Some(id));
+		assert_eq!([screen.shows("Draft saved."), screen.shows(FAILED)], [1, 0]);
+		let wallet = fund(&mut screen);
+		wallet(Err(StepFault::Unsent(LinkFault::Unsupported)));
+		screen.ui.pump();
+		screen.later(rewarded(DraftFunding::Locked));
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		let publish = sent::<PublishAction>();
+		assert_eq!((publish.action_id.as_str(), publish.revision), ("river", 1));
+	}
+
+	/// The title of a save, the draft it names, and whether it's a first one, with
+	/// an id of its own.
+	type Sent = (String, Option<(String, i64)>, bool);
+
+	/// Every save so far.
+	fn saves() -> Vec<Sent> {
+		SENT.with_borrow(|sent| {
+			let saves = sent.iter().filter_map(|op| op.downcast_ref::<SaveAction>());
+			saves
+				.map(|SaveAction { draft, new_id }| {
+					let stored = draft.id.clone().zip(draft.revision);
+					(draft.title.clone(), stored, new_id.is_some())
+				})
+				.collect()
+		})
+	}
+
+	fn first(title: &str) -> Sent {
+		(title.into(), None, true)
+	}
+
+	fn edit(title: &str, revision: i64) -> Sent {
+		(title.into(), Some(("river".into(), revision)), false)
+	}
+
+	const PHOTO: &str = "Photograph the river";
+	const FILM: &str = "Film the river";
+
+	/// The first one may be stored, or still be on its way. Only its own answer
+	/// says which version the new words replace.
+	#[test]
+	fn what_was_typed_since_a_lost_first_save_goes_out_right_after_it() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen);
+		screen.type_title(FILM);
+		save(&mut screen, 1);
+		server_answers_late::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		}));
+		screen.settle();
+		assert_eq!(saves(), [first(PHOTO), first(PHOTO), edit(FILM, 1)]);
+		SENT.with_borrow(|sent| {
+			let again = sent[1].downcast_ref::<SaveAction>().unwrap();
+			assert_eq!((&again.draft, &again.new_id), (&lost.draft, &lost.new_id));
+		});
+		// It was one press, so there's one answer.
+		screen.ui.pump();
+		let saver = |screen: &Screen| ButtonState::of(&screen.ui.find(&button(SAVE)).unwrap());
+		assert_eq!(saver(&screen), ButtonState::BUSY);
+		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [0, 0]);
+
+		advance(Duration::from_secs(1));
+		screen.ui.pump();
+		assert_eq!(saver(&screen), ButtonState::Ready);
+		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [1, 0]);
+		assert_eq!(screen.navigation.current(), river_editor());
+
+		// The page began to read the draft before the new words were stored. What
+		// it read arrives last, and is older than what the form knows.
+		screen.later(action(DraftStatus::Draft));
+		assert_eq!(screen.title(), FILM);
+		assert_eq!([screen.shows(SAVED), screen.shows(NEWER)], [1, 0]);
+		screen.type_title(PHOTO);
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(saves()[3..], [edit(PHOTO, 2)]);
+
+		// Nor does it stand in for the version that somebody asks for later.
+		screen.type_title(FILM);
+		server_answers::<SaveAction>(Err(refused("revisionConflict")));
+		screen.press(SAVE);
+		screen.settle();
+		screen.press(LOAD);
+		assert_eq!(screen.shows("Opening your action…"), 1);
+		assert_eq!(screen.buttons(&[SAVE]), [0]);
+	}
+
+	/// Whether the second save failed or only its answer got lost: the server
+	/// knows a save again that it stored.
+	#[test]
+	fn a_save_that_fails_after_the_first_one_was_answered_leaves_a_draft() {
+		for (error, says) in [
+			(FnError::Network("offline".into()), FAILED),
+			(refused("something went wrong; try again"), FAILED),
+			(FnError::Invalid("invalidRequest".into()), INVALID),
+		] {
+			let mut screen = new_form();
+			lose_the_answer(&mut screen);
+			screen.type_title(FILM);
+			save(&mut screen, 1);
+			server_answers::<SaveAction>(Err(error));
+			screen.settle();
+			assert_eq!([screen.shows(SAVED), screen.shows(says)], [0, 1]);
+			assert_eq!(screen.navigation.current(), river_editor());
+			screen.ui.pump();
+			assert_eq!(screen.title(), FILM);
+
+			let before = saves().len();
+			save(&mut screen, 2);
+			screen.settle();
+			assert_eq!(saves()[before..], [edit(FILM, 1)]);
+			assert_eq!(screen.shows(SAVED), 1);
+		}
+	}
+
+	/// What the server says when it won't store a first save, and what the page
+	/// says then.
+	fn refusals() -> [(FnError, &'static str); 3] {
+		let too_large = Error::Refused {
+			code: "too_large".into(),
+			message: "send at most 1048576 bytes of arguments".into(),
+			status: 413,
+		};
+		[
+			(FnError::Invalid("invalidRequest".into()), INVALID),
+			(
+				refused("rewardsUnavailable"),
+				L10n::new(&[]).funding_unavailable(),
+			),
+			(too_large.into(), FAILED),
+		]
+	}
+
+	/// Nothing was stored, and why it was refused is no news once the form says
+	/// something else. So that goes out in the same press, as the first save.
+	#[test]
+	fn a_refused_first_save_makes_way_for_what_the_form_says_now() {
+		for (error, says) in refusals() {
+			let mut screen = new_form();
+			let lost = lose_the_answer(&mut screen).new_id;
+			screen.type_title(FILM);
+			let before = saves().len();
+			server_answers::<SaveAction>(Err(error));
+			save(&mut screen, 1);
+			screen.settle();
+			assert_eq!(saves()[before..], [first(PHOTO), first(FILM)]);
+			assert_eq!(sent::<SaveAction>().new_id, lost);
+			assert_eq!([screen.shows(SAVED), screen.shows(says)], [1, 0]);
+		}
+	}
+
+	/// They're the ones that are sent again, too, and not the refused ones.
+	#[test]
+	fn after_a_refused_first_save_only_the_new_words_are_answered_for() {
+		let mut screen = new_form();
+		lose_the_answer(&mut screen);
+		screen.type_title(FILM);
+		server_answers::<SaveAction>(Err(refused("poolEnded")));
+		server_answers::<SaveAction>(Err(FnError::Network("offline".into())));
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(saves()[1..], [first(PHOTO), first(FILM)]);
+		let ended = L10n::new(&[]).editor_reward_ended_unpublished();
+		assert_eq!([screen.shows(ended), screen.shows(FAILED)], [0, 1]);
+
+		screen.type_title(PHOTO);
+		save(&mut screen, 1);
+		save_answered(2);
+		screen.settle();
+		assert_eq!(saves()[3..], [first(FILM), edit(PHOTO, 1)]);
+	}
+
+	/// The same words would be refused for ever.
+	#[test]
+	fn a_refused_first_save_is_not_sent_again() {
+		for (error, says) in refusals() {
+			let mut screen = new_form();
+			lose_the_answer(&mut screen);
+			let before = saves().len();
+			server_answers::<SaveAction>(Err(error));
+			screen.press(SAVE);
+			screen.settle();
+			assert_eq!(saves()[before..], [first(PHOTO)]);
+			assert_eq!([screen.shows(SAVED), screen.shows(says)], [0, 1]);
+
+			screen.type_title(FILM);
+			save(&mut screen, 1);
+			screen.settle();
+			assert_eq!(saves()[before + 1..], [first(FILM)]);
+			assert_eq!(screen.shows(SAVED), 1);
+		}
+	}
+
+	/// None of these says anything about the words that were sent.
+	#[test]
+	fn a_first_save_that_the_server_had_no_time_for_is_sent_again() {
+		for error in [
+			FnError::Network("offline".into()),
+			FnError::Decode("cut off".into()),
+			FnError::Other("the server answered HTTP 502".into()),
+			Error::Contended.into(),
+			Error::server("something went wrong; try again").into(),
+			Error::retry("backendUnavailable").into(),
+			Error::rate_limited(Duration::from_secs(30)).into(),
+			Error::Refused {
+				code: "timed_out".into(),
+				message: "the call took longer than its 30s and was stopped".into(),
+				status: 504,
+			}
+			.into(),
+		] {
+			let mut screen = new_form();
+			let before = saves().len();
+			server_answers::<SaveAction>(Err(error));
+			screen.press(SAVE);
+			screen.settle();
+			screen.type_title(FILM);
+			save(&mut screen, 1);
+			save_answered(2);
+			screen.settle();
+			assert_eq!(
+				saves()[before..],
+				[first(PHOTO), first(PHOTO), edit(FILM, 1)]
+			);
+		}
+	}
+
+	/// A phone that couldn't choose an id yet. The server can't know such a save
+	/// again, so sending it twice would make two drafts for certain.
+	#[test]
+	fn a_first_save_without_an_id_says_what_the_form_says() {
+		let mut screen = new_form();
+		screen.owner.with(|| {
+			let id = remember("editor.new.0.new_id", || RwSignal::new(None::<String>));
+			id.get().set(None);
+		});
+		lose_the_answer(&mut screen);
+		screen.type_title(FILM);
+		save(&mut screen, 1);
+		screen.settle();
+		let without = |title: &str| (title.to_owned(), None, false);
+		assert_eq!(saves(), [without(PHOTO), without(FILM)]);
+		assert_eq!(screen.shows(SAVED), 1);
+	}
+
+	#[test]
+	fn a_first_save_that_was_edited_elsewhere_can_load_the_newer_version() {
+		let mut screen = new_form();
+		let id = lose_the_answer(&mut screen).new_id;
+		server_answers::<SaveAction>(Err(refused("revisionConflict")));
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(screen.shows(CHANGED), 1);
+		assert_eq!(screen.title(), "Photograph the river");
+
+		screen.press(LOAD);
+		assert_eq!(screen.shows("Opening your action…"), 1);
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<GetDraft>(),
+				GetDraft {
+					action_id: id.clone().expect("an id for the draft"),
+				}
+				.into(),
+				DraftInput {
+					id: id.clone(),
+					..elsewhere(DraftStatus::Draft)
+				},
+			);
+		});
+		screen.ui.pump();
+		assert_eq!(screen.title(), "Photograph the river at noon");
+		assert_eq!(screen.shows(CHANGED), 0);
+		screen.type_title("Film the river at noon");
+		screen.press(SAVE);
+		screen.settle();
+		let next = sent::<SaveAction>().draft;
+		assert_eq!((next.id, next.revision), (id, Some(2)));
+	}
+
+	#[test]
+	fn every_blank_form_has_an_id_of_its_own() {
+		let mut screen = new_form();
+		let first = lose_the_answer(&mut screen).new_id;
+		save(&mut screen, 1);
+		screen.settle();
+		screen.post_an_action();
+		fill(&mut screen);
+		let second = lose_the_answer(&mut screen).new_id;
+		assert!(first.is_some() && second.is_some());
+		assert_ne!(first, second);
+
+		// An action that is there already keeps the id it has.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		let edit = lose_the_answer(&mut screen);
+		assert_eq!(
+			(edit.draft.id.as_deref(), edit.new_id),
+			(Some("river"), None)
+		);
+	}
+
+	#[test]
+	fn a_new_draft_opened_from_the_list_has_what_was_typed_since_it_was_saved() {
+		let l10n = L10n::new(&[]);
+		let starters = [l10n.editor_prompt_label(), l10n.editor_templates_heading()];
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.settle();
+		screen.later(rewarded(DraftFunding::Editable));
+		screen.type_title("Film the river");
+
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!([screen.shows("Edit action"), screen.shows(SAVED)], [1, 0]);
+		assert_eq!(screen.buttons(&starters), [0, 0]);
+		save(&mut screen, 2);
+		screen.settle();
+		let edit = sent::<SaveAction>();
+		assert_eq!(edit.draft.title, "Film the river");
+		assert_eq!(
+			(edit.draft.id.as_deref(), edit.draft.revision, edit.new_id),
+			(Some("river"), Some(1), None)
+		);
+		assert_eq!(screen.shows(SAVED), 1);
+	}
+
+	#[test]
+	fn a_new_draft_published_from_the_list_uses_its_form_up() {
+		let mut screen = new_form();
+		let amount = L10n::new(&[]).editor_reward_amount_label();
+		let amount = Finder::aria_role(Role::TextBox, amount);
+		screen.ui.enter_text(&amount, "").unwrap();
+		save(&mut screen, 1);
+		screen.settle();
+		screen.later(action(DraftStatus::Draft));
+		screen.open_from_list("river", DraftStatus::Draft);
+		screen.publish();
+		assert_eq!(screen.shows("Photograph the river is live."), 1);
+
+		screen.post_an_action();
+		assert_eq!(screen.title(), "");
+		assert_eq!(screen.buttons(&[SAVE, VIEW]), [1, 0]);
+	}
+
+	/// The list can know a draft before the form that made it does.
+	#[test]
+	fn a_first_save_answered_late_leaves_the_open_draft_alone() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.answer(rewarded(DraftFunding::Editable));
+		screen.open_from_list("river", DraftStatus::Draft);
+		screen.type_title("Film the river");
+		screen.settle();
+		assert_eq!(screen.title(), "Film the river");
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+	}
+
+	fn river_editor() -> Route {
+		EditAction {
+			action: "river".into(),
+		}
+		.into()
+	}
+
+	#[test]
+	fn the_next_action_starts_blank_and_leaves_the_saved_one_alone() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.settle();
+		let first = sent::<SaveAction>();
+		screen.answer(rewarded(DraftFunding::Editable));
+		screen.type_title("Film the river");
+
+		screen.post_an_action();
+		assert_eq!(screen.navigation.current(), Route::NewAction);
+		assert_eq!(screen.title(), "");
+		let headings = ["New action", "Edit action", SAVED];
+		assert_eq!(headings.map(|text| screen.shows(text)), [1, 0, 0]);
+		fill(&mut screen);
+		screen.type_title("Paint the bridge");
+		save_as(&mut screen, "bridge", 1);
+		screen.settle();
+		let second = sent::<SaveAction>();
+		assert_eq!(second.draft.title, "Paint the bridge");
+		assert_eq!((second.draft.id, second.draft.revision), (None, None));
+		assert!(first.new_id.is_some() && second.new_id.is_some());
+		assert_ne!(first.new_id, second.new_id);
+
+		// The first one still has what was typed since it was saved.
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+		save(&mut screen, 2);
+		screen.settle();
+		let edit = sent::<SaveAction>().draft;
+		assert_eq!(
+			(edit.id.as_deref(), edit.revision),
+			(Some("river"), Some(1))
+		);
+	}
+
+	#[test]
+	fn an_action_that_was_never_saved_is_still_there_at_the_next_press() {
+		let mut screen = new_form();
+		screen.type_title("Film the river");
+		screen.post_an_action();
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!(screen.navigation.current(), Route::NewAction);
+	}
+
+	/// The first save takes the page to the draft's own address. Nothing on it
+	/// moves: it stays scrolled, and the field somebody types in keeps the focus.
+	#[test]
+	fn a_first_save_gives_the_page_the_address_of_its_draft() {
+		let mut screen = new_form();
+		let l10n = L10n::new(&[]);
+		let starters = [l10n.editor_prompt_label(), l10n.editor_templates_heading()];
+		let before = screen.parts();
+		save(&mut screen, 1);
+		screen.settle();
+		assert_eq!(screen.navigation.current(), river_editor());
+		screen.ui.pump();
+		assert_eq!([screen.shows("Edit action"), screen.shows(SAVED)], [1, 1]);
+		assert_eq!(screen.buttons(&starters), [1, 1]);
+		let after = screen.parts();
+		assert!(before.iter().all(|part| after.contains(part)));
+
+		// A reload knows only the address.
+		let mut reloaded = Screen::open(screen.navigation.current());
+		reloaded.answer(rewarded(DraftFunding::Editable));
+		assert_eq!(reloaded.title(), "Photograph the river");
+		assert_eq!(reloaded.buttons(&starters), [0, 0]);
+
+		// Going back finds it too, and never the form it was made in.
+		screen.navigation.navigate(river_page());
+		screen.ui.pump();
+		screen.back();
+		assert_eq!(screen.title(), "Photograph the river");
+		screen.back();
+		assert_eq!(screen.navigation.current(), Route::Create);
+	}
+
+	#[test]
+	fn what_is_typed_while_the_first_save_is_on_its_way_stays() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		// The button that was pressed keeps the focus meanwhile.
+		let waiting = ButtonState::of(&screen.ui.find(&button(SAVE)).unwrap());
+		assert_eq!(waiting, ButtonState::BUSY);
+		screen.type_title("Film the river");
+		screen.settle();
+		screen.ui.pump();
+		assert_eq!(screen.navigation.current(), river_editor());
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!(screen.shows(SAVED), 0);
+	}
+
+	/// Until the answer is there, nobody knows that it was saved.
+	#[test]
+	fn an_action_that_is_not_known_to_be_saved_is_still_there_at_the_next_press() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.post_an_action();
+		assert_eq!(screen.title(), "Photograph the river");
+		screen.settle();
+		screen.ui.pump();
+		assert_eq!(screen.navigation.current(), river_editor());
+		assert_eq!([screen.shows("Edit action"), screen.shows(SAVED)], [1, 1]);
+
+		// The answer got lost, so it's sent again, and leads to the same draft.
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen);
+		assert_eq!(screen.navigation.current(), Route::NewAction);
+		screen.post_an_action();
+		assert_eq!(screen.title(), "Photograph the river");
+		save(&mut screen, 1);
+		screen.settle();
+		assert_eq!(sent::<SaveAction>().new_id, lost.new_id);
+		assert_eq!(screen.navigation.current(), river_editor());
+	}
+
+	/// The next action needs an id of its own: the server takes a save with the same
+	/// one as another try of the first, and refuses what it says.
+	#[test]
+	fn a_draft_whose_answer_got_lost_is_left_alone_once_the_app_knows_it() {
+		type Tell = fn(&mut Screen, &str);
+		let listed: Tell = |screen, id| screen.list(id, DraftStatus::Draft);
+		let read: Tell = |screen, id| {
+			screen.answer(DraftInput {
+				id: Some(id.into()),
+				..action(DraftStatus::Draft)
+			});
+		};
+		for tell in [listed, read] {
+			let mut screen = new_form();
+			let lost = lose_the_answer(&mut screen).new_id.unwrap();
+			screen.type_title("Film the river");
+			tell(&mut screen, &lost);
+
+			screen.post_an_action();
+			assert_eq!(screen.navigation.current(), Route::NewAction);
+			assert_eq!(screen.title(), "");
+			fill(&mut screen);
+			screen.type_title("Paint the bridge");
+			save_as(&mut screen, "bridge", 1);
+			screen.settle();
+			let next = sent::<SaveAction>();
+			assert_eq!(next.draft.id, None);
+			assert_ne!(next.new_id.unwrap(), lost);
+
+			// What was typed after the save is still there, on top of what it stored.
+			screen.open_from_list(&lost, DraftStatus::Draft);
+			assert_eq!(screen.title(), "Film the river");
+			screen.answer(DraftInput {
+				id: Some(lost.clone()),
+				..action(DraftStatus::Draft)
+			});
+			assert_eq!(screen.title(), "Film the river");
+			save_as(&mut screen, &lost, 2);
+			screen.settle();
+			let edit = sent::<SaveAction>();
+			assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
+			assert_eq!((edit.new_id, screen.shows(SAVED)), (None, 1));
+		}
+	}
+
+	/// What was typed since is only in the form that made it. "Post an action"
+	/// starts a blank one from then on, so nothing else would lead back there.
+	#[test]
+	fn a_draft_whose_answer_got_lost_opens_with_what_was_typed_since() {
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen).new_id.unwrap();
+		screen.type_title("Film the river");
+		let stored = DraftInput {
+			id: Some(lost.clone()),
+			..action(DraftStatus::Draft)
+		};
+		screen.open_from_list(&lost, DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+		screen.answer(stored);
+		assert_eq!(screen.title(), "Film the river");
+		// It's a stored draft, so it can go live once this is saved.
+		screen.press(PUBLISH);
+		let save_first = L10n::new(&[]).editor_save_before_publishing();
+		assert_eq!(screen.shows(save_first), 1);
+
+		screen.post_an_action();
+		assert_eq!(screen.title(), "");
+		screen.open_from_list(&lost, DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+		save_as(&mut screen, &lost, 2);
+		screen.settle();
+		let edit = sent::<SaveAction>();
+		assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
+		assert_eq!((edit.new_id, screen.shows(SAVED)), (None, 1));
+	}
+
+	#[test]
+	fn a_first_save_answered_on_another_page_only_changes_where_back_leads() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.settle();
+		assert_eq!(screen.navigation.current(), Route::Create);
+
+		screen.back();
+		assert_eq!(screen.title(), "Photograph the river");
+		assert_eq!(screen.navigation.current(), river_editor());
+	}
+
+	/// The draft was opened from the list before its first save was answered, so
+	/// two forms hold it. Its own address would show the other one.
+	#[test]
+	fn a_first_save_answered_late_keeps_what_was_typed_since_on_the_page() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.answer(rewarded(DraftFunding::Editable));
+		screen.open_from_list("river", DraftStatus::Draft);
+		screen.back();
+		screen.back();
+		screen.type_title("Film the river");
+		screen.settle();
+		screen.ui.pump();
+		assert_eq!(screen.title(), "Film the river");
+		screen.post_an_action();
+		assert_eq!(screen.title(), "");
+	}
+
+	#[test]
 	fn unsaved_edits_are_saved_before_they_can_be_published() {
 		let l10n = L10n::new(&[]);
 		let mut screen = Screen::editing(action(DraftStatus::Draft));
@@ -492,7 +1551,7 @@ pub(super) mod tests {
 		assert_eq!(screen.shows(l10n.editor_save_before_publishing()), 0);
 	}
 
-	fn rewarded(funding: DraftFunding) -> DraftInput {
+	pub(in crate::editor) fn rewarded(funding: DraftFunding) -> DraftInput {
 		DraftInput {
 			reward_amount: "1.25".into(),
 			schedule: Some(DraftSchedule {
@@ -518,14 +1577,16 @@ pub(super) mod tests {
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(l10n.editor_save_before_publishing()), 1);
 		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
-	}
 
-	#[test]
-	fn a_reward_awaiting_funding_is_funded_before_publishing_asks() {
-		let mut screen = Screen::editing(rewarded(DraftFunding::AwaitingFunding));
+		// Without a reward there is nothing to fund.
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
 		screen.press(PUBLISH);
-		assert_eq!(screen.shows(L10n::new(&[]).editor_fund_first()), 1);
-		assert_eq!(screen.shows(CONFIRM), 0);
+		screen.type_title("Film the river");
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 1);
+		let amount = Finder::aria_role(Role::TextBox, l10n.editor_reward_amount_label());
+		screen.ui.enter_text(&amount, "").unwrap();
+		screen.ui.pump();
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
 	}
 
 	#[test]
@@ -534,6 +1595,20 @@ pub(super) mod tests {
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(CONFIRM), 1);
 		assert_eq!(screen.shows(L10n::new(&[]).editor_fund_first()), 0);
+	}
+
+	#[test]
+	fn publishing_stands_out_once_there_is_nothing_left_to_save() {
+		let fills = |funding| {
+			let screen = Screen::editing(rewarded(funding));
+			[SAVE, PUBLISH].map(|name| screen.ui.find(&button(name)).unwrap().props.background)
+		};
+		let [main, quiet] = fills(DraftFunding::Editable);
+		assert_ne!(main, quiet);
+		assert_eq!(fills(DraftFunding::AwaitingFunding), [main, quiet]);
+		for funding in [DraftFunding::Locked, DraftFunding::Ended] {
+			assert_eq!(fills(funding), [quiet, main], "{funding:?}");
+		}
 	}
 
 	const WITH: &str = "It goes live with its reward.";
@@ -575,6 +1650,8 @@ pub(super) mod tests {
 		screen.settle();
 		let ended = "The reward ended before this went live, so it wasn't published. You can still publish it without a reward.";
 		assert_eq!(screen.shows(ended), 1);
+		// It can still go live, so there's nothing to do elsewhere.
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
 		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
 		assert!(asked_again(&screen));
 
@@ -588,8 +1665,164 @@ pub(super) mod tests {
 		assert_eq!([screen.shows(WITH), screen.shows(WITHOUT)], [0, 1]);
 	}
 
+	/// Only a reward that was funded before the form checked this. Its dates are
+	/// fixed, so the page can't ask for others.
+	#[test]
+	fn a_funded_reward_that_nobody_can_earn_is_ended_before_the_action_goes_live() {
+		let mut screen = Screen::editing(rewarded(DraftFunding::Locked));
+		screen.settle();
+		screen.press(PUBLISH);
+		server_answers::<PublishAction>(Err(refused("rewardEndsBeforeOpening")));
+		screen.press("Publish now");
+		screen.settle();
+		let unpublished = "This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one.";
+		assert_eq!(screen.shows(unpublished), 1);
+		assert_eq!(screen.shows(NO_TIME), 0);
+		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
+		// It says how this one can still go live, so it offers no other.
+		assert_eq!(screen.buttons(&WAYS), [1, 0]);
+		screen.press("Your reward");
+		assert_eq!(screen.navigation.current(), river_page());
+
+		assert!(screen.navigation.back());
+		screen.ui.pump();
+		screen.later(rewarded(DraftFunding::Ended));
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
+		screen.press(PUBLISH);
+		assert_eq!([screen.shows(WITH), screen.shows(WITHOUT)], [0, 1]);
+	}
+
+	/// Where the card with the reward's money is.
+	fn river_page() -> Route {
+		Action {
+			action: "river".into(),
+		}
+		.into()
+	}
+
+	/// It closed after it was funded, and that date is fixed as well. Ending the
+	/// reward can't open the action again, so the page asks for another one.
+	#[test]
+	fn a_funded_reward_whose_action_has_closed_is_ended_and_posted_anew() {
+		let mut screen = Screen::editing(rewarded(DraftFunding::Locked));
+		publish_too_late(&mut screen);
+		let unpublished = "This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.";
+		assert_eq!(screen.shows(unpublished), 1);
+		assert_eq!(screen.shows(PASSED), 0);
+		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
+		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+
+		// They belong to that answer, and not to the next question.
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(CONFIRM), 1);
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
+	}
+
+	/// Publishes the funded draft on the screen once it has closed.
+	fn publish_too_late(screen: &mut Screen) {
+		screen.settle();
+		screen.press(PUBLISH);
+		server_answers::<PublishAction>(Err(refused("rewardAfterClosing")));
+		screen.press("Publish now");
+		screen.settle();
+	}
+
+	/// The buttons come between what the page says and the ones it's about.
+	#[test]
+	fn a_draft_that_closed_for_good_leads_to_its_reward_and_to_a_copy() {
+		let copy = CopyAction {
+			action: "river".into(),
+		};
+		for (name, leads) in WAYS.into_iter().zip([river_page(), copy.into()]) {
+			let mut screen = Screen::editing(rewarded(DraftFunding::Locked));
+			publish_too_late(&mut screen);
+			for width in [320.0, 390.0, 1200.0] {
+				screen.ui.resize(width, 6000.0).unwrap();
+				screen.ui.pump();
+				let way = screen.ui.find(&button(name)).unwrap().frame;
+				let publish = screen.ui.find(&button(PUBLISH)).unwrap().frame;
+				assert!(way.height >= 44.0 && way.x + way.width <= width - 16.0);
+				assert!(way.y + way.height <= publish.y, "{name}: {way:?}");
+			}
+			screen.press(name);
+			assert_eq!(screen.navigation.current(), leads);
+		}
+	}
+
+	/// The same draft once its reward has ended, whether its creator did that or
+	/// its payouts ended when it closed.
+	#[test]
+	fn a_closed_draft_whose_reward_has_ended_is_posted_anew_too() {
+		const OVER: &str = "This wasn't published, because its closing date has passed and nobody could do it. Take back any money that's still in escrow, then post a new action with a later date.";
+		const CLOSES: &str = "2026-12-26T21:00:00+00:00";
+		let draft = |funding| {
+			let mut draft = rewarded(funding);
+			let terms = draft.schedule.as_mut().unwrap();
+			terms.closes_at = Some(CLOSES.into());
+			terms.expires_at = Some(CLOSES.into());
+			draft
+		};
+		let clock = |minutes: i64| set_clock(at(CLOSES).timestamp_millis() + minutes * 60_000);
+		let publish = |funding, minutes| {
+			clock(minutes);
+			let mut screen = Screen::editing(draft(funding));
+			screen.settle();
+			screen.press(PUBLISH);
+			screen
+		};
+
+		// Until it closes, people can still do it without a reward.
+		let mut screen = publish(DraftFunding::Ended, -1);
+		assert_eq!([screen.shows(WITHOUT), screen.shows(OVER)], [1, 0]);
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
+		assert!(screen.scrolls().is_empty());
+		// It can close before she answers, and the server would still publish it.
+		clock(0);
+		screen.press("Publish now");
+		screen.settle();
+		assert_eq!([screen.shows(CONFIRM), screen.shows(OVER)], [0, 1]);
+		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+		assert_eq!(times_sent::<PublishAction>(), 0);
+
+		// The buttons take the place of the one she pressed, at the page's end.
+		let screen = publish(DraftFunding::Ended, 0);
+		assert_eq!([screen.shows(CONFIRM), screen.shows(OVER)], [0, 1]);
+		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+		assert_eq!(screen.scrolls().len(), 1);
+		assert_eq!(times_sent::<PublishAction>(), 0);
+
+		// The page asked before both dates passed, and she answers after that.
+		let mut screen = publish(DraftFunding::Locked, -1);
+		assert_eq!(screen.shows(WITH), 1);
+		clock(0);
+		server_answers::<PublishAction>(Err(refused("poolEnded")));
+		screen.press("Publish now");
+		screen.settle();
+		screen.later(draft(DraftFunding::Ended));
+		assert_eq!([screen.shows(CONFIRM), screen.shows(OVER)], [0, 1]);
+		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+	}
+
+	#[test]
+	fn coming_back_from_the_reward_of_a_new_action_finds_that_action() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.settle();
+		screen.later(rewarded(DraftFunding::Locked));
+		publish_too_late(&mut screen);
+		screen.press("Your reward");
+		assert_eq!(screen.navigation.current(), river_page());
+		assert!(screen.navigation.back());
+		let own = EditAction {
+			action: "river".into(),
+		};
+		assert_eq!(screen.navigation.current(), own.into());
+	}
+
 	/// Presses Fund on the saved draft, and hands back how its wallet answers.
-	fn fund(screen: &mut Screen) -> impl FnOnce(Result<(), LinkFault>) + use<> {
+	pub(in crate::editor) fn fund(
+		screen: &mut Screen,
+	) -> impl FnOnce(Result<Option<String>, StepFault>) + use<> {
 		let l10n = L10n::new(&[]);
 		screen.settle();
 		screen.press(l10n.hub_fund());
@@ -600,28 +1833,30 @@ pub(super) mod tests {
 		wallet
 	}
 
-	/// Whether what was read is out of date and being asked for again.
-	fn asked_again(screen: &Screen) -> bool {
+	/// Whether what was read is out of date and was asked for again. A request
+	/// can't leave a unit test, so that fails at once.
+	pub(in crate::editor) fn asked_again(screen: &Screen) -> bool {
 		screen.owner.with(|| {
 			let river = GetDraft {
 				action_id: "river".into(),
 			};
 			use_query_client()
 				.get_query_state(&query_scope::<GetDraft>(), &river.into())
-				.is_some_and(|state| state.meta.is_invalidated && state.is_fetching())
+				.is_some_and(|state| state.meta.is_invalidated && state.error.is_some())
 		})
 	}
 
-	fn assert_held(screen: &mut Screen) {
+	pub(in crate::editor) fn assert_held(screen: &mut Screen) {
 		let l10n = L10n::new(&[]);
-		assert_eq!(screen.shows(l10n.editor_reward_locked()), 1);
+		let why = [l10n.editor_reward_locked(), l10n.editor_reward_waiting()];
+		assert_eq!(why.map(|why| screen.shows(why)).iter().sum::<usize>(), 1);
 		assert!(screen.ui.tap(&button(SAVE)).is_err());
 		for label in [
 			l10n.editor_title_label(),
 			l10n.editor_description_label(),
 			l10n.editor_place_pin(),
 			l10n.editor_proof_title_label(),
-			l10n.editor_opens_label(),
+			l10n.editor_max_completions_label(),
 			l10n.editor_reward_amount_label(),
 			l10n.editor_reward_max_payouts_label(),
 		] {
@@ -630,7 +1865,7 @@ pub(super) mod tests {
 		}
 	}
 
-	fn server_says(screen: &mut Screen, funding: DraftFunding) {
+	pub(in crate::editor) fn server_says(screen: &mut Screen, funding: DraftFunding) {
 		std::thread::sleep(std::time::Duration::from_millis(2));
 		screen.answer(rewarded(funding));
 	}
@@ -640,7 +1875,7 @@ pub(super) mod tests {
 		let l10n = L10n::new(&[]);
 		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Err(LinkFault::Failed));
+		fund(&mut screen)(Err(StepFault::Unsent(LinkFault::Failed)));
 		screen.ui.pump();
 		// Only the server knows whether it prepared anything.
 		assert!(asked_again(&screen));
@@ -656,8 +1891,7 @@ pub(super) mod tests {
 
 	#[test]
 	fn an_unfinished_funding_fixes_the_terms_and_can_be_tried_again() {
-		// The app can't tell a wallet that sent nothing from an escrow that
-		// was sent but isn't visible yet. The server waits for funding in both.
+		// The wallet sent nothing, but the server waits for funding all the same.
 		for fault in [
 			LinkFault::Cancelled,
 			LinkFault::TimedOut,
@@ -667,24 +1901,23 @@ pub(super) mod tests {
 			LinkFault::Failed,
 		] {
 			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-			fund(&mut screen)(Err(fault));
+			fund(&mut screen)(Err(StepFault::Unsent(fault)));
 			screen.ui.pump();
 			assert!(asked_again(&screen), "{fault:?}");
 			assert_held(&mut screen);
 
 			server_says(&mut screen, DraftFunding::AwaitingFunding);
 			assert_held(&mut screen);
-			fund(&mut screen)(Ok(()));
+			fund(&mut screen)(Ok(None));
 			screen.ui.pump();
-			screen.press(PUBLISH);
-			assert_eq!(screen.shows(CONFIRM), 1, "{fault:?}");
+			assert_eq!(screen.shows(L10n::new(&[]).escrow_checking()), 1);
 		}
 	}
 
 	#[test]
 	fn funding_can_be_tried_again_while_the_server_is_out_of_reach() {
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Err(LinkFault::Cancelled));
+		fund(&mut screen)(Err(StepFault::Unsent(LinkFault::Cancelled)));
 		// Calls can't leave a unit test, so asking again fails here.
 		screen.settle();
 		assert_held(&mut screen);
@@ -692,30 +1925,13 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn a_funded_reward_is_read_again_and_can_be_published() {
-		let l10n = L10n::new(&[]);
-		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Ok(()));
-		screen.ui.pump();
-		assert!(asked_again(&screen));
-		assert_held(&mut screen);
-		assert_eq!(screen.shows(l10n.hub_reward_funded()), 1);
-		assert_eq!(screen.buttons(&[l10n.hub_fund()]), [0]);
-
-		server_says(&mut screen, DraftFunding::Locked);
-		assert_held(&mut screen);
-		screen.press(PUBLISH);
-		assert_eq!(screen.shows(CONFIRM), 1);
-	}
-
-	#[test]
 	fn a_phone_without_a_wallet_adapter_changes_nothing() {
 		let l10n = L10n::new(&[]);
 		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Err(LinkFault::Unsupported));
+		fund(&mut screen)(Err(StepFault::Unsent(LinkFault::Unsupported)));
 		screen.ui.pump();
-		assert_eq!(screen.shows(l10n.me_wallet_unsupported()), 1);
+		assert_eq!(screen.shows(l10n.funding_needs_android()), 1);
 		screen.ui.enter_text(&title, "Film the river").unwrap();
 		server_says(&mut screen, DraftFunding::Editable);
 		let typed = screen.ui.find(&title).unwrap().props.value.clone();
@@ -749,10 +1965,10 @@ pub(super) mod tests {
 		open(&mut screen, "lake");
 		screen.ui.enter_text(&title, "Film the lake").unwrap();
 
-		wallet(Err(LinkFault::Cancelled));
+		wallet(Err(StepFault::Unsent(LinkFault::Cancelled)));
 		screen.settle();
 		assert_eq!(screen.shows(l10n.editor_reward_locked()), 0);
-		assert_eq!(screen.shows(l10n.me_wallet_failure_failed()), 0);
+		assert_eq!(screen.shows(l10n.funding_wallet_cancelled()), 0);
 		let typed = screen.ui.find(&title).unwrap().props.value.clone();
 		assert_eq!(typed.as_deref(), Some("Film the lake"));
 
@@ -762,12 +1978,12 @@ pub(super) mod tests {
 		assert_held(&mut screen);
 		server_says(&mut screen, DraftFunding::AwaitingFunding);
 		assert_held(&mut screen);
-		drop(fund(&mut screen));
+		assert_eq!(screen.shows(l10n.escrow_checking()), 1);
 	}
 
-	const CHANGED: &str = "This draft was changed somewhere else";
+	pub(in crate::editor) const CHANGED: &str = "This draft was changed somewhere else";
 	pub(in crate::editor) const LOAD: &str = "Load the newer version";
-	const NEWER: &str =
+	pub(in crate::editor) const NEWER: &str =
 		"This draft was changed somewhere else. You're looking at the newer version now.";
 
 	/// What somebody saved or published on another device.
@@ -780,20 +1996,20 @@ pub(super) mod tests {
 	}
 
 	impl Screen {
-		fn title(&self) -> String {
+		pub fn title(&self) -> String {
 			let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 			let value = self.ui.find(&title).unwrap().props.value.clone();
 			value.unwrap_or_default()
 		}
 
-		fn type_title(&mut self, text: &str) {
+		pub fn type_title(&mut self, text: &str) {
 			let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 			self.ui.enter_text(&title, text).unwrap();
 			self.ui.pump();
 		}
 
 		/// The server's next answer about the action, some time after the last.
-		fn later(&mut self, draft: DraftInput) {
+		pub fn later(&mut self, draft: DraftInput) {
 			std::thread::sleep(std::time::Duration::from_millis(2));
 			self.answer(draft);
 		}
@@ -865,6 +2081,87 @@ pub(super) mod tests {
 		assert_eq!(sent::<PublishAction>().revision, 3);
 	}
 
+	const SAVED: &str = "Draft saved.";
+
+	/// Saves the form as `revision`, once the screen settles.
+	fn save(screen: &mut Screen, revision: i64) {
+		save_as(screen, "river", revision);
+	}
+
+	fn save_as(screen: &mut Screen, id: &str, revision: i64) {
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: id.into(),
+			revision,
+		}));
+		screen.press(SAVE);
+	}
+
+	/// The server also stores the save that follows.
+	fn save_answered(revision: i64) {
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision,
+		}));
+	}
+
+	#[test]
+	fn a_draft_is_called_saved_only_until_the_form_is_edited() {
+		let l10n = L10n::new(&[]);
+		let (text, title) = (Role::TextBox, l10n.editor_title_label());
+		for (role, label, typed) in [
+			(text, title, "Film the river"),
+			// Without a title it couldn't even be saved.
+			(text, title, ""),
+			(text, l10n.editor_proof_title_label(), "The bank"),
+			(text, l10n.editor_max_completions_label(), "20"),
+			(Role::Checkbox, l10n.do_proof_video(), ""),
+			(Role::Button, l10n.editor_daily(), ""),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			save(&mut screen, 2);
+			screen.settle();
+			assert_eq!(screen.shows(SAVED), 1, "{label}");
+
+			let field = Finder::aria_role(role, label);
+			if role == text {
+				screen.ui.enter_text(&field, typed).unwrap();
+			} else {
+				screen.ui.tap(&field).unwrap();
+			}
+			screen.ui.pump();
+			assert_eq!(screen.shows(SAVED), 0, "{label} {typed:?}");
+			// The line is read out, so undoing the edit doesn't repeat it.
+			screen.type_title("Photograph the river");
+			assert_eq!(screen.shows(SAVED), 0, "{label} {typed:?}");
+		}
+	}
+
+	#[test]
+	fn what_is_typed_while_a_save_is_on_its_way_is_not_called_saved() {
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		save(&mut screen, 2);
+		screen.type_title("Film the river");
+		screen.settle();
+		let sent = sent::<SaveAction>().draft;
+		assert_eq!(sent.title, "Photograph the river");
+		assert_eq!(screen.shows(SAVED), 0);
+
+		// The next visit goes on with the same form and the same save.
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.navigation.navigate(EditAction {
+			action: "river".into(),
+		});
+		screen.ui.pump();
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(screen.shows(SAVED), 1);
+		screen.type_title("Film the river twice");
+		assert_eq!(screen.shows(SAVED), 0);
+	}
+
 	#[test]
 	fn an_untouched_form_follows_the_newer_version_and_says_so() {
 		let mut screen = Screen::editing(action(DraftStatus::Draft));
@@ -907,26 +2204,6 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn a_wallet_refused_for_an_older_version_leaves_the_newer_one_on_the_page() {
-		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Err(LinkFault::Failed));
-		screen.ui.pump();
-		screen.later(DraftInput {
-			revision: Some(2),
-			reward_amount: "9".into(),
-			..rewarded(DraftFunding::Editable)
-		});
-		let l10n = L10n::new(&[]);
-		let amount = Finder::aria_role(Role::TextBox, l10n.editor_reward_amount_label());
-		let amount = screen.ui.find(&amount).unwrap().props.value.clone();
-		assert_eq!(amount.as_deref(), Some("9"));
-		assert_eq!(screen.shows(NEWER), 1);
-		screen.press(l10n.hub_fund());
-		let (_, revision, _) = FUNDING.take().expect("a wallet to open");
-		assert_eq!(revision, 2);
-	}
-
-	#[test]
 	fn a_later_answer_never_replaces_what_is_typed() {
 		// Published or funded on another device, so no save can succeed.
 		for later in [
@@ -957,6 +2234,35 @@ pub(super) mod tests {
 		screen.settle();
 		assert_eq!(screen.shows(CHANGED), 1);
 		assert_eq!(screen.title(), "Film the river");
+	}
+
+	#[test]
+	fn what_the_buttons_said_goes_when_the_action_moved_on_elsewhere() {
+		let l10n = L10n::new(&[]);
+		let save_first = l10n.editor_save_before_publishing();
+		for later in [
+			elsewhere(DraftStatus::Live),
+			rewarded(DraftFunding::AwaitingFunding),
+			rewarded(DraftFunding::Locked),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.type_title("Film the river");
+			screen.press(PUBLISH);
+			// It can still be saved, so that's still what to do.
+			screen.later(action(DraftStatus::Draft));
+			assert_eq!([screen.shows(CHANGED), screen.shows(save_first)], [0, 1]);
+
+			screen.later(later.clone());
+			assert_eq!([screen.shows(CHANGED), screen.shows(save_first)], [1, 0]);
+
+			// The form still answers a tap, whenever the action is read again.
+			let app = Finder::aria_role(Role::Checkbox, l10n.do_proof_app());
+			screen.ui.tap(&app).unwrap();
+			screen.later(later);
+			assert_eq!(screen.shows(CHANGED), 1);
+			assert_eq!(screen.shows(l10n.editor_proof_phone_only()), 1);
+			assert_eq!(screen.title(), "Film the river");
+		}
 	}
 
 	#[test]
@@ -992,7 +2298,7 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn a_new_action_stays_open_once_live_and_the_next_visit_starts_blank() {
+	fn a_new_action_stays_open_once_live_and_the_next_one_starts_blank() {
 		let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 		let mut screen = Screen::open(Route::NewAction);
 		screen
@@ -1017,8 +2323,7 @@ pub(super) mod tests {
 		assert_eq!(screen.navigation.current(), own_editor.into());
 
 		screen.ui.pump();
-		screen.navigation.navigate(Route::NewAction);
-		screen.ui.pump();
+		screen.post_an_action();
 		assert_eq!(screen.buttons(&[SAVE, PUBLISH, PAUSE, VIEW]), [1, 1, 0, 0]);
 		let blank = screen.ui.find(&title).unwrap().props.value.clone();
 		assert_eq!(blank.unwrap_or_default(), "");
@@ -1056,7 +2361,7 @@ pub(super) mod tests {
 		);
 		assert_eq!(
 			says("safetyHold", false),
-			Some("We're reviewing this action for safety, so it can't go live right now.")
+			Some("We've hidden this action for safety, so it can't go live. Its page says why.")
 		);
 		assert_eq!(says("somethingElse", false), None);
 	}

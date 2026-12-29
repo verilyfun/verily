@@ -11,7 +11,6 @@ use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
-use leptoskit::rpc::client::use_rpc_query;
 
 use super::problems::{Issue, Length, Part, Problem, Problems, Spot, passed};
 use crate::chrome;
@@ -25,6 +24,7 @@ use crate::model::ProofRule;
 use crate::model::QuickCheck;
 use crate::model::QuickTask;
 use crate::ops::ListMyApps;
+use crate::state::use_visit_query;
 use crate::theme;
 
 #[derive(Clone, Copy)]
@@ -33,8 +33,8 @@ pub(super) struct Forms {
 	l10n: L10n,
 }
 
-#[derive(Clone)]
-struct Form {
+#[derive(Clone, PartialEq)]
+pub(super) struct Form {
 	rule: ProofRule,
 	// Preserve incomplete numeric input until save, including an empty field.
 	shortest: String,
@@ -146,6 +146,13 @@ impl Forms {
 				.map(|rule| Form::new(rule, existing))
 				.collect(),
 		);
+	}
+
+	/// What isn't as a new action has it, in any proof, selected or not.
+	pub(super) fn written(self) -> Vec<Form> {
+		let mut forms = self.state.get();
+		forms.retain(|form| *form != Form::new(blank(form.rule.kind, self.l10n), false));
+		forms
 	}
 
 	fn get(self, kind: ProofKind) -> Form {
@@ -311,14 +318,20 @@ impl Edit {
 	}
 
 	fn field(self, part: Part, text: &str, value: fn(&mut Form) -> Option<&mut String>) -> Element {
-		self.problems
-			.field(Spot::Proof(self.kind, part), text, false, move |next| {
-				self.update(|form| {
-					if let Some(field) = value(form) {
-						next.clone_into(field);
-					}
-				});
-			})
+		let spot = Spot::Proof(self.kind, part);
+		let on_change = move |next: &str| {
+			self.update(|form| {
+				if let Some(field) = value(form) {
+					next.clone_into(field);
+				}
+			});
+		};
+		// These hold whole sentences.
+		if matches!(part, Part::Instructions | Part::Check) {
+			self.problems.text_area(spot, text.to_owned(), on_change)
+		} else {
+			self.problems.field(spot, text, false, on_change)
+		}
 	}
 
 	fn choice(
@@ -381,7 +394,7 @@ impl Edit {
 	fn partner(self, selected: &str, mode: ConfirmationMode) -> Element {
 		let l = use_l10n();
 		let spot = Spot::Proof(self.kind, Part::App);
-		let apps = use_rpc_query(|| ListMyApps {});
+		let apps = use_visit_query(ListMyApps {});
 		if apps.is_error() {
 			return chrome::Muted(l.editor_apps_failed());
 		}
@@ -500,7 +513,7 @@ impl Edit {
 		};
 		let search_text = form.search.trim().to_lowercase();
 		let mut labels = labels::options(check.task);
-		let mut panel = panel;
+		let mut panel = panel.child(chrome::Muted(l.editor_quick_check_seen()));
 		if form.rule.recording.is_some_and(|rule| rule.spoken_word) {
 			panel = panel.child(chrome::Muted(l.editor_quick_check_spoken_help()));
 		}
@@ -604,8 +617,25 @@ impl Form {
 #[cfg(test)]
 mod tests {
 	use leptoskit::reactive::Owner;
+	use leptoskit_testing::Finder;
 
 	use super::*;
+	use crate::partner_test::button;
+	use crate::partner_test::tester_with_height;
+
+	#[test]
+	fn a_creator_reads_that_people_see_what_a_quick_check_looks_for() {
+		let mut ui = tester_with_height(
+			|| Forms::remember("seen").fields(ProofKind::Photo, Problems::new("seen")),
+			4000.0,
+		);
+		let l = L10n::new(&[]);
+		let seen = Finder::text(l.editor_quick_check_seen());
+		assert!(ui.find(&seen).is_err(), "nothing is checked for yet");
+		ui.tap(&button(l.editor_quick_check_task_gesture()))
+			.unwrap();
+		assert_eq!(ui.find_all(&seen).len(), 1, "{}", ui.tree());
+	}
 
 	#[test]
 	fn edits_are_keyed_by_kind_and_incomplete_numbers_do_not_overwrite_targets() {

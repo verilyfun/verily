@@ -1,0 +1,654 @@
+//! Asks before a template or an AI draft replaces what the creator wrote.
+
+use std::sync::Arc;
+
+use leptoskit::native::Role;
+use leptoskit::prelude::{
+	Element, FocusRequest, Fragment, Get, Reveal, RwSignal, ScrollAlign, Set, View,
+};
+
+use super::rules::Form;
+use crate::chrome;
+use crate::l10n::use_l10n;
+use crate::model::{PhoneMotion, ProofKind};
+use crate::state::remember;
+use crate::theme;
+
+/// Everything on the form that a template or an AI draft fills in, finished or
+/// not.
+#[derive(Clone, PartialEq)]
+pub(super) struct Written {
+	pub title: String,
+	pub summary: String,
+	pub place: String,
+	pub pin: (String, String),
+	pub radius: i64,
+	pub proofs: Vec<ProofKind>,
+	pub rules: Vec<Form>,
+	pub motion: Option<PhoneMotion>,
+	/// The time zone of an action that happens daily. Only an AI draft fills
+	/// that in.
+	pub daily: Option<String>,
+}
+
+/// What wants to fill the form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+	Template,
+	Draft,
+}
+
+/// Knows what the creator wrote from what was filled in for them, and asks
+/// before that's replaced.
+#[derive(Clone, Copy)]
+pub(super) struct Replacing {
+	/// What the last template or AI draft put on the form. Until there is one,
+	/// that's what a blank form says.
+	filled: RwSignal<Written>,
+	/// What the form said when an AI draft was asked for. That may go.
+	agreed: RwSignal<Option<Written>>,
+	question: RwSignal<Option<Question>>,
+	/// The button that asked last, which gets the focus back.
+	asker: RwSignal<String>,
+	reveal: Reveal,
+	back: FocusRequest,
+}
+
+#[derive(Clone)]
+struct Question {
+	text: String,
+	/// What it asks about is an AI draft that has arrived.
+	arrived: bool,
+	replace: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Replacing {
+	/// `blank` reads the form, which is blank the first time.
+	pub fn new(key: &str, blank: impl FnOnce() -> Written) -> Self {
+		// An AI draft can arrive on a later visit than the one that asked for it.
+		Self {
+			filled: remember(&format!("{key}.filled"), blank),
+			agreed: remember(&format!("{key}.agreed"), || None),
+			question: remember(&format!("{key}.question"), || None),
+			asker: remember(&format!("{key}.asker"), String::new),
+			reveal: remember(&format!("{key}.question.reveal"), Reveal::new).get(),
+			back: remember(&format!("{key}.question.back"), FocusRequest::new).get(),
+		}
+	}
+
+	/// Whether filling a form that says `now` loses nothing its creator wrote.
+	fn is_free(self, by: By, now: Written) -> bool {
+		let filled = self.filled.get();
+		match by {
+			By::Draft => now == filled,
+			By::Template => {
+				now == Written {
+					daily: now.daily.clone(),
+					..filled
+				}
+			}
+		}
+	}
+
+	/// The form says `now` what a template or an AI draft put there.
+	pub fn fill(self, by: By, now: Written) {
+		let daily = match by {
+			By::Draft => now.daily,
+			By::Template => self.filled.get().daily,
+		};
+		self.filled.set(Written { daily, ..now });
+		self.question.set(None);
+	}
+
+	/// An AI draft is on its way, for a form that says `now`.
+	pub fn agree(self, now: Written) {
+		self.agreed.set(Some(now));
+	}
+
+	/// Whether the AI draft that arrived replaces only what it was asked to.
+	pub fn is_agreed(self, now: &Written) -> bool {
+		self.agreed.get().as_ref() == Some(now)
+	}
+
+	/// A press on `asker`, which fills a form that says `now`. It does that at
+	/// once, or asks `text` when that would replace what its creator wrote.
+	pub fn press(
+		self,
+		by: By,
+		now: Written,
+		asker: &str,
+		text: String,
+		replace: impl Fn() + Send + Sync + 'static,
+	) {
+		if self.is_free(by, now) {
+			self.question.set(None);
+			replace();
+		} else {
+			self.asker.set(asker.to_owned());
+			self.question.set(Some(Question {
+				text,
+				arrived: false,
+				replace: Arc::new(replace),
+			}));
+			// It can open below the screen.
+			self.reveal.request();
+		}
+	}
+
+	/// An AI draft has arrived. Asks `text` right under `asker`, and does
+	/// `replace` after a yes.
+	pub fn ask(self, asker: &str, text: String, replace: impl Fn() + Send + Sync + 'static) {
+		self.asker.set(asker.to_owned());
+		self.question.set(Some(Question {
+			text,
+			arrived: true,
+			replace: Arc::new(replace),
+		}));
+	}
+
+	/// Goes back to the question about an AI draft that has arrived, if it's still
+	/// open. Any other in its place would drop that draft without a word.
+	pub fn returns_to_draft(self) -> bool {
+		let waits = self.question.get().is_some_and(|question| question.arrived);
+		if waits {
+			self.back.request();
+			self.reveal.request();
+		}
+		waits
+	}
+
+	pub fn is_asking(self) -> bool {
+		self.question.get().is_some()
+	}
+
+	/// Moves the focus to `asker`, from a button that goes away.
+	pub fn focus(self, asker: &str) {
+		self.asker.set(asker.to_owned());
+		self.back.request();
+	}
+
+	/// The `button` that goes by `asker` here, so that it can get the focus.
+	pub fn button(self, asker: &str, button: Element) -> Element {
+		if self.asker.get() == asker {
+			button.focus_on(self.back)
+		} else {
+			button
+		}
+	}
+
+	/// That button, and the question it led to.
+	pub fn with_question(self, asker: &str, button: Element) -> Element {
+		let question = self.question.get().filter(|_| self.asker.get() == asker);
+		View()
+			.class(theme::STACK)
+			.child(self.button(asker, button))
+			.children(question.map(|question| self.show(question)))
+	}
+
+	fn show(self, question: Question) -> Element {
+		let l10n = use_l10n();
+		let Question { text, replace, .. } = question;
+		let close = move || {
+			self.question.set(None);
+			self.back.request();
+		};
+		let replace = move || {
+			close();
+			replace();
+		};
+		// The room below keeps the answers apart from the next template.
+		View()
+			.class(theme::STACK)
+			.class("pb-3")
+			.child(chrome::Body(text).role(Role::Alert))
+			.child(
+				View().class(theme::ROW).children(
+					Fragment::new()
+						.with(chrome::Quiet(l10n.editor_replace(), replace, false, 241))
+						.with(chrome::Quiet(l10n.editor_replace_keep(), close, false, 243)),
+				),
+			)
+			.reveal_on(self.reveal, ScrollAlign::Nearest)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use leptoskit::query::use_query_client;
+	use leptoskit::rpc::FnError;
+	use leptoskit_testing::Finder;
+
+	use super::*;
+	use crate::Route;
+	use crate::editor::status::tests::{SAVE, Screen, sent, server_answers, times_sent};
+	use crate::l10n::L10n;
+	use crate::model::{
+		ActionDraftSuggestion, ActionTemplateItem, DraftInput, DraftRecurrence, DraftSaved,
+		DraftSchedule, DraftStatus, ProofRule,
+	};
+	use crate::ops::{DraftActionFromPrompt, ListTemplates, SaveAction};
+	use crate::partner_test::{ButtonState, button};
+	use crate::state::query_scope;
+
+	const TEMPLATES: &str = "Or start from a template";
+	const DESCRIBE: &str = "Describe the action";
+	const DRAFT: &str = "Draft it for me";
+	const LAKE: &str = "Film a lake";
+	const SQUATS: &str = "Ten squats";
+	const WITH_LAKE: &str = "Replace what you've written with “Film a lake”?";
+	const WITH_DRAFT: &str = "Replace what you've written with a new draft?";
+	const CHANGED: &str =
+		"Your draft is ready, but you've changed the form since. Replace what you've written?";
+	const REPLACE: &str = "Replace it";
+	const KEEP: &str = "Keep what I wrote";
+	const READY: &str = "Draft ready. Check every field before you save.";
+	const TOO_SHORT: &str = "Say a little more: at least 20 characters.";
+	const FAILED: &str =
+		"We couldn’t draft that action. Try rewording it or start from a template.";
+
+	fn template(id: &str, title: &str, kind: ProofKind) -> ActionTemplateItem {
+		ActionTemplateItem {
+			id: id.into(),
+			title: title.into(),
+			summary: format!("{title}, and take your time."),
+			category: "nature".into(),
+			place_name: format!("Where you {title}"),
+			radius_meters: 250,
+			proofs: vec![kind],
+			proof_rules: vec![ProofRule::new(kind, title, "In one go.")],
+			motion: (kind == ProofKind::Movement).then_some(PhoneMotion::Shake { repetitions: 3 }),
+		}
+	}
+
+	fn blank() -> Screen {
+		let mut screen = Screen::open(Route::NewAction);
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<ListTemplates>(),
+				ListTemplates {}.into(),
+				vec![
+					template("lake", LAKE, ProofKind::Video),
+					template("squats", SQUATS, ProofKind::Movement),
+				],
+			);
+		});
+		screen.ui.pump();
+		screen
+	}
+
+	fn enter(screen: &mut Screen, label: &str, text: &str) {
+		let field = Finder::aria_role(Role::TextBox, label);
+		screen.ui.enter_text(&field, text).unwrap();
+		screen.ui.pump();
+	}
+
+	fn tick(screen: &mut Screen, label: &str) {
+		let proof = Finder::aria_role(Role::Checkbox, label);
+		screen.ui.tap(&proof).unwrap();
+		screen.ui.pump();
+	}
+
+	/// Everything in the fields, and which choices are made.
+	fn form(screen: &Screen) -> String {
+		let page = screen.ui.semantics();
+		let (_, form) = page.split_once("The action").expect("the form");
+		form.split("Save draft").next().unwrap().to_owned()
+	}
+
+	fn choose(screen: &mut Screen, template: &str) {
+		screen.press(TEMPLATES);
+		screen.press(template);
+	}
+
+	/// How often the form asks each question.
+	fn asks(screen: &Screen) -> [usize; 3] {
+		[WITH_LAKE, WITH_DRAFT, CHANGED].map(|text| screen.shows(text))
+	}
+
+	/// An AI draft that says when it happens.
+	fn drafted(title: &str, schedule: Option<DraftSchedule>) -> ActionDraftSuggestion {
+		ActionDraftSuggestion {
+			draft: DraftInput {
+				title: title.into(),
+				summary: "Walk around it once.".into(),
+				place_name: "Any park".into(),
+				radius_meters: 100,
+				schedule,
+				proofs: vec![ProofKind::Photo],
+				proof_rules: vec![ProofRule::new(ProofKind::Photo, "The park", "Show a tree.")],
+				..DraftInput::blank()
+			},
+			safety_notes: vec!["Stay on the path.".into()],
+			assumptions: Vec::new(),
+		}
+	}
+
+	fn daily(time_zone: &str) -> Option<DraftSchedule> {
+		Some(DraftSchedule {
+			recurrence: DraftRecurrence::Daily,
+			time_zone: time_zone.into(),
+			..DraftSchedule::default()
+		})
+	}
+
+	fn describe(screen: &mut Screen) {
+		screen.press(DESCRIBE);
+		enter(screen, DESCRIBE, "Walk around a park near you");
+	}
+
+	fn drafts_sent() -> usize {
+		times_sent::<DraftActionFromPrompt>()
+	}
+
+	#[test]
+	fn a_blank_form_is_filled_at_once_and_again_while_nothing_is_changed() {
+		let mut screen = blank();
+		choose(&mut screen, LAKE);
+		assert_eq!((screen.title().as_str(), screen.shows(READY)), (LAKE, 1));
+		choose(&mut screen, SQUATS);
+		assert_eq!(screen.title(), SQUATS);
+		assert_eq!(asks(&screen), [0; 3]);
+
+		describe(&mut screen);
+		for (title, schedule) in [
+			("Walk around the park", daily("Europe/London")),
+			("Walk around the lake", None),
+		] {
+			server_answers::<DraftActionFromPrompt>(Ok(drafted(title, schedule)));
+			screen.press(DRAFT);
+			screen.settle();
+			assert_eq!((screen.title().as_str(), screen.shows(READY)), (title, 1));
+			assert_eq!(asks(&screen), [0; 3]);
+		}
+		choose(&mut screen, LAKE);
+		assert_eq!((screen.title().as_str(), asks(&screen)), (LAKE, [0; 3]));
+
+		// What was typed and taken out again is nothing to keep.
+		let mut screen = blank();
+		screen.type_title("Film the river");
+		screen.type_title("");
+		let check = L10n::new(&[]).editor_verifier_prompt_label();
+		enter(&mut screen, check, "The river is visible.");
+		enter(&mut screen, check, "");
+		choose(&mut screen, LAKE);
+		assert_eq!((screen.title().as_str(), asks(&screen)), (LAKE, [0; 3]));
+	}
+
+	#[test]
+	fn anything_the_creator_wrote_is_asked_about_before_it_is_replaced() {
+		type Write = fn(&mut Screen, &L10n);
+		let writes: [(&str, Write); 9] = [
+			("title", |screen, _| screen.type_title("Mine")),
+			("description", |screen, l10n| {
+				enter(screen, l10n.editor_description_label(), "Mine");
+			}),
+			("place", |screen, l10n| {
+				enter(screen, l10n.editor_place_pin(), "Mine");
+			}),
+			("half a pin", |screen, l10n| {
+				enter(screen, l10n.editor_latitude_label(), "51.5");
+			}),
+			("radius", |screen, _| {
+				let radius = Finder::aria_role(Role::Radio, "500 m");
+				screen.ui.tap(&radius).unwrap();
+				screen.ui.pump();
+			}),
+			("proof", |screen, l10n| tick(screen, l10n.do_proof_audio())),
+			("rule", |screen, l10n| {
+				enter(screen, l10n.editor_verifier_prompt_label(), "Mine");
+			}),
+			("rule of a proof that's off", |screen, l10n| {
+				tick(screen, l10n.do_proof_photo());
+				tick(screen, l10n.do_proof_audio());
+				enter(screen, l10n.editor_proof_title_label(), "Mine");
+				tick(screen, l10n.do_proof_audio());
+				tick(screen, l10n.do_proof_photo());
+			}),
+			("movement", |screen, l10n| {
+				tick(screen, l10n.do_proof_motion());
+				screen.press(l10n.editor_motion_shake());
+				tick(screen, l10n.do_proof_motion());
+			}),
+		];
+		let l10n = L10n::new(&[]);
+		for (what, write) in writes {
+			let mut screen = blank();
+			write(&mut screen, &l10n);
+			let mine = form(&screen);
+
+			choose(&mut screen, LAKE);
+			assert_eq!(asks(&screen), [1, 0, 0], "{what}");
+			assert_eq!(form(&screen), mine, "{what}");
+			screen.press(KEEP);
+			assert_eq!(asks(&screen), [0; 3], "{what}");
+			assert_eq!(form(&screen), mine, "{what}");
+			assert_eq!(screen.shows(READY), 0, "{what}");
+
+			describe(&mut screen);
+			screen.press(DRAFT);
+			assert_eq!(asks(&screen), [0, 1, 0], "{what}");
+			screen.settle();
+			assert_eq!((form(&screen), drafts_sent()), (mine, 0), "{what}");
+
+			choose(&mut screen, LAKE);
+			screen.press(REPLACE);
+			assert_eq!(asks(&screen), [0; 3], "{what}");
+			assert_eq!((screen.title().as_str(), screen.shows(READY)), (LAKE, 1));
+			let mut untouched = blank();
+			choose(&mut untouched, LAKE);
+			assert_eq!(form(&screen), form(&untouched), "{what}");
+		}
+	}
+
+	/// A template says nothing about any of these.
+	#[test]
+	fn a_template_leaves_the_reward_and_the_dates_and_does_not_ask_about_them() {
+		let l10n = L10n::new(&[]);
+		let mut screen = blank();
+		enter(&mut screen, l10n.editor_reward_amount_label(), "1.25");
+		screen.press(l10n.editor_daily());
+		enter(&mut screen, l10n.editor_time_zone_label(), "Europe/London");
+		choose(&mut screen, LAKE);
+		assert_eq!((screen.title().as_str(), asks(&screen)), (LAKE, [0; 3]));
+		for (label, text) in [
+			(l10n.editor_reward_amount_label(), "1.25"),
+			(l10n.editor_time_zone_label(), "Europe/London"),
+		] {
+			let field = Finder::aria_role(Role::TextBox, label);
+			let field = screen.ui.find(&field).unwrap();
+			assert_eq!(field.props.value.as_deref(), Some(text));
+		}
+
+		// An AI draft also says how often it happens.
+		describe(&mut screen);
+		screen.press(DRAFT);
+		assert_eq!(asks(&screen), [0, 1, 0]);
+		screen.settle();
+		assert_eq!(drafts_sent(), 0);
+	}
+
+	/// Drafts are limited, so none is asked for before the creator says yes.
+	#[test]
+	fn an_ai_draft_is_asked_for_once_what_is_there_may_go() {
+		let mut screen = blank();
+		screen.type_title("Film the river");
+		describe(&mut screen);
+		screen.press(DRAFT);
+		screen.press(KEEP);
+		screen.settle();
+		assert_eq!(
+			(screen.title().as_str(), drafts_sent()),
+			("Film the river", 0)
+		);
+
+		// The idea can still change while the question is open.
+		screen.press(DRAFT);
+		enter(&mut screen, DESCRIBE, "Walk");
+		screen.press(REPLACE);
+		screen.settle();
+		assert_eq!((screen.shows(TOO_SHORT), drafts_sent()), (1, 0));
+		enter(&mut screen, DESCRIBE, "Walk around a park near you");
+
+		screen.press(DRAFT);
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+		screen.press_twice(REPLACE);
+		let waiting = ButtonState::of(&screen.ui.find(&button(DRAFT)).unwrap());
+		assert_eq!(waiting, ButtonState::BUSY);
+		assert_eq!(screen.title(), "Film the river");
+		screen.settle();
+		assert_eq!(screen.title(), "Walk around the park");
+		assert_eq!((asks(&screen), drafts_sent()), ([0; 3], 1));
+		assert_eq!(
+			sent::<DraftActionFromPrompt>().prompt,
+			"Walk around a park near you"
+		);
+
+		// Without an answer there is nothing to replace it with.
+		screen.type_title("Film the river");
+		screen.press(DRAFT);
+		server_answers::<DraftActionFromPrompt>(Err(FnError::Network("offline".into())));
+		screen.press(REPLACE);
+		screen.settle();
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!((asks(&screen), screen.shows(FAILED)), ([0; 3], 1));
+	}
+
+	#[test]
+	fn an_ai_draft_never_replaces_what_was_typed_while_it_was_being_written() {
+		for (yes, title) in [(false, "Film the river"), (true, "Walk around the park")] {
+			let before = drafts_sent();
+			let mut screen = blank();
+			describe(&mut screen);
+			server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+			screen.press(DRAFT);
+			screen.type_title("Film the river");
+			let scrolls = screen.scrolls();
+			screen.settle();
+			assert_eq!(screen.title(), "Film the river");
+			assert_eq!((asks(&screen), screen.shows(READY)), ([0, 0, 1], 0));
+			// Somebody is typing, so the page stays where it is.
+			assert_eq!(screen.scrolls(), scrolls);
+
+			screen.press(if yes { REPLACE } else { KEEP });
+			screen.settle();
+			assert_eq!((screen.title().as_str(), asks(&screen)), (title, [0; 3]));
+			assert_eq!(screen.shows("Stay on the path."), usize::from(yes));
+			// It's the draft that arrived, and not another one.
+			assert_eq!(drafts_sent(), before + 1);
+		}
+	}
+
+	/// Another question in its place would drop it, whatever the answer is.
+	#[test]
+	fn an_ai_draft_that_has_arrived_waits_for_its_answer() {
+		let before = drafts_sent();
+		let mut screen = blank();
+		describe(&mut screen);
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+		screen.press(DRAFT);
+		screen.type_title("Film the river");
+		screen.settle();
+		let asker = |screen: &Screen| screen.ui.find(&button(DRAFT)).unwrap().props.focus_request;
+		for choice in [LAKE, DRAFT] {
+			let (scrolls, focus) = (screen.scrolls(), asker(&screen));
+			if choice == LAKE {
+				choose(&mut screen, choice);
+			} else {
+				screen.press(choice);
+			}
+			assert_eq!(asks(&screen), [0, 0, 1], "{choice}");
+			assert_ne!(screen.scrolls(), scrolls, "{choice}");
+			assert_ne!(asker(&screen), focus, "{choice}");
+		}
+		assert_eq!(
+			(screen.title().as_str(), drafts_sent()),
+			("Film the river", before + 1)
+		);
+		screen.press(REPLACE);
+		assert_eq!(screen.title(), "Walk around the park");
+		choose(&mut screen, LAKE);
+		assert_eq!(screen.title(), LAKE);
+	}
+
+	/// The question waits with the draft, wherever its creator went.
+	#[test]
+	fn an_ai_draft_that_arrives_on_another_page_still_asks() {
+		let mut screen = blank();
+		describe(&mut screen);
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+		screen.press(DRAFT);
+		// It's still on its way after a redraw, so it can't be asked for twice.
+		let waiting = ButtonState::of(&screen.ui.find(&button(DRAFT)).unwrap());
+		assert_eq!(waiting, ButtonState::BUSY);
+		screen.type_title("Film the river");
+		screen.press(DESCRIBE);
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.settle();
+		screen.back();
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!((asks(&screen), drafts_sent()), ([0, 0, 1], 1));
+		screen.press(REPLACE);
+		assert_eq!(screen.title(), "Walk around the park");
+	}
+
+	/// The draft can be saved by then, and opened from the list, where nothing
+	/// offers to fill it.
+	#[test]
+	fn an_ai_draft_that_arrives_for_a_saved_action_still_asks() {
+		let mut screen = blank();
+		let l10n = L10n::new(&[]);
+		describe(&mut screen);
+		screen.type_title("Film the river");
+		enter(&mut screen, l10n.editor_place_pin(), "Westminster Bridge");
+		enter(
+			&mut screen,
+			l10n.editor_verifier_prompt_label(),
+			"The river is visible.",
+		);
+		screen.press(DRAFT);
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+		screen.press(REPLACE);
+		screen.type_title("Film the river twice");
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 1,
+		}));
+		screen.press(SAVE);
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.settle();
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river twice");
+		assert_eq!(asks(&screen), [0, 0, 1]);
+		screen.press(KEEP);
+		assert_eq!(screen.title(), "Film the river twice");
+		assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [0, 0]);
+	}
+
+	#[test]
+	fn the_question_is_read_out_right_under_the_button_and_hands_the_focus_back() {
+		let mut screen = blank();
+		screen.type_title("Film the river");
+		let find = |screen: &Screen, name: &str| screen.ui.find(&button(name)).unwrap();
+		choose(&mut screen, LAKE);
+		let asked = Finder::aria_role(Role::Alert, WITH_LAKE);
+		let asked = screen.ui.find(&asked).unwrap().frame;
+		let lake = find(&screen, LAKE);
+		let gap = asked.y - (lake.frame.y + lake.frame.height);
+		assert!((0.0..=16.0).contains(&gap), "{gap}");
+		assert!(find(&screen, SQUATS).frame.y > find(&screen, KEEP).frame.y);
+		assert_eq!(screen.scrolls().len(), 1);
+		// The button keeps the focus, and the answers come next.
+		assert_eq!(lake.props.focus_request, None);
+
+		screen.press(KEEP);
+		let kept = find(&screen, LAKE).props.focus_request;
+		assert!(kept.is_some());
+
+		// The list closes behind a template, up to the button that opens it.
+		screen.press(LAKE);
+		screen.press(REPLACE);
+		assert!(find(&screen, TEMPLATES).props.focus_request > kept);
+	}
+}

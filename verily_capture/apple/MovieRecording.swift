@@ -1,5 +1,6 @@
 import AVFoundation
 import LeptosKitBridge
+import os
 
 /// AVCaptureMovieFileOutput writes a QuickTime container. Keep the original
 /// bytes and report their actual MIME type, including for a stop at a limit.
@@ -7,21 +8,26 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
     let file = CaptureFile(url: FileManager.default.temporaryDirectory
         .appendingPathComponent("\(UUID().uuidString).mov"))
     private static let limits = [AVError.maximumDurationReached, AVError.maximumFileSizeReached].map(\.rawValue)
+    private let limit = OSAllocatedUnfairLock(initialState: false)
     private let seconds: UInt32
     private let audio: Bool
     private let started: @MainActor @Sendable () -> Void
-    private let finished: @MainActor @Sendable (Result<CameraResult, PluginError>, Bool) -> Void
+    private let finished: @MainActor @Sendable (Result<CameraResult, PluginError>) -> Void
 
     init(
         seconds: UInt32, audio: Bool,
         started: @escaping @MainActor @Sendable () -> Void,
-        finished: @escaping @MainActor @Sendable (Result<CameraResult, PluginError>, Bool) -> Void
+        finished: @escaping @MainActor @Sendable (Result<CameraResult, PluginError>) -> Void
     ) {
         self.seconds = seconds
         self.audio = audio
         self.started = started
         self.finished = finished
     }
+
+    /// Whether the movie ended by itself and is complete. AVFoundation says so on
+    /// a queue of its own, and a call can come in before the main queue runs.
+    var reachedLimit: Bool { limit.withLock { $0 } }
 
     func fileOutput(
         _ output: AVCaptureFileOutput, didStartRecordingTo url: URL, from connections: [AVCaptureConnection]
@@ -36,9 +42,10 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
         if let error = error as NSError?,
            error.domain != AVFoundationErrorDomain || !Self.limits.contains(error.code)
             || error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true {
-            DispatchQueue.main.async { self.finished(.failure(.native), false) }
+            DispatchQueue.main.async { self.finished(.failure(.native)) }
             return
         }
+        if error != nil { limit.withLock { $0 = true } }
         Task {
             do {
                 guard url == file.url else { throw PluginError.native }
@@ -49,9 +56,9 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
                 guard duration.isFinite, duration >= 0.001, duration <= Double(seconds),
                       !videoTracks.isEmpty, audio == !audioTracks.isEmpty else { throw PluginError.native }
                 let result = CameraResult.media(file, mime: "video/quicktime", milliseconds: UInt32(duration * 1000))
-                await finished(.success(result), error != nil)
+                await finished(.success(result))
             } catch {
-                await finished(.failure(.native), false)
+                await finished(.failure(.native))
             }
         }
     }

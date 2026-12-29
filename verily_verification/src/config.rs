@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::cloud_verifier::COST_ID;
 use crate::cost::CostPolicy;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -128,7 +129,7 @@ impl VerifierConfig {
 			council_model_ids: Vec::new(),
 			require_zero_data_retention: true,
 			prompt_injection_guard: false,
-			cost_policy: None,
+			cost_policy: Some(CostPolicy::from_env(environment, COST_ID, &[])?),
 		})
 	}
 

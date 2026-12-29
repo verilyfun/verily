@@ -313,9 +313,7 @@ pub fn container_types(prefix: &[u8]) -> &'static [&'static str] {
 	if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
 		return &["image/png"];
 	}
-	if prefix.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
-		&& prefix.windows(4).any(|window| window == b"webm")
-	{
+	if ebml_doc_type(prefix) == Some(b"webm") {
 		return &["video/webm", "audio/webm"];
 	}
 	let Some((major, brands)) = iso_brands(prefix) else {
@@ -337,6 +335,37 @@ pub fn container_types(prefix: &[u8]) -> &'static [&'static str] {
 		return &["video/mp4", "audio/mp4"];
 	}
 	&[]
+}
+
+/// The `DocType` in the header that opens a Matroska or `WebM` file.
+/// ([RFC 8794](https://www.rfc-editor.org/rfc/rfc8794.html#name-ebml-header))
+fn ebml_doc_type(bytes: &[u8]) -> Option<&[u8]> {
+	let (size, rest) = ebml_size(bytes.strip_prefix(&[0x1a, 0x45, 0xdf, 0xa3])?)?;
+	let mut header = &rest[..rest.len().min(size)];
+	loop {
+		let id = header.get(..header.first()?.leading_zeros() as usize + 1)?;
+		let (size, rest) = ebml_size(&header[id.len()..])?;
+		let (value, rest) = rest.split_at_checked(size)?;
+		if id == [0x42, 0x82] {
+			// Writers may pad a text with zeros.
+			return value.split(|byte| *byte == 0).next();
+		}
+		header = rest;
+	}
+}
+
+/// An element's size, and what follows it. The zeros in front of its first set
+/// bit count the bytes that come after the first one.
+fn ebml_size(bytes: &[u8]) -> Option<(usize, &[u8])> {
+	let first = *bytes.first()?;
+	let (size, rest) = bytes.split_at_checked(first.leading_zeros() as usize + 1)?;
+	let marker = 0x80_u8.checked_shr(first.leading_zeros())?;
+	let size = size[1..]
+		.iter()
+		.fold(u64::from(first ^ marker), |size, byte| {
+			size << 8 | u64::from(*byte)
+		});
+	Some((usize::try_from(size).ok()?, rest))
 }
 
 fn is_mp4_brand(brand: &[u8; 4]) -> bool {
@@ -499,12 +528,26 @@ mod tests {
 		let mut matroska = webm.clone();
 		matroska.truncate(8);
 		matroska.extend(b"matroska");
+		// The type can follow other elements, and be padded with zeros.
+		let mut padded = vec![0x1a, 0x45, 0xdf, 0xa3, 0x01, 0, 0, 0, 0, 0, 0, 13];
+		padded.extend([0x42, 0x86, 0x81, 1, 0x42, 0x82, 0x86]);
+		padded.extend(b"webm\0\0");
+		// Naming it elsewhere in the file does not make it one.
+		let mut named_later = matroska.clone();
+		named_later[4] = 0x8b;
+		named_later.extend(b"\x42\x82\x84webm");
+		let mut cut_short = webm.clone();
+		cut_short.truncate(10);
 		let mp4 = &["video/mp4", "audio/mp4"][..];
 		for (bytes, expected) in [
 			(vec![0xff, 0xd8, 0xff, 0xe0], &["image/jpeg"][..]),
 			(b"\x89PNG\r\n\x1a\nIHDR".to_vec(), &["image/png"]),
 			(webm, &["video/webm", "audio/webm"]),
+			(padded, &["video/webm", "audio/webm"]),
 			(matroska, &[]),
+			(named_later, &[]),
+			(cut_short, &[]),
+			(vec![0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x00], &[]),
 			(ftyp(&[b"mp42", b"isom", b"mp42"]), mp4),
 			(ftyp(&[b"XXXX", b"3gp5"]), mp4),
 			(ftyp(&[b"qt  ", b"qt  "]), &["video/quicktime"]),

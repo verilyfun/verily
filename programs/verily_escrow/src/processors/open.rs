@@ -51,8 +51,12 @@ impl<'a> ProcessAccountInfos<'a> for OpenEscrowAccounts<'a> {
 		if args.arbiter == creator {
 			return Err(EscrowError::InvalidArbiter.into());
 		}
+		let now = now()?;
+		if now >= args.open_before.get() {
+			return Err(EscrowError::OpenDeadlinePassed.into());
+		}
 		let expires_at = args.expires_at.get();
-		if expires_at <= now()? {
+		if expires_at <= now {
 			return Err(EscrowError::InvalidExpiry.into());
 		}
 		let amount_per_payout = args.amount_per_payout.get();

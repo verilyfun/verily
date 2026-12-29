@@ -1,20 +1,26 @@
 //! Resolve partner proof before opening any live capture controls.
 
-use leptoskit::prelude::{Element, Fragment, Get, Set, View};
+use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, Set, View, remember_keyed};
 use leptoskit::query::{
-	MutationScope, QueryFilter, QueryObserverOptions, use_query_client, use_query_with,
+	MutationScope, QueryClient, QueryFilter, Retry, use_mutation, use_query_client, use_query_with,
 };
 use leptoskit::rpc::FnError;
-use leptoskit::rpc::client::{Args, mutation_scope, query_scope};
+use leptoskit::rpc::client::{Args, mutation_scope};
 use verily_ink::sketches;
 
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::{AppProofPhase, AttemptStatus, valid_pull_reference};
-use crate::ops::{AppProofStatus, ListMyAttempts, RequestAppVerification};
+use crate::ops::{
+	AppLinkCode, AppProofStatus, GetAction, ListAvailableActions, ListMyAttempts,
+	RequestAppVerification,
+};
+use crate::routes::apps::index::copyable_code;
 use crate::routes::r::request::{self, Journey};
 use crate::routes::{Capture, Navigation, Route};
-use crate::state::{mutation, remember};
+use crate::state::query_scope;
+use crate::state::{mutation, remember, visit_options};
+use crate::theme;
 use crate::theme::Role;
 
 /// Only a resolved phone requirement can fall through to the viewfinder.
@@ -24,14 +30,18 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 		attempt_id: route.attempt.clone(),
 		requirement_id: route.requirement.clone(),
 	});
-	let scope = query_scope::<AppProofStatus>();
+	// A refusal is an answer. Asking again only delays it.
+	let retry = Retry::decide(|failures, error| failures < 3 && !is_over(error));
+	let scope = query_scope::<AppProofStatus>().with_retry(retry);
+	let mut options = visit_options(&scope, &args);
 	// The cache keeps the scope options from the first load, before we know
 	// the phase. Only the observer showing Checking should poll.
-	let mut options = QueryObserverOptions::new();
-	if matches!(
-		use_query_client().get_query_data(&scope, &args),
-		Some(Some((_, AppProofPhase::Checking)))
-	) {
+	let checking = use_query_client()
+		.get_query_state(&scope, &args)
+		.filter(|known| !known.error.as_ref().is_some_and(is_over))
+		.and_then(|known| known.data.flatten())
+		.is_some_and(|(_, phase)| phase == AppProofPhase::Checking);
+	if checking {
 		options = options.with_refetch_interval(std::time::Duration::from_secs(5));
 	}
 	let proof = use_query_with(scope, move || args.clone(), options);
@@ -41,6 +51,24 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 		}
 	};
 
+	if proof.error().is_some_and(|error| is_over(&error)) {
+		// It was paused, or its App was turned off, since the attempt began.
+		return Some(chrome::Page(
+			Fragment::new()
+				.with(chrome::Heading(
+					l10n.capture_action_closed_title(),
+					Some(l10n.capture_action_closed_body().to_owned()),
+				))
+				.with(
+					chrome::Primary::builder()
+						.label(l10n.action_app_check_again())
+						.disabled(proof.is_fetching())
+						.on_press(retry)
+						.seed(821)
+						.build(),
+				),
+		));
+	}
 	if proof.is_error() {
 		return Some(chrome::Page(Fragment::new().with(chrome::Failed(
 			l10n.action_load_failed_title(),
@@ -85,10 +113,13 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 		),
 	};
 
+	let code = matches!(state, AppProofPhase::LinkFirst | AppProofPhase::AwaitPush)
+		.then(|| link_code(route, &partner, mutation_scope::<AppLinkCode>()));
 	Some(chrome::Page(
 		Fragment::new()
 			.with(chrome::Heading(title, None))
 			.with(chrome::Body(body))
+			.with(code)
 			.with(if state == AppProofPhase::Expired {
 				outcome_button(route, navigation, AttemptStatus::Rejected)
 			} else {
@@ -100,6 +131,97 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 					.build()
 			}),
 	))
+}
+
+/// Whether the action's App can't confirm this attempt any more, or not now.
+fn is_over(error: &FnError) -> bool {
+	error.message() == "appProofUnavailable"
+}
+
+/// Asks again how the App's proof stands.
+async fn read_again(client: &QueryClient, attempt_id: String, requirement_id: String) {
+	let status = Args::new(AppProofStatus {
+		attempt_id,
+		requirement_id,
+	});
+	client
+		.invalidate_query(&query_scope::<AppProofStatus>(), &status)
+		.await;
+}
+
+/// The link code on this visit.
+#[derive(Clone, PartialEq)]
+enum LinkCode {
+	Hidden,
+	Asked,
+	Failed,
+	Shown(String),
+}
+
+/// The code that tells the App whom to confirm, once the person asks for it.
+/// Apps that link accounts by themselves don't need it.
+fn link_code(
+	route: &Capture,
+	partner: &str,
+	scope: MutationScope<AppLinkCode, String, FnError>,
+) -> Element {
+	let l10n = use_l10n();
+	// It goes when the person leaves. Removing the link ends the code, so a
+	// kept one could tell the App about nobody.
+	let key = (&route.attempt, &route.requirement);
+	let code = remember_keyed(&key, || LinkCode::Hidden);
+	let ask = use_mutation(
+		scope
+			.with_on_success(move |args| {
+				let _ = code.try_set(LinkCode::Shown(args.data));
+			})
+			.with_on_error_async(move |args| async move {
+				let _ = code.try_set(LinkCode::Failed);
+				if is_over(&args.error) {
+					let sent = args.variables;
+					read_again(&args.client, sent.attempt_id, sent.requirement_id).await;
+				}
+			}),
+	);
+	let state = code.get();
+	if let LinkCode::Shown(code) = state {
+		return chrome::Card(
+			827,
+			Fragment::new()
+				.with(chrome::Title(l10n.action_link_code_title(partner)))
+				.with(chrome::Body(l10n.action_link_code_body(partner)))
+				.with(copyable_code(
+					code,
+					&l10n.action_link_code_title(partner),
+					l10n.action_link_code_copy(),
+					829,
+				))
+				.with(chrome::Muted(l10n.action_link_code_privacy(partner))),
+		);
+	}
+	let route = route.clone();
+	View()
+		.class(theme::STACK)
+		.child(chrome::Muted(l10n.action_link_code_ask(partner)))
+		.children((state == LinkCode::Failed).then(|| chrome::Body(l10n.action_link_code_failed())))
+		.child(
+			chrome::Quiet::builder()
+				.label(l10n.action_link_code_show())
+				.disabled(state == LinkCode::Asked)
+				.on_press(move || {
+					if code.get_untracked() != LinkCode::Asked {
+						// First, because a write redraws the page in a browser,
+						// and that ends `ask`.
+						ask.mutate(AppLinkCode {
+							attempt_id: route.attempt.clone(),
+							requirement_id: route.requirement.clone(),
+						});
+						code.set(LinkCode::Asked);
+					}
+				})
+				.seed(831)
+				.build(),
+		)
 }
 
 fn ask_partner(
@@ -114,20 +236,23 @@ fn ask_partner(
 	let reference = remember(&key, String::new);
 	let ask = mutation(
 		&format!("{key}.submit"),
-		scope.with_on_success_async(move |args| async move {
-			let status = Args::new(AppProofStatus {
-				attempt_id: args.variables.attempt_id,
-				requirement_id: args.variables.requirement_id,
-			});
-			args.client
-				.invalidate_query(&query_scope::<AppProofStatus>(), &status)
-				.await;
-			reference.set(String::new());
-		}),
+		scope
+			.with_on_success_async(move |args| async move {
+				let sent = args.variables;
+				read_again(&args.client, sent.attempt_id, sent.requirement_id).await;
+				reference.set(String::new());
+			})
+			.with_on_error_async(move |args| async move {
+				if is_over(&args.error) {
+					let sent = args.variables;
+					read_again(&args.client, sent.attempt_id, sent.requirement_id).await;
+				}
+			}),
 	);
 	let busy = refreshing || ask.is_pending();
 	let reference_label = l10n.action_pull_reference_label();
 	let valid = valid_pull_reference(&reference.get());
+	let code = link_code(route, partner, mutation_scope::<AppLinkCode>());
 	let route = route.clone();
 	let (title, body, label) = if retry {
 		(
@@ -181,7 +306,9 @@ fn ask_partner(
 						})
 						.seed(825)
 						.build(),
-				),
+				)
+				// Once the App has been asked, how that went matters more.
+				.with((!retry).then_some(code)),
 		)
 		.build()
 }
@@ -272,7 +399,8 @@ fn outcome_button(route: &Capture, navigation: &Navigation, status: AttemptStatu
 					client.remove_queries(QueryFilter::key(&request::requests(), &request.request));
 				}
 				client.remove_queries(QueryFilter::scope(&query_scope::<ListMyAttempts>()));
-				journey.advance(&current, &destination);
+				client.remove_queries(QueryFilter::scope(&query_scope::<ListAvailableActions>()));
+				client.remove_queries(QueryFilter::scope(&query_scope::<GetAction>()));
 				navigation.replace(destination.clone());
 			}
 		})
@@ -288,24 +416,35 @@ mod tests {
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::partner_test::{button, tester};
+
+	fn status() -> Args<AppProofStatus> {
+		Args::new(AppProofStatus {
+			attempt_id: "attempt".into(),
+			requirement_id: "partner".into(),
+		})
+	}
+
 	fn proof_screen(phase: AppProofPhase) -> WidgetTester {
 		crate::test_runtime::install();
+		let client = QueryClient::new();
+		client.set_query_data(
+			&query_scope::<AppProofStatus>(),
+			status(),
+			Some(("Hiker".into(), phase)),
+		);
+		screen(client)
+	}
+
+	/// The page, with what `client` knows.
+	fn screen(client: QueryClient) -> WidgetTester {
 		let owner = Owner::new();
 		let store = crate::state::Store::default();
-		let client = QueryClient::new();
+		let visit = leptoskit::remember::ScreenState::new();
 		let route = Capture {
 			attempt: "attempt".into(),
 			requirement: "partner".into(),
 		};
-		client.set_query_data(
-			&query_scope::<AppProofStatus>(),
-			AppProofStatus {
-				attempt_id: route.attempt.clone(),
-				requirement_id: route.requirement.clone(),
-			}
-			.into(),
-			Some(("Hiker".into(), phase)),
-		);
 		let nav = Navigation::new(route.clone());
 		WidgetTester::new(
 			move || {
@@ -314,7 +453,10 @@ mod tests {
 					provide_context(store.clone());
 					crate::l10n::L10n::new(&[]).provide();
 					client.provide();
-					page(&route, &nav).expect("partner proof must never open a sensor")
+					visit.provide();
+					visit
+						.build(|| page(&route, &nav))
+						.expect("partner proof must never open a sensor")
 				})
 			},
 			390.0,
@@ -376,6 +518,301 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn an_action_whose_app_was_turned_off_says_that_it_takes_no_proof() {
+		const OVER: &str = "This action isn't taking proof right now";
+		const FAILED: &str = "We couldn't open this action";
+		for (code, shown) in [
+			("appProofUnavailable", [1, 0]),
+			("private diagnostic", [0, 1]),
+		] {
+			crate::test_runtime::install();
+			let client = QueryClient::new();
+			let server = leptoskit::query::QueryScope::new(move |_: Args<AppProofStatus>| {
+				let refusal = FnError::Server(code.into());
+				std::future::ready(Err::<Option<(String, AppProofPhase)>, _>(refusal))
+			})
+			.with_name(query_scope::<AppProofStatus>().name())
+			.with_retry(false);
+			let waiting = Some(("Hiker".into(), AppProofPhase::AwaitPush));
+			client.set_query_data(&server, status(), waiting);
+			let observer = Owner::new();
+			let _proof = observer.with(|| {
+				client.provide();
+				leptoskit::query::use_query(server.clone(), status)
+			});
+			drop(client.invalidate_query(&server, &status()));
+			crate::test_runtime::settle();
+			let ui = screen(client);
+			let found = [OVER, FAILED].map(|title| ui.find_all(&Finder::text(title)).len());
+			assert_eq!(found, shown, "{code}: {}", ui.tree());
+			let again = ui.find_all(&button("Check again")).len();
+			assert_eq!(again, shown[0], "{code}");
+		}
+	}
+
+	#[test]
+	fn a_refusal_is_not_asked_for_again_with_every_redraw() {
+		crate::test_runtime::set_clock(1_000);
+		let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let count = asked.clone();
+		let server = leptoskit::query::QueryScope::new(move |_: Args<AppProofStatus>| {
+			count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			let refusal = FnError::Server("appProofUnavailable".into());
+			std::future::ready(Err::<Option<(String, AppProofPhase)>, _>(refusal))
+		})
+		.with_name(query_scope::<AppProofStatus>().name())
+		.with_retry(false);
+		let known = std::rc::Rc::new(std::cell::OnceCell::new());
+		let route = Capture {
+			attempt: "attempt".into(),
+			requirement: "partner".into(),
+		};
+		let nav = Navigation::new(route.clone());
+		let (seen, answer) = (known.clone(), server.clone());
+		let mut ui = tester(move || {
+			seen.get_or_init(|| {
+				let client = use_query_client();
+				let waiting = Some(("Hiker".into(), AppProofPhase::AwaitPush));
+				client.set_query_data(&answer, status(), waiting);
+				client
+			});
+			page(&route, &nav).unwrap()
+		});
+		drop(known.get().unwrap().invalidate_query(&server, &status()));
+		for _ in 0..5 {
+			crate::test_runtime::settle();
+			ui.pump();
+		}
+		assert!(
+			ui.tree()
+				.contains("This action isn't taking proof right now")
+		);
+		assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+		ui.tap(&button("Check again")).unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+	}
+
+	/// The page turns to what `AppProofStatus` says then, so its text and its
+	/// buttons agree.
+	#[test]
+	fn a_request_that_the_app_can_no_longer_answer_asks_how_the_proof_stands() {
+		for (code, again) in [("appProofUnavailable", true), ("private diagnostic", false)] {
+			for label in ["Show my link code", "I did it"] {
+				let refusal = FnError::Server(code.into());
+				let (code_refusal, ask_refusal) = (refusal.clone(), refusal);
+				let code_scope = MutationScope::new(move |_: AppLinkCode| {
+					std::future::ready(Err::<String, _>(code_refusal.clone()))
+				});
+				let ask_scope = MutationScope::new(move |_: RequestAppVerification| {
+					std::future::ready(Err::<(), _>(ask_refusal.clone()))
+				});
+				let route = Capture {
+					attempt: "attempt".into(),
+					requirement: "partner".into(),
+				};
+				let client = QueryClient::new();
+				let known = client.clone();
+				let mut ui = tester(move || {
+					known.provide();
+					if label == "I did it" {
+						ask_partner(&route, "Hiker", false, false, ask_scope.clone())
+					} else {
+						link_code(&route, "Hiker", code_scope.clone())
+					}
+				});
+				let waiting = Some(("Hiker".into(), AppProofPhase::Ready));
+				client.set_query_data(&query_scope::<AppProofStatus>(), status(), waiting);
+				ui.tap(&button(label)).unwrap();
+				crate::test_runtime::settle();
+				let proof = client.get_query_state(&query_scope::<AppProofStatus>(), &status());
+				let asked = proof.unwrap().meta.is_invalidated;
+				assert_eq!(asked, again, "{label}: {code}");
+			}
+		}
+	}
+
+	#[test]
+	fn the_link_code_is_offered_until_the_app_was_asked() {
+		for (phase, offered) in [
+			(AppProofPhase::LinkFirst, true),
+			(AppProofPhase::AwaitPush, true),
+			(AppProofPhase::Ready, true),
+			(AppProofPhase::Checking, false),
+			(AppProofPhase::Retry, false),
+			(AppProofPhase::Expired, false),
+			(AppProofPhase::Outcome(AttemptStatus::Rejected), false),
+			(AppProofPhase::Outcome(AttemptStatus::Verified), false),
+		] {
+			let ui = proof_screen(phase);
+			assert_eq!(
+				ui.tree().contains("If Hiker asks for a code, get it here."),
+				offered,
+				"{phase:?}"
+			);
+			assert_eq!(
+				ui.find_all(&button("Show my link code")).len(),
+				usize::from(offered)
+			);
+		}
+	}
+
+	#[test]
+	fn the_link_code_appears_when_asked_for_and_a_failure_can_be_repeated() {
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		let calls = Arc::new(AtomicUsize::new(0));
+		let seen = calls.clone();
+		let scope = MutationScope::new(move |input: AppLinkCode| {
+			assert_eq!(
+				(input.attempt_id.as_str(), input.requirement_id.as_str()),
+				("attempt", "partner")
+			);
+			std::future::ready(if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+				Err(FnError::Server("private diagnostic".into()))
+			} else {
+				Ok("vls_ABCDEFGHIJKLMNOPQRSTUV".to_owned())
+			})
+		});
+		let route = Capture {
+			attempt: "attempt".into(),
+			requirement: "partner".into(),
+		};
+		let mut ui = tester(move || link_code(&route, "Hiker", scope.clone()));
+		assert_eq!(calls.load(Ordering::SeqCst), 0, "nobody asked for it yet");
+		ui.tap(&button("Show my link code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tree().contains("We couldn't get your code. Try again."));
+		assert!(!ui.tree().contains("private diagnostic"));
+		ui.tap(&button("Show my link code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		for words in [
+			"Your code for Hiker",
+			"Paste this into Hiker so it can confirm you.",
+			"vls_ABCDEFGHIJKLMNOPQRSTUV",
+			"This code is only for Hiker.",
+		] {
+			assert!(ui.tree().contains(words), "{words}: {}", ui.tree());
+		}
+		ui.find(&button("Copy code")).unwrap();
+		assert!(ui.find_all(&button("Show my link code")).is_empty());
+	}
+
+	#[test]
+	fn the_link_code_goes_when_the_person_leaves() {
+		use leptoskit::prelude::RwSignal;
+
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		let here = owner.with(|| RwSignal::new(true));
+		let scope = MutationScope::new(|_: AppLinkCode| {
+			std::future::ready(Ok::<_, FnError>("vls_ABCDEFGHIJKLMNOPQRSTUV".to_owned()))
+		});
+		let route = Capture {
+			attempt: "attempt".into(),
+			requirement: "partner".into(),
+		};
+		let mut ui = tester(move || {
+			if here.get() {
+				link_code(&route, "Hiker", scope.clone())
+			} else {
+				chrome::Body("Settings")
+			}
+		});
+		ui.tap(&button("Show my link code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tree().contains("vls_"));
+		// Meanwhile the person removes the link.
+		for shown in [false, true] {
+			here.set(shown);
+			ui.pump();
+		}
+		assert!(!ui.tree().contains("vls_"));
+		ui.tap(&button("Show my link code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tree().contains("vls_"));
+	}
+
+	#[test]
+	fn an_app_that_is_turned_off_while_it_checks_is_not_asked_about_every_five_seconds() {
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		// A failure that can pass is asked about again, for as long as it checks.
+		for (code, asks) in [("appProofUnavailable", 1), ("private diagnostic", 6)] {
+			crate::test_runtime::set_clock(1_800_000_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = asked.clone();
+			let server = leptoskit::query::QueryScope::new(move |_: Args<AppProofStatus>| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<Option<(String, AppProofPhase)>, _>(FnError::Server(
+					code.into(),
+				)))
+			})
+			.with_name(query_scope::<AppProofStatus>().name())
+			.with_retry(false);
+			let client = QueryClient::new();
+			let known = Some(("Hiker".into(), AppProofPhase::Checking));
+			client.set_query_data(&server, status(), known);
+			let mut ui = screen(client);
+			crate::test_runtime::settle();
+			ui.pump();
+			for _ in 0..5 {
+				crate::test_runtime::advance(std::time::Duration::from_secs(5));
+				ui.pump();
+			}
+			assert_eq!(asked.load(Ordering::SeqCst), asks, "{code}");
+		}
+	}
+
+	#[test]
+	fn leaving_the_answer_forgets_every_list_that_says_how_far_someone_got() {
+		crate::test_runtime::install();
+		let route = Capture {
+			attempt: "attempt".into(),
+			requirement: "partner".into(),
+		};
+		let client = QueryClient::new();
+		let everything = ListAvailableActions {
+			filter: crate::model::ActionFilter::All,
+			latitude: None,
+			longitude: None,
+		};
+		let action = GetAction {
+			action_id: "river".into(),
+		};
+		client.set_query_data(
+			&query_scope::<ListAvailableActions>(),
+			everything.clone().into(),
+			Vec::new(),
+		);
+		client.set_query_data(
+			&query_scope::<GetAction>(),
+			action.clone().into(),
+			crate::partner_test::any_action(),
+		);
+		let nav = Navigation::new(route.clone());
+		let (shared, moved) = (client.clone(), nav.clone());
+		let mut ui = tester(move || {
+			shared.provide();
+			outcome_button(&route, &moved, AttemptStatus::Verified)
+		});
+		ui.tap(&button("Your attempts")).unwrap();
+		assert_eq!(nav.current(), Route::Me);
+		let list =
+			client.get_query_data(&query_scope::<ListAvailableActions>(), &everything.into());
+		assert!(list.is_none());
+		let page = client.get_query_data(&query_scope::<GetAction>(), &action.into());
+		assert!(page.is_none());
 	}
 
 	#[test]

@@ -96,15 +96,38 @@ Only one confirmation reads a proof's bytes at a time. Each one counts, whether
 it passes or not, and holds a lease that lapses after ten minutes if the server
 stops halfway. When two recordings of one proof arrive together, one is checked
 and the other is told to try again. An upload can still be confirmed after its
-URL expires, until retention removes it.
+URL expires. An hour before retention may delete it, the server stops signing,
+confirming and accepting it, so nothing that starts in time finds its bytes
+gone. A recording that was reserved before its capture window opened, beyond two
+minutes for the clocks, is not proof for that window.
 
 ## Retention
 
-Evidence is kept for 7 days; an open appeal extends it to at most 30 days.
+Evidence is kept for 7 days. After that it stays only while somebody still
+needs it:
+
+- until a check or a reviewer has decided;
+- while a large payout waits for a reviewer;
+- until an hour after the time to appeal a refusal ends, which is a week after
+  it, however late it came. The sweep and the limit ask the same function
+  (`appeal_ends`), and the hour is for an appeal that was sent at the last
+  moment and gets stored after it;
+- for at most 30 days after an appeal was opened. Nobody can accept the appeal
+  after that, only turn it down;
+- for at most 30 days while the attempt is unfinished. That holds after the
+  action has ended too, because somebody who sent all of their proof in time can
+  still finish then.
+
+When the file of an unfinished attempt goes, the person is asked for that proof
+again. Otherwise they could finish the attempt with the rest, and no reviewer
+could decide it. The old proof's row stays, under a key of its own, with its
+digest and decisions.
+
 `verily_backend::jobs` sweeps evidence, and recordings that never became proof,
 in bounded batches via `rpc::cron`. A recording's row goes only after every
 stored version of it is deleted, so a storage failure, or a list of versions
-that can't be read in full, is retried. Decisions, digests, and audit rows
+that can't be read in full, is retried. Storage that stays silent for 30 seconds
+counts as a failure, and a sweep stops asking after two minutes. Decisions, digests, and audit rows
 outlive the bytes.
 
 ## Backblaze setup (staging and production)
@@ -112,9 +135,7 @@ outlive the bytes.
 - One private (`allPrivate`) bucket per environment, with versioning on.
 - A bucket-scoped application key restricted to the `action-evidence/`
   prefix, with exactly `deleteFiles`, `listBuckets`, `listFiles`,
-  `readBuckets`, `readFiles`, and `writeFiles`. The server reads the bucket's
-  versioning when it starts, which Backblaze refuses without `readBuckets`.
-  Never reuse an account-wide key.
+  `readFiles`, and `writeFiles`. Never reuse an account-wide key.
 - Secrets: `VERILY_B2_ENDPOINT`, `VERILY_B2_REGION`, `VERILY_B2_BUCKET`,
   `VERILY_B2_KEY_ID`, `VERILY_B2_APPLICATION_KEY`, resolved through Monosecret
   (optional in development, required in staging and production).

@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 
 use chrono::DateTime;
-use chrono::Utc;
 use hmac::Hmac;
 use hmac::Mac;
 use leptoskit_auth::Account as AuthAccount;
@@ -242,14 +241,13 @@ async fn assess(
 	{
 		return Ok(disposition_of(&stored.disposition));
 	}
-	let now = Utc::now();
 	let candidate = candidate(connection, evidence, phase).await?;
-	let history = history(connection, evidence, &candidate.observation, now).await?;
+	let history = history(connection, evidence, &candidate.observation).await?;
 	let Assessment {
 		disposition,
 		score,
 		signals,
-	} = abuse::assess(&candidate, &history, now);
+	} = abuse::assess(&candidate, &history);
 	NewAbuseAssessmentRow {
 		action_id: Id::from_uuid(candidate.observation.action),
 		assessment_key,
@@ -407,31 +405,31 @@ async fn replayed(
 	Ok(!earlier.is_empty())
 }
 
-/// The last day of proof that shares this one's account or phone, and of
-/// check-ins for the same action at the same moment as this one, if it is one.
+/// The proof that came in within a day of this one from the same account or
+/// phone, and the check-ins for the same action at the same moment as this one, if it is one.
 /// Reading a busy action's other proof would only use up the limit.
 async fn history(
 	connection: &impl Read,
 	evidence: Id<Evidence>,
 	proof: &Observation,
-	now: DateTime<Utc>,
 ) -> Result<Vec<Observation>, DbError> {
 	connection
 		.fetch(Statement::new(
 			format!(
 				"SELECT {OBSERVED}
-				 WHERE e.submitted_at >= $1 AND e.id <> $2 AND (
-					a.participant_id = $3
-					OR (e.capture_key_id = $4
+				 WHERE e.submitted_at BETWEEN $1 AND $2 AND e.id <> $3 AND (
+					a.participant_id = $4
+					OR (e.capture_key_id = $5
 						AND e.capture_key_storage IN ('strongBox', 'trustedEnvironment'))
-					OR (a.action_id = $5 AND e.kind = 'location'
-						AND e.captured_at BETWEEN $6 AND $7)
+					OR (a.action_id = $6 AND e.kind = 'location'
+						AND e.captured_at BETWEEN $7 AND $8)
 				 )
 				 ORDER BY e.submitted_at DESC LIMIT {}",
 				abuse::HISTORY_LIMIT + 1
 			),
 			vec![
-				Value::Timestamp(now - abuse::HISTORY_WINDOW),
+				Value::Timestamp(proof.submitted_at - abuse::HISTORY_WINDOW),
+				Value::Timestamp(proof.submitted_at + abuse::HISTORY_WINDOW),
 				Value::Uuid(evidence.uuid()),
 				Value::Uuid(proof.account),
 				proof.device.clone().map_or(Value::Null, Value::Text),
