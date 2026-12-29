@@ -123,11 +123,15 @@ source_of() {
 
 source_commit="$(set -e; source_of "$@")"
 commit="$(git rev-parse --verify "$1^{commit}")"
-if [ "$source_commit" != "$commit" ]; then
+own_tag="v$(app_version "$commit")"
+# A commit of `main` is a release once it has the tag of its own version. Before
+# that it may have the build number of the last release, which the sync brings.
+if [ "$source_commit" != "$commit" ] ||
+	[ "$(git rev-parse --verify --quiet "refs/tags/$own_tag^{commit}")" = "$commit" ]; then
 	# The app stores refuse a build number they already have, and `main` can be
 	# one release behind when a cut starts. A stray tag is no release, so it
 	# blocks nothing.
-	build="$(git show "$commit:build.json" | jq -r .build)"
+	build="$(build_number "$commit")"
 	git tag --list 'v*' >"$tmp/tags"
 	while read -r tag; do
 		[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue

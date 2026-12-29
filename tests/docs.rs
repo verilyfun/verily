@@ -1347,6 +1347,7 @@ impl ReleaseFixture {
 			"repo/.leptoskitignore",
 			".env.example\nverily_verification/tests/key_attestation/vectors/\n",
 		);
+		fixture.write("repo/build.json", "{\"build\": 1}\n");
 		fixture.git(&["init", "--quiet", "--initial-branch=main"]);
 		fixture.git(&["add", "."]);
 		fixture.git(&["commit", "--quiet", "-m", "release"]);
@@ -1743,7 +1744,6 @@ fn a_release_cut_ships_the_commit_it_froze() {
 	// The commit to release, and one that landed after it.
 	fixture.write("repo/Cargo.toml", &manifest("1.0.0"));
 	fixture.write("repo/Cargo.lock", &lock("1.0.0"));
-	fixture.write("repo/build.json", "{\"build\": 1}\n");
 	fixture.git(&["add", "."]);
 	fixture.git(&["commit", "--quiet", "-m", "feat: ready"]);
 	let base = fixture.git(&["rev-parse", "HEAD"]);
