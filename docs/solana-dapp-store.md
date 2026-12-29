@@ -18,6 +18,15 @@ commit with `shipped_sha`, the commit of the APK people have from the store.
 | Only server, web, iOS, desktop, docs, tests or tooling    | Nothing is submitted                                     |
 | Anything the classifier can't place, even beside a change | The run fails. Nothing is submitted until handled        |
 
+A [graduated release](deploying.md#graduate-a-commit-to-production) is a commit
+of its own that never lands on `main`. The copy on `main` of
+[`tool/release_source.sh`](../tool/release_source.sh) names the commit of `main`
+whose code it ships, and refuses it when anything but the version, the build
+number, the notes and monochange's release record differs. The history that must
+declare a change, the signing check and the order of two releases go by that
+commit. The APK is built from the release commit, and `shipped_sha` names that one
+too.
+
 **CodePush never reaches dApp Store users.** LeptosKit's strict CodePush tracks
 accept only `internal` and `direct` distribution and exclude every store, so
 even once `[codepush]` is configured a dApp Store install gets no interface
@@ -135,13 +144,14 @@ The same rule holds three times, each read by trusted code:
    the base commit's `route.sh`, not the pull request's, on the change from the
    merge base. Only the pull request that adds the router meets a base without
    one and uses its own.
-2. **The plan.** Every commit on `main` since `shipped_sha` that changes the app
-   must add its own breaking changeset, read from that commit. A changeset in
-   another commit doesn't declare it, and the release may have consumed it
-   since. The release's version must then break compatibility with the shipped
-   one under Cargo's SemVer rule, which this repository's versions follow: the
-   major version from 1.0.0, the minor before it (0.1.0 to 0.2.0), the patch
-   before 0.1.0. A release that kept compatibility didn't release the break.
+2. **The plan.** Every commit on `main` since the code of `shipped_sha` that
+   changes the app must add its own breaking changeset, read from that commit. A
+   changeset in another commit doesn't declare it, and the release may have
+   consumed it since. The release's version must then break compatibility with
+   the shipped one under Cargo's SemVer rule, which this repository's versions
+   follow: the major version from 1.0.0, the minor before it (0.1.0 to 0.2.0),
+   the patch before 0.1.0. A release that kept compatibility didn't release the
+   break.
 3. **The submission.** The submit job asks again just before it submits.
 
 ## Signing and submission

@@ -6,12 +6,13 @@ run-name: android-store ${{ github.event.workflow_run.head_sha || github.sha }}
 #   tag push or the unprivileged `store-release-published` workflow_run from a
 #   later published stable release, all in main context, deduplicating both
 #   automatic routes for the same immutable commit;
-# - before any signing job runs, preflight requires origin/main ancestry, a
-#   clean exact HEAD, stable version agreement across root Cargo.toml,
-#   Cargo.lock and leptoskit.toml, a positive checked-in build.json counter,
-#   tag v<app.version> peeled to exact HEAD, a published, non-draft,
-#   non-prerelease GitHub release for that tag, and passed signing readiness.
-#   GitHub API errors fail closed;
+# - before any signing job runs, preflight requires a commit on origin/main or
+#   a release cut of one (tool/release_source.sh), a clean exact HEAD, stable
+#   version agreement across root Cargo.toml, Cargo.lock and leptoskit.toml, a
+#   positive checked-in build.json counter, tag v<app.version> peeled to exact
+#   HEAD, a published, non-draft, non-prerelease GitHub release for that tag,
+#   and signing readiness that passed on the main commit. GitHub API errors
+#   fail closed;
 # - manual workflow_dispatch from main is a public, credential-free unsigned
 #   dry-run only (dry_run must stay true).
 #
@@ -119,7 +120,12 @@ jobs:
           [[ $(git rev-parse HEAD) == "$expected_sha" ]] || die "checked out commit does not match expected $expected_sha"
           [[ -z "$(git status --porcelain)" ]] || die "checkout has working tree changes"
           git cat-file -e "$expected_sha^{commit}" 2>/dev/null || die "expected commit is missing"
-          git merge-base --is-ancestor "$expected_sha" "$origin_main" || die "commit $expected_sha is not on origin/main"
+          # The copy on main decides, never the one in the release it checks.
+          release_source="$(git show "$origin_main:tool/release_source.sh" 2>/dev/null)" ||
+            die "origin/main has no tool/release_source.sh"
+          source_sha="$(bash -c "$release_source" release_source.sh "$expected_sha")" ||
+            die "commit $expected_sha is not on origin/main, and no release cut of it"
+          [[ $source_sha =~ ^[0-9a-f]{40}$ ]] || die "tool/release_source.sh on main named no commit"
           if [[ ${EVENT_NAME:-} == workflow_dispatch ]]; then
             [[ $origin_main == "$expected_sha" ]] || die "manual dry-run commit is not immutable origin/main"
           fi
@@ -257,7 +263,7 @@ jobs:
               printf 'signing=false\n' >>"$GITHUB_OUTPUT"
               exit 0
             fi
-            bash tool/store/check_signing_readiness.sh "$expected_sha" ||
+            bash tool/store/check_signing_readiness.sh "$source_sha" ||
               die "signing readiness did not succeed for release commit $expected_sha"
           fi
           {
@@ -372,13 +378,17 @@ jobs:
           [[ $(git rev-parse HEAD) == "$EXPECTED_SHA" ]] || die "checked out commit does not match the verified SHA"
           [[ -z "$(git status --porcelain)" ]] || die "checkout has working tree changes"
           git cat-file -e "$EXPECTED_SHA^{commit}" 2>/dev/null || die "verified commit is missing"
-          git merge-base --is-ancestor "$EXPECTED_SHA" "$origin_main" || die "verified commit is not on origin/main"
+          release_source="$(git show "$origin_main:tool/release_source.sh" 2>/dev/null)" ||
+            die "origin/main has no tool/release_source.sh"
+          source_sha="$(bash -c "$release_source" release_source.sh "$EXPECTED_SHA")" ||
+            die "verified commit is not on origin/main, and no release cut of it"
+          [[ $source_sha =~ ^[0-9a-f]{40}$ ]] || die "tool/release_source.sh on main named no commit"
           tag_commit="$(git rev-parse --verify "refs/tags/v${EXPECTED_VERSION}^{commit}" 2>/dev/null)" || die "missing release tag v$EXPECTED_VERSION"
           [[ $tag_commit == "$EXPECTED_SHA" ]] || die "release tag does not point to the verified immutable SHA"
           bash tool/store/check_release_version.sh --root "$PWD" \
             --expect-version "$EXPECTED_VERSION" \
             --expect-build "$EXPECTED_BUILD_NUMBER"
-          bash tool/store/check_signing_readiness.sh "$EXPECTED_SHA" ||
+          bash tool/store/check_signing_readiness.sh "$source_sha" ||
             die "signing readiness did not succeed for release commit $EXPECTED_SHA"
           printf 'Re-verified immutable release commit %s tag v%s build %s via %s and signing readiness before repository scripts.\n' "$EXPECTED_SHA" "$EXPECTED_VERSION" "$EXPECTED_BUILD_NUMBER" "$route"
 
@@ -403,7 +413,7 @@ jobs:
             exit 1
           fi
           monosecret --file tool/store/android/monosecret.toml \
-            --reason "Verily signed Play AAB $EXPECTED_VERSION build $BUILD_NUMBER from immutable main commit $EXPECTED_SHA" \
+            --reason "Verily signed Play AAB $EXPECTED_VERSION build $BUILD_NUMBER from immutable release commit $EXPECTED_SHA" \
             run --profile play_aab \
             --include PLAY_KEYSTORE_BASE64 \
             --include PLAY_KEYSTORE_PASSWORD \

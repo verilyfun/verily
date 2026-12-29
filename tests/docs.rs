@@ -1884,6 +1884,28 @@ fn a_tag_cannot_stand_in_for_main() {
 }
 
 #[test]
+fn a_check_of_a_release_counts_only_when_it_names_a_commit() {
+	let root = repo_root();
+	for (path, uses) in [
+		(".github/workflows/android-store.yml", 2),
+		(".github/workflows/ios-store.yml", 2),
+		(".github/workflows/release.yml", 1),
+		("tool/store/android/release.sh", 1),
+	] {
+		let text = fs::read_to_string(root.join(path)).expect("failed to read a store workflow");
+		let count = |what: &str| text.matches(what).count();
+		assert_eq!(
+			(
+				count("bash -c \"$release_source\""),
+				count("$source_sha =~ ^[0-9a-f]{40}$")
+			),
+			(uses, uses),
+			"{path}: an empty tool/release_source.sh succeeds, so each answer must be one commit"
+		);
+	}
+}
+
+#[test]
 fn graduating_releases_only_what_main_and_staging_have_seen() {
 	let root = repo_root();
 	let read = |path: &str| {

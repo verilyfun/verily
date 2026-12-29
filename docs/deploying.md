@@ -374,3 +374,13 @@ policy: pushing a `v*` tag uploads store drafts only when `[publish]` tables
 exist in [`leptoskit.toml`](../leptoskit.toml), and submitting to review or
 release stays a manual `workflow_dispatch` with `submit` enabled. Production
 deploy does not change or bypass that workflow.
+
+Publishing a release also builds the signed phone apps, for a graduated release
+too. [`ios-store.yml`](../.github/workflows/ios-store.yml) and
+[`android-store.yml`](../.github/workflows/android-store.yml) ask `main`'s copy
+of `tool/release_source.sh` whose code the release ships before they run
+anything from it, and require that the
+[signing check](../.github/workflows/signing-readiness.yml) passed on that commit
+of `main`. They sign the apps and send nothing to a store. The signed Android
+bundle stays with its run for 7 days, and because this repository is public,
+anyone signed in to GitHub can download it.

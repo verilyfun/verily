@@ -172,7 +172,9 @@ git -C "$FIXTURE" init -q -b main
 version_files 0.1.0 1
 mkdir -p "$FIXTURE/tool/store/solana"
 cp "$ROOT/tool/store/check_release_version.sh" "$FIXTURE/tool/store/"
-put tool/store/check_signing_readiness.sh '[ ! -f "$STATE/not-ready" ]'
+cp "$ROOT/tool/release_source.sh" "$FIXTURE/tool/"
+put tool/store/check_signing_readiness.sh 'printf "%s\n" "$1" >"$STATE/ready.log"
+[ ! -f "$STATE/not-ready" ]'
 put verily_capture/src/lib.rs '// plugin'
 put verily_app/src/home.rs '// screen'
 put .changeset/old.md '---
@@ -941,6 +943,89 @@ expect_fail "another planned version" "not the planned 0.3.0 build 2" authorize 
 expect_fail "another planned build" "not the planned 0.2.0 build 3" authorize "$DECLARED" --build-number 3
 expect_fail "final submission rechecks the declaration" "without adding a changeset" authorize "$NATIVE"
 expect_fail "final submission rechecks the route" "no longer needs a native release" authorize "$GUEST"
+
+# ---------------------------------------------------------------------------
+# A graduated release: a cut of a commit on main, on a branch of its own.
+# ---------------------------------------------------------------------------
+# cut_release <name> <main commit> <from> <version> <build>: what monochange writes.
+cut_release() {
+	local file
+	g checkout -q -B "$1" "$2"
+	for file in Cargo.toml Cargo.lock leptoskit.toml; do
+		awk -v from="version = \"$3\"" -v to="version = \"$4\"" '
+			$0 == "[package]" || $0 == "[app]" || $0 == "name = \"verily_kit\"" { here = 1 }
+			here && $0 == from { $0 = to; here = 0 }
+			{ print }' "$FIXTURE/$file" >"$TMP/cut"
+		cat "$TMP/cut" >"$FIXTURE/$file"
+	done
+	put build.json "{\"build\": $5}"
+	put CHANGELOG.md "# $4"
+	put ".monochange/releases/$4/release.json" "{\"version\":\"$4\",\"cut_base_commit\":\"$2\"}"
+	g rm -q --ignore-unmatch .changeset/camera.md .changeset/widget.md
+	commit "release $4"
+}
+g checkout -q -B ahead "$SHIPPED"
+put verily_capture/android/Camera.kt 'class Camera'
+breaking_note .changeset/camera.md
+CAMERA="$(commit "a new camera")"
+put verily_backend/src/jobs.rs '// server'
+commit "a server change" >/dev/null
+g checkout -q -B later
+put verily_capture/android/Widget.kt 'class Widget'
+breaking_note .changeset/widget.md
+WIDGET="$(commit "a new widget")"
+put verily_capture/android/Quiet.kt 'class Quiet'
+QUIET="$(commit "an undeclared native change")"
+GRADUATED="$(cut_release graduated "$CAMERA" 0.1.0 0.2.0 2)"
+NEXT="$(cut_release next "$WIDGET" 0.1.0 0.3.0 3)"
+UNDECLARED="$(cut_release undeclared "$QUIET" 0.1.0 0.4.0 4)"
+g checkout -q -B tampered "$GRADUATED"
+put verily_capture/android/Camera.kt 'class Other'
+TAMPERED="$(commit tampered)"
+graduated() { route "$QUIET" "${@:2}" --candidate "$1"; }
+release_of() { # <tag> <commit>
+	g tag -f "$1" "$2" >/dev/null
+	jq -n --arg tag "$1" '{tag_name: $tag, draft: false, prerelease: false, published_at: "2026-12-01T00:00:00Z"}' >"$STATE/release.json"
+}
+reset_state
+release_of v0.2.0 "$GRADUATED"
+current_run 1 1 "$GRADUATED"
+expect_ok "a graduated release publishes" graduated "$GRADUATED" plan --tag-hint v0.2.0
+for line in publish=true route=native "sha=$GRADUATED" version=0.2.0 build_number=2 "baseline=$SHIPPED"; do
+	has "$line" "a graduated release"
+done
+[ "$(cat "$STATE/ready.log")" = "$CAMERA" ] || fail "signing readiness is about the commit on main, not $(cat "$STATE/ready.log")"
+planned=(--version 0.2.0 --build-number 2 --baseline "$SHIPPED" --package fun.verily.app --certificate "$CERT" --mint "$MINT" --publisher "$PUBLISHER")
+expect_ok "a graduated release may be submitted" graduated "$GRADUATED" authorize "${planned[@]}"
+has proceed=true "a graduated release may be submitted"
+expect_fail "a cut that changes code" "no release cut of it" graduated "$TAMPERED" plan --dry-run
+expect_fail "a cut of an undeclared change" "$QUIET changes the native Android app without adding a changeset" \
+	graduated "$UNDECLARED" plan --dry-run
+: >"$FIXTURE/tool/release_source.sh"
+expect_fail "a release check that says nothing" "named no commit" graduated "$GRADUATED" plan --dry-run
+rm "$FIXTURE/tool/release_source.sh"
+expect_fail "no release check" "no release cut of it" graduated "$GRADUATED" plan --dry-run
+cp "$ROOT/tool/release_source.sh" "$FIXTURE/tool/"
+
+# The next one follows it, though neither is an ancestor of the other.
+reset_state
+listing ".shipped_sha = \"$GRADUATED\" | .reconciled = [{sha: \"$GRADUATED\", run_id: 9, run_attempt: 1}]"
+release_of v0.3.0 "$NEXT"
+run 1 "$GRADUATED"
+attempt 1 1 '"completed"' '"success"' "$STARTED"
+current_run 2 1 "$NEXT"
+expect_ok "the release after a graduated one publishes" graduated "$NEXT" plan --tag-hint v0.3.0
+has publish=true "the release after a graduated one"
+has "baseline=$GRADUATED" "the release after a graduated one"
+listing ".shipped_sha = \"$NEXT\""
+expect_ok "an older graduated release" graduated "$GRADUATED" plan --dry-run
+has route=skip "an older graduated release"
+mentions "is already shipped, or a newer one is" "an older graduated release"
+listing
+expect_fail "a graduated release that isn't recorded as shipped blocks the next" "submitted $GRADUATED, which is not recorded as shipped" \
+	graduated "$NEXT" plan --tag-hint v0.3.0
+g tag -f v0.2.0 "$DECLARED" >/dev/null
+g tag -d v0.3.0 >/dev/null
 
 # ---------------------------------------------------------------------------
 # Pull request gate.

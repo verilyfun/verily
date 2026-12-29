@@ -183,7 +183,8 @@ need "$build" "Re-verify immutable origin commit and release tag before reposito
 need "$build" "route=release-signal" "signed signal source recheck"
 need "$build" "WORKFLOW_PATH:-} == .github/workflows/store-release-published.yml" "signed signal path reverify"
 need "$build" "signing requires a workflow_run on refs/heads/main" "signed main ref reverify"
-need "$build" "bash tool/store/check_signing_readiness.sh \"\$EXPECTED_SHA\"" "signed protected readiness recheck"
+need "$build" "bash tool/store/check_signing_readiness.sh \"\$source_sha\"" "signed protected readiness recheck"
+need "$build" 'git show "$origin_main:tool/release_source.sh"' "signed job asks the copy of the check on main"
 need "$build" "GH_TOKEN: \${{ github.token }}" "signed readiness read token"
 need "$build" "tool/store/check_release_version.sh --root \"\$PWD\"" "signed metadata recheck"
 need "$build" "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" "pinned artifact retention action"
@@ -328,6 +329,7 @@ EOF
 	printf '{\n  "build": %s\n}\n' "$build_number" >"$dir/build.json"
 	cp "$ROOT/tool/store/check_release_version.sh" "$dir/tool/store/check_release_version.sh"
 	cp "$ROOT/tool/store/check_signing_readiness.sh" "$dir/tool/store/check_signing_readiness.sh"
+	cp "$ROOT/tool/release_source.sh" "$dir/tool/release_source.sh"
 	git -C "$dir" add .; git -C "$dir" commit -q -m "fixture"
 	git -C "$dir" update-ref refs/remotes/origin/main HEAD
 	git -C "$dir" rev-parse HEAD
@@ -343,7 +345,7 @@ fixture_release_tag() {
 run_preflight() {
 	local label="$1" repo="$2"; shift 2
 	local sha_for_ready readiness_runs readiness_jobs
-	sha_for_ready="${HEAD_SHA:-${EXPECTED_SHA:-}}"
+	sha_for_ready="${READY_SHA:-${HEAD_SHA:-${EXPECTED_SHA:-}}}"
 	[ -n "$sha_for_ready" ] || sha_for_ready="$OTHER_SHA"
 	readiness_runs="${MOCK_READINESS_RUNS:-$(jq -cn --arg sha "$sha_for_ready" '{workflow_runs:[{id:12,head_sha:$sha,head_branch:"main",event:"push",path:".github/workflows/signing-readiness.yml",repository:{full_name:"verilyfun/verily"},head_repository:{full_name:"verilyfun/verily"},status:"completed",conclusion:"success",run_number:1,run_attempt:1,run_started_at:"2026-01-01T00:00:00Z"}]}')}"
 	readiness_jobs="${MOCK_READINESS_JOBS:-$(printf '%s\n' 'Reject inherited signing token' 'Android Play signing token present' 'iOS signing token present' | jq -R --arg sha "$sha_for_ready" '{name:.,head_sha:$sha,status:"completed",conclusion:"success"}' | jq -s '{jobs:.}')}"
@@ -576,7 +578,7 @@ for case in cargo-mismatch lock-mismatch bad-build missing-build wrong-package w
 		;;
 	missing-build)
 		rm "$repo/build.json"
-		needle="build.json is missing"
+		needle="build.json can't be read"
 		;;
 	wrong-package)
 		rm -rf "$repo"; EXPECTED_SHA="$(make_repo "$repo" 42 com.example.wrong)"
@@ -609,6 +611,78 @@ if (cd "$nonmain" && env PATH="$TMP/gate-bin:$BASE_PATH" \
 	fail "preflight accepted non-main commit"
 fi
 need "$(cat "$TMP/preflight-nonmain.log")" "not on origin/main" "non-main ancestry rejection"
+
+# A graduated release never lands on main. Its commit only sets the version of
+# the main commit it was cut from.
+make_cut() {
+	local dir="$1" base file
+	base="$(git -C "$dir" rev-parse HEAD)"
+	printf 'later\n' >"$dir/later.txt"
+	git -C "$dir" add later.txt; git -C "$dir" commit -q -m "feat: later"
+	git -C "$dir" update-ref refs/remotes/origin/main HEAD
+	git -C "$dir" checkout -q --detach "$base"
+	for file in Cargo.toml leptoskit.toml; do
+		sed 's/^version = "0\.1\.0"$/version = "0.2.0"/' "$dir/$file" >"$TMP/cut-file"
+		cat "$TMP/cut-file" >"$dir/$file"
+	done
+	replace_lock_root_version "$dir/Cargo.lock" 0.2.0
+	printf '{\n  "build": 43\n}\n' >"$dir/build.json"
+	mkdir -p "$dir/.monochange/releases/abc"
+	printf '{"version":"0.2.0","cut_base_commit":"%s"}\n' "$base" >"$dir/.monochange/releases/abc/release.json"
+}
+commit_cut() {
+	git -C "$1" add -A; git -C "$1" commit -q -m "chore(release): release v0.2.0"
+	git -C "$1" tag -a v0.2.0 -m "release fixture"
+	git -C "$1" rev-parse HEAD
+}
+CUT_RELEASE_JSON='{"tag_name":"v0.2.0","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}'
+cut_repo="$TMP/preflight-cut"
+cut_base="$(make_repo "$cut_repo")"
+make_cut "$cut_repo"
+cut_sha="$(commit_cut "$cut_repo")"
+export WORKFLOW_EVENT=release WORKFLOW_PATH=.github/workflows/store-release-published.yml
+HEAD_SHA="$cut_sha" READY_SHA="$cut_base" HEAD_BRANCH=v0.2.0 MOCK_RELEASE_JSON="$CUT_RELEASE_JSON" \
+	preflight_ok cut "$cut_repo"
+file_has "$TMP/preflight-out-cut" "sha=$cut_sha" "graduated release sha output"
+file_has "$TMP/preflight-out-cut" "version=0.2.0" "graduated release version output"
+file_has "$TMP/preflight-out-cut" "build_number=43" "graduated release build output"
+file_has "$TMP/preflight-out-cut" "signing=true" "graduated release is signed"
+file_has "$TMP/preflight-gh-cut" "signing-readiness.yml/runs?head_sha=$cut_base" "readiness of the main commit"
+if ! (cd "$cut_repo" && bash "$RELEASE" source-check --sha "$cut_sha" --mode workflow_run) >"$TMP/cut-source.out" 2>&1; then
+	cat "$TMP/cut-source.out" >&2; fail "release.sh rejected a graduated release"
+fi
+HEAD_SHA="$cut_sha" READY_SHA="$cut_sha" HEAD_BRANCH=v0.2.0 MOCK_RELEASE_JSON="$CUT_RELEASE_JSON" \
+	preflight_fail cut-not-ready "$cut_repo" "no signing-readiness run exists for $cut_base"
+
+forged_repo="$TMP/preflight-forged-cut"
+forged_base="$(make_repo "$forged_repo")"
+make_cut "$forged_repo"
+# The release's own copy of the check must not decide.
+printf '#!/usr/bin/env bash\necho %s\n' "$forged_base" >"$forged_repo/tool/release_source.sh"
+forged_sha="$(commit_cut "$forged_repo")"
+HEAD_SHA="$forged_sha" READY_SHA="$forged_base" HEAD_BRANCH=v0.2.0 MOCK_RELEASE_JSON="$CUT_RELEASE_JSON" \
+	preflight_fail forged-cut "$forged_repo" "is not a release cut of $forged_base"
+[[ ! -s $TMP/preflight-gh-forged-cut ]] || fail "preflight queried GitHub for a forged cut"
+if (cd "$forged_repo" && bash "$RELEASE" source-check --sha "$forged_sha" --mode workflow_run) >"$TMP/forged-source.out" 2>&1; then
+	fail "release.sh accepted a forged cut"
+fi
+need "$(cat "$TMP/forged-source.out")" "no release cut of it" "release.sh forged cut rejection"
+
+# A check on main that says nothing has checked nothing.
+empty_repo="$TMP/preflight-empty-check"
+make_repo "$empty_repo" >/dev/null
+: >"$empty_repo/tool/release_source.sh"
+fixture_snapshot "$empty_repo"
+empty_base="$(git -C "$empty_repo" rev-parse HEAD)"
+make_cut "$empty_repo"
+empty_sha="$(commit_cut "$empty_repo")"
+HEAD_SHA="$empty_sha" READY_SHA="$empty_base" HEAD_BRANCH=v0.2.0 MOCK_RELEASE_JSON="$CUT_RELEASE_JSON" \
+	preflight_fail empty-check "$empty_repo" "named no commit"
+if (cd "$empty_repo" && bash "$RELEASE" source-check --sha "$empty_sha" --mode workflow_run) >"$TMP/empty-source.out" 2>&1; then
+	fail "release.sh accepted a release that nothing checked"
+fi
+need "$(cat "$TMP/empty-source.out")" "named no commit" "release.sh empty check rejection"
+unset WORKFLOW_EVENT WORKFLOW_PATH
 
 # release.sh direct public dry-run and source-check.
 dry_repo="$TMP/dry-repo"
