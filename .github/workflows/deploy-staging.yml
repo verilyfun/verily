@@ -5,14 +5,15 @@
 # leptoskit.toml. A failed deployment leaves the version before it serving.
 # Production deploys from published releases alone (deploy.yml).
 #
-# Whatever started it, a run deploys the newest commit and only if that one's
-# checks passed. So neither a run by hand nor a rerun of an older commit's
+# Whatever started it, a run deploys the tip of `main`, and only if that commit's
+# own checks passed. So neither a run by hand nor a rerun of an older commit's
 # checks ships something unchecked or out of date, and a rerun that takes the
 # place of a waiting deployment does that deployment's work.
 #
 # `LEPTOSKIT_CLOUD_TOKEN` is a secret of the GitHub environment `staging`,
 # which only `main` may use: a cloud API token bound to this one project, with
-# the `deploy` scope alone. See docs/deploying.md.
+# the `deploy` scope alone. The cloud can't limit it to one environment, so it
+# could deploy production too. See docs/deploying.md.
 name: deploy staging
 
 on:
@@ -51,7 +52,7 @@ jobs:
     timeout-minutes: 90
     environment: staging
     steps:
-      - name: Find the newest commit whose checks passed
+      - name: Check that the tip of main passed its checks
         id: head
         shell: bash
         env:

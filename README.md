@@ -165,8 +165,8 @@ devenv shell docs:check
 
 ## Production container
 
-Every merge to `main` deploys Verily to LeptosKit Cloud staging once its checks
-pass. Publishing a stable `vX.Y.Z` release deploys it to production. See
+The tip of `main` deploys to LeptosKit Cloud staging once its checks have
+passed. Publishing a stable `vX.Y.Z` release deploys it to production. See
 [Deploying to LeptosKit Cloud](docs/deploying.md) for the release guards,
 environment credentials, and prerequisites.
 

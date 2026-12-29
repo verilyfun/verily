@@ -1501,6 +1501,10 @@ fn staging_deploys_only_the_checked_tip_of_main() {
 	}
 	assert!(
 		staging_yml.contains("actions/workflows/ci.yml/runs")
+			&& staging_yml.contains(
+				r#"-f branch=main -f event=push -f status=success -f head_sha="$tip" --jq .total_count"#
+			)
+			&& staging_yml.contains(r#"if [ "$passed" -gt 0 ]; then"#)
 			&& staging_yml.contains("ref: ${{ steps.head.outputs.commit }}"),
 		"staging must deploy only a commit whose own checks passed"
 	);
@@ -1509,7 +1513,7 @@ fn staging_deploys_only_the_checked_tip_of_main() {
 			&& staging_yml
 				.contains("leptoskit cloud deploy --project verily --environment staging\n")
 			&& !staging_yml.contains("--environment production"),
-		"the staging workflow must reach staging alone"
+		"the staging workflow must name staging alone, since its token could deploy production"
 	);
 	assert_eq!(
 		staging_yml.matches("secrets.").count(),
@@ -1528,6 +1532,16 @@ fn staging_deploys_only_the_checked_tip_of_main() {
 		deploy_doc.contains("deploy-staging.yml"),
 		"docs/deploying.md must describe the staging workflow"
 	);
+	// `lk cloud` takes production when no environment is named.
+	for line in deploy_doc.lines() {
+		let changes = ["lk cloud secret set", "lk cloud var set", "lk cloud domain"]
+			.iter()
+			.any(|command| line.contains(command));
+		assert!(
+			!changes || line.contains("--environment"),
+			"docs/deploying.md must name the environment in: {line}"
+		);
+	}
 }
 
 #[test]

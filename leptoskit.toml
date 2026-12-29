@@ -126,7 +126,7 @@ min = 1
 max = 1
 sleep = "never"
 
-# Every merge deploys here (`.github/workflows/deploy-staging.yml`).
+# The checked tip of `main` deploys here (`.github/workflows/deploy-staging.yml`).
 [cloud.environments.staging]
 size = "l"
 min = 0

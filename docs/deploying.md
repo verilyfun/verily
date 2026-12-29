@@ -1,8 +1,8 @@
 # Deploying to LeptosKit Cloud
 
 Verily runs on [LeptosKit Cloud](https://leptoskit.dev/guide/41-leptoskit-cloud.html)
-as the project `verily`. Every merge to `main` is deployed to the `staging`
-environment. A published stable `vX.Y.Z` GitHub release whose tag points at an
+as the project `verily`. The tip of `main` is deployed to the `staging`
+environment once its checks have passed. A published stable `vX.Y.Z` GitHub release whose tag points at an
 exact commit on `main` is deployed to the `production` environment through the
 project's pinned LeptosKit CLI. Store uploads stay on the separate
 [release workflow](../.github/workflows/release.yml) and its policy.
@@ -20,9 +20,14 @@ project's pinned LeptosKit CLI. Store uploads stay on the separate
 
 A deployment that fails to build or start leaves the version before it
 serving, and the workflow run turns red. The cloud builds one image at a time.
-Merges that arrive meanwhile wait, and only the newest of them is deployed. To
-deploy the tip of `main` again, run the workflow by hand from the repository's
-Actions tab. It refuses a commit whose checks haven't passed.
+
+Not every merge gets a deployment of its own. A new merge cancels the `ci` run
+of the one before it, so while merges arrive faster than `ci` finishes, staging
+waits for a pause and then gets them all at once. To deploy the tip of `main`
+again, run the staging workflow by hand from the repository's Actions tab. It
+refuses a commit whose checks haven't passed. Running `ci` by hand on `main`
+cancels the merge's own run, and only that one counts here. Rerun it from the
+Actions tab, and staging follows when it passes.
 
 Try a release on staging before you publish it. Both environments run the same
 image and settings, each with its own secrets, database and bucket.
@@ -116,17 +121,41 @@ release deploy.
   points at (`git rev-parse vX.Y.Z^{commit}`). It validates the same release
   evidence and deduplicates against prior successful deploy steps.
 
+### The project and its database
+
+The LeptosKit Cloud project `verily` and both environments must already exist.
+Don't provision them from a workflow:
+
+```sh
+lk cloud project create verily
+lk cloud env create staging --project verily
+```
+
+The migrations need PostGIS, which an environment's own database role isn't
+allowed to create. The cluster's Postgres image has to offer it. From
+`leptoskit_cli` 0.5.2, `lk cloud deploy` tells the cloud which extensions the
+migrations create, and the cloud creates them in the schema `extensions` before
+the app starts.
+
 ### Repository protections and credentials
 
-- Two GitHub environments, `staging` and `production`, each hold a secret
-  `LEPTOSKIT_CLOUD_TOKEN`. Keep both restricted to the `main` branch. The
-  tokens belong to the `verily` cloud project alone and need only the `deploy`
-  scope:
+- Two GitHub environments, `staging` and `production`, each need a deploy token
+  of their own. Create both environments, and let only the `main` branch use
+  them. Then make the tokens:
 
   ```sh
-  lk cloud token create github-verily-deploy --project verily --scope deploy
   lk cloud token create github-verily-staging --project verily --scope deploy
+  lk cloud token create github-verily-deploy --project verily --scope deploy
   ```
+
+  Each command shows its token once. Save the first as the secret
+  `LEPTOSKIT_CLOUD_TOKEN` of the GitHub environment `staging`, and the second
+  under the same name in `production`.
+
+  A deploy token covers the whole `verily` cloud project, because the cloud
+  can't limit one to a single environment. So the staging token could deploy
+  production too. Guard it just as well, and never remove the `main` limit from
+  the `staging` environment: any branch can carry its own copy of a workflow.
 
   A token expires after 90 days unless `--expires` says otherwise. A run fails
   when its token has expired, and the live version keeps running. The production
@@ -137,28 +166,13 @@ release deploy.
   tag, `main` ancestry, published release, CI result, and current refs on every
   run.
 
-### The project and its database
-
-The LeptosKit Cloud project `verily` and both environments must already exist.
-Don't provision them from a workflow:
-
-```sh
-lk cloud project create verily
-lk cloud env create staging
-```
-
-The migrations need PostGIS, which an environment's own database role isn't
-allowed to create. The cluster's Postgres image has to offer it. From
-`leptoskit_cli` 0.5.2, `lk cloud deploy` tells the cloud which extensions the
-migrations create, and the cloud creates them in the schema `extensions` before
-the app starts.
-
 ### Secrets
 
-Set each one with `lk cloud secret set <NAME>`, which reads the value from
-standard input. `--environment staging` sets it for staging. A change applies
-at the next deployment. Never reuse a development value, and use different
-values in staging and production.
+Set each one with `lk cloud secret set <NAME> --environment <environment>`,
+which reads the value from standard input. Always name the environment: without
+it, `lk cloud` changes production. A change applies at the next deployment.
+Never reuse a development value, and use different values in staging and
+production.
 
 | Secret                               | Needed | What it is                                                                   |
 | ------------------------------------ | ------ | ---------------------------------------------------------------------------- |
@@ -177,7 +191,8 @@ values in staging and production.
 
 Sign-in mail comes from `Verily <no-reply@verily.fun>`, so verify that domain
 with Resend, or set another sender:
-`lk cloud var set VERILY_AUTH_EMAIL_FROM "Verily <hello@example.com>"`.
+`lk cloud var set VERILY_AUTH_EMAIL_FROM "Verily <hello@example.com>" --environment staging`,
+and the same for production.
 
 `monosecret.toml` declares the optional ones, for AI verification, device
 attestation and rewards.
@@ -186,15 +201,25 @@ attestation and rewards.
 Funding, paying out, ending early and taking a refund haven't been run on
 devnet yet.
 
-These commands make the generated values. They never print one:
+These commands make the generated values for one environment. They never print
+one. Run them once for `staging` and once for `production`, and check first with
+`lk cloud secret list --environment <environment>` that none is set yet. A
+second run replaces the keys: the server can no longer read what the old ones
+encrypted, and every App's webhook signature breaks.
 
 ```sh
+environment=staging
+
 base64url() { openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'; }
 
-printf '%s:%s' "$(date +%Y-%m)" "$(base64url)" | lk cloud secret set AUTH_ENCRYPTION_KEYS
-base64url | lk cloud secret set VERILY_RECEIPT_SIGNING_PRIVATE_KEY
-openssl rand -base64 32 | tr -d '\n' | lk cloud secret set VERILY_ABUSE_RISK_SALT
-openssl rand -base64 32 | tr -d '\n' | lk cloud secret set VERILY_WEBHOOK_SIGNING_MASTER_KEY
+printf '%s:%s' "$(date +%Y-%m)" "$(base64url)" |
+  lk cloud secret set AUTH_ENCRYPTION_KEYS --environment "$environment"
+base64url |
+  lk cloud secret set VERILY_RECEIPT_SIGNING_PRIVATE_KEY --environment "$environment"
+openssl rand -base64 32 | tr -d '\n' |
+  lk cloud secret set VERILY_ABUSE_RISK_SALT --environment "$environment"
+openssl rand -base64 32 | tr -d '\n' |
+  lk cloud secret set VERILY_WEBHOOK_SIGNING_MASTER_KEY --environment "$environment"
 ```
 
 ### Settings the cloud provides
@@ -219,9 +244,11 @@ lk cloud domain verify app.verily.fun --environment production
 The first command prints the DNS records to publish. The first verified domain
 becomes the public origin at the next deployment, and the sign-in address
 changes with it. Passkeys belong to the domain they were made on. So attach the
-domain, or set `VERILY_AUTH_ORIGIN` with `lk cloud var set`, before real people
-sign up. Then add its Google redirect URL, and build the phone apps with it as
-`VERILY_API_ORIGIN`.
+domain, or set `VERILY_AUTH_ORIGIN` with
+`lk cloud var set VERILY_AUTH_ORIGIN <origin> --environment production`, before
+real people sign up. Then add its Google redirect URL. Build the phone apps with
+it as `VERILY_API_ORIGIN`, and add it to `[native.plugin-options.http].origins`
+in [`leptoskit.toml`](../leptoskit.toml), or their requests are refused.
 
 ## Failure and rollback
 
@@ -234,10 +261,13 @@ validation script immediately before deployment, so a release superseded while
 queued cannot deploy over a newer one. A duplicate concurrent or replayed
 release skips deployment after a successful deploy step for that exact tag and
 commit; a failed prior deploy step does not block a retry. Roll back from the
-Cloud console or with `lk cloud rollback <number>`; the database stays as it is,
-so revert the commit too.
+Cloud console or with `lk cloud rollback <number> --environment production`; the
+database stays as it is, so revert the commit too.
 
 ## Look after it
+
+Each command needs `--environment staging` or `--environment production`. Without
+it, `lk cloud` acts on production.
 
 | To                       | Run                          |
 | ------------------------ | ---------------------------- |
