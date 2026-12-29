@@ -86,11 +86,16 @@ jobs:
   release-version-sync:
     name: Verify release version and build counter drift
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
+      # Whole history, so the dApp Store routing tests and gate can read real
+      # commits.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: check checked-in version, lockfile and build counter
         run: bash tool/store/check_release_version.sh
@@ -109,6 +114,36 @@ jobs:
 
       - name: run Android store signing contract tests
         run: bash tests/test_android_store.sh
+
+      - name: install the pinned taplo the dApp Store router reads TOML with
+        run: bash tool/store/solana/install-taplo.sh "$RUNNER_TEMP/taplo"
+
+      - name: run Solana dApp Store release routing tests
+        run: bash tests/test_solana_store.sh
+
+      # A change that needs a new APK has to say so with a new breaking
+      # changeset, and a path the dApp Store router can't place fails here, not
+      # at release time. The base commit's router decides, so a pull request
+      # can't loosen the rules it is checked by.
+      - name: require a breaking changeset for native Android changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          trusted="$RUNNER_TEMP/trusted-router"
+          mkdir -p "$trusted"
+          rules_from="$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA:tool/store/solana/route.jq" 2>/dev/null; then
+            # Only the pull request that adds the router meets a base without one.
+            echo "::notice::The base commit has no dApp Store router yet, so this pull request's own decides."
+            rules_from="$HEAD_SHA"
+          fi
+          git archive --format=tar "$rules_from" tool/store/solana | tar -x -C "$trusted"
+          VERILY_ROOT="$GITHUB_WORKSPACE" bash "$trusted/tool/store/solana/route.sh" \
+            pr-gate --base "$BASE_SHA" --head "$HEAD_SHA"
 
   # Reports on every pull request so it can be a required check: ordinary PRs
   # pass at once, while any PR that actually changes the stable app version or
