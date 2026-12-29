@@ -178,17 +178,20 @@ Content-Type: application/json
   reward is refused as `reward_after_closing` if `closesAt` has passed, and so is
   publishing a draft whose funded reward hasn't ended. Send a later `closesAt`, or,
   once the reward is funded, use a new `actionKey` and let the creator end the
-  reward of the old one in the app. A draft without a reward isn't held to this.
+  reward of the old one in the app. A draft without a reward can be saved with a
+  `closesAt` that has passed, but publishing it is refused as `draft_closed` until
+  you send a later one. An action that is live already isn't held to this: you can
+  still pause and resume it.
 - Codes of these routes: 404 `not_found` for an action that is not this App's;
   409 `action_key_taken`, `revision_conflict`, `not_live`, `revision_completed`,
   or `invalid_state` (publishing an action that Verily has hidden for safety, or
   posting the key of a published action); 422 `unsafe_text`, `app_unavailable`,
   `reward_not_funded`, `reward_ended`, `reward_ends_before_opening`,
-  `reward_after_closing`, `reward_terms_locked` (updating a draft whose reward
-  funding has started: if no money was locked, it unlocks by itself after a while,
-  or sooner if the creator opens the draft in Verily a few minutes later), or
-  `invalid_request` (updating a draft whose reward ends too soon: its creator
-  changes the end date in the app).
+  `reward_after_closing`, `draft_closed`, `reward_terms_locked` (updating a draft
+  whose reward funding has started: if no money was locked, it unlocks by itself
+  after a while, or sooner if the creator opens the draft in Verily a few minutes
+  later), or `invalid_request` (updating a draft whose reward ends too soon: its
+  creator changes the end date in the app).
 
 ### Linking participants
 

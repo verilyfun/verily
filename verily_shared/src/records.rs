@@ -126,6 +126,9 @@ pub enum ActionAuthoringProblem {
 	RewardEndsBeforeOpening,
 	/// The action has already closed, so nobody can earn its reward.
 	RewardAfterClosing,
+	/// The draft has already closed, so it would be over as soon as it went live.
+	/// It has no reward.
+	DraftClosed,
 	InvalidRequest,
 	UnsafeText,
 }

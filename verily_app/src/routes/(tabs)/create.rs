@@ -27,6 +27,7 @@ use crate::editor::refresh;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
+use crate::model::DraftBlock;
 use crate::model::DraftRow;
 use crate::ops::GetAction;
 use crate::ops::GetDraft;
@@ -218,15 +219,37 @@ fn is_draft(row: &DraftRow) -> bool {
 	!row.live && !row.paused && state(row) != ActionAvailability::Completed && row.uptake.is_none()
 }
 
-/// Whether it's done for good, so running it once more takes a new one.
-fn is_over(row: &DraftRow) -> bool {
+/// Whether it takes a new action to go on: this one is done for good, or it's a
+/// draft that can't go live and can't change any more.
+fn needs_copy(row: &DraftRow) -> bool {
 	match state(row) {
 		ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed => {
 			true
 		}
-		ActionAvailability::Draft => row.closed_for_good,
+		ActionAvailability::Draft => {
+			row.closed_for_good || row.blocked_by == Some(DraftBlock::AppUnavailableLocked)
+		}
 		_ => false,
 	}
+}
+
+/// The one thing its creator has to do next, if there is one: about what keeps
+/// the draft from going live, or else about its reward.
+fn next_step(row: &DraftRow, l10n: &L10n) -> Option<&'static str> {
+	let is_draft = state(row) == ActionAvailability::Draft;
+	Some(match row.blocked_by {
+		None if row.rewarded && !row.funded => l10n.hub_reward_needs_funding(),
+		// The chip reads as if all was done, but the money waits for this.
+		None if row.rewarded && is_draft && !row.closed_for_good => l10n.hub_reward_ready(),
+		None | Some(DraftBlock::Other) => return None,
+		Some(DraftBlock::Closed) if !row.closed_for_good => l10n.hub_draft_closed(),
+		Some(DraftBlock::Closed) if row.has_escrow => l10n.hub_draft_closed_take_back(),
+		Some(DraftBlock::Closed) => l10n.hub_draft_closed_copy(),
+		Some(DraftBlock::RewardEnded) => l10n.hub_draft_reward_ended(),
+		Some(DraftBlock::AppUnavailable) => l10n.hub_draft_app(),
+		Some(DraftBlock::AppUnavailableLocked) if row.has_escrow => l10n.hub_draft_app_take_back(),
+		Some(DraftBlock::AppUnavailableLocked) => l10n.hub_draft_app_copy(),
+	})
 }
 
 /// One of the creator's actions, with how it's going and what it needs next.
@@ -261,7 +284,7 @@ fn draft_card(
 	let manage = navigation.clone();
 	let pause_id = row.id.clone();
 	let offer = offered(&row);
-	let copy = is_over(&row).then(|| make_copy(navigation.clone(), row.id.clone()));
+	let copy = needs_copy(&row).then(|| make_copy(navigation.clone(), row.id.clone()));
 	let details = if is_draft(&row) {
 		l10n.hub_edit()
 	} else {
@@ -318,19 +341,9 @@ fn draft_card(
 				.role(AriaRole::Alert)
 		});
 	let status = availability::standing(state(&row), row.opens_at_unix, &l10n);
-	let reward = row.rewarded.then(|| {
-		if row.funded {
-			chrome::Chip(Role::Reward, l10n.editor_reward_status_funded(), seed + 4)
-		} else {
-			chrome::Body(l10n.hub_reward_needs_funding())
-		}
-	});
-	// The chip reads as if all was done, but the money waits for this.
-	let publish_next = (row.rewarded
-		&& row.funded
-		&& state(&row) == ActionAvailability::Draft
-		&& !row.closed_for_good)
-		.then(|| chrome::Body(l10n.hub_reward_ready()));
+	let funded = (row.rewarded && row.funded)
+		.then(|| chrome::Chip(Role::Reward, l10n.editor_reward_status_funded(), seed + 4));
+	let next = next_step(&row, &l10n).map(chrome::Body);
 	let uptake = row.uptake.map(|uptake| {
 		let line = if uptake.people_started > 0 {
 			l10n.hub_uptake(uptake.people_started, uptake.verified)
@@ -347,7 +360,7 @@ fn draft_card(
 				View()
 					.class(theme::ROW)
 					.child(Text(status).class(format!("{} {}", theme::LABEL, theme::muted())))
-					.children(Fragment::new().with(reward).with(publish_next)),
+					.children(Fragment::new().with(funded).with(next)),
 			)
 			.with(uptake)
 			.with(
@@ -442,6 +455,7 @@ mod tests {
 			paused: false,
 			availability: None,
 			closed_for_good: false,
+			blocked_by: None,
 			opens_at_unix: None,
 			uptake,
 		}
@@ -712,14 +726,15 @@ mod tests {
 		}
 	}
 
+	const READY: &str = "Your reward is ready. Publish the action so that people can start.";
+	const NEEDS_FUNDING: &str = "The reward needs funding before this action can go live.";
+	const FUNDED: &str = "Locked in escrow";
+
 	/// The money is there and nobody can start, so publishing is what's left. It
 	/// isn't once the reward has ended or the action closed, or under review.
 	#[test]
 	fn a_draft_whose_reward_is_paid_for_says_to_publish_it() {
 		use ActionAvailability::{Closed, Draft, Held, Open, Paused};
-		const READY: &str = "Your reward is ready. Publish the action so that people can start.";
-		const NEEDS_FUNDING: &str = "The reward needs funding before this action can go live.";
-		const FUNDED: &str = "Locked in escrow";
 
 		for (stands, rewarded, funded, closed_for_good, says) in [
 			(Draft, true, true, false, [1, 1, 0]),
@@ -763,6 +778,102 @@ mod tests {
 		}
 	}
 
+	/// One line, which is what to do next. Neither funding nor publishing would
+	/// work before that.
+	#[test]
+	fn a_draft_that_cannot_go_live_says_why_and_what_to_do() {
+		use DraftBlock::{AppUnavailable, AppUnavailableLocked, Closed, Other, RewardEnded};
+		const CLOSED: &str =
+			"Its closing date has passed. Choose a later one before you publish it.";
+		const CLOSED_TAKE_BACK: &str = "It closed before it was published. Take your money back \
+			under “Your reward”, then make a copy to post it again.";
+		const CLOSED_COPY: &str =
+			"It closed before it was published. Make a copy to post it again.";
+		const REWARD_ENDED: &str =
+			"Its reward's end date has passed. Choose a later one before you fund it.";
+		const APP: &str = "Its App can't confirm it, so it can't go live. Check the App, or choose \
+			another one.";
+		const APP_TAKE_BACK: &str = "Its App can't confirm it, so it can't go live. Check the App, \
+			or take your money back under “Your reward” and make a copy.";
+		const APP_COPY: &str = "Its App can't confirm it, so it can't go live. Check the App, or \
+			make a copy with another one.";
+		const LINES: [&str; 9] = [
+			CLOSED,
+			CLOSED_TAKE_BACK,
+			CLOSED_COPY,
+			REWARD_ENDED,
+			APP,
+			APP_TAKE_BACK,
+			APP_COPY,
+			READY,
+			NEEDS_FUNDING,
+		];
+		// Whether it's rewarded, funded, and can hold money in escrow.
+		const UNPAID: [bool; 3] = [false, false, false];
+		const UNFUNDED: [bool; 3] = [true, false, false];
+		const RUNNING: [bool; 3] = [true, true, true];
+		const ENDED: [bool; 3] = [false, false, true];
+		const TAKEN_BACK: [bool; 3] = UNPAID;
+
+		for (block, closed_for_good, reward, says, copies) in [
+			(Closed, false, UNPAID, Some(CLOSED), 0),
+			(Closed, false, UNFUNDED, Some(CLOSED), 0),
+			(Closed, true, RUNNING, Some(CLOSED_TAKE_BACK), 1),
+			(Closed, true, ENDED, Some(CLOSED_TAKE_BACK), 1),
+			(Closed, true, TAKEN_BACK, Some(CLOSED_COPY), 1),
+			(RewardEnded, false, UNFUNDED, Some(REWARD_ENDED), 0),
+			(AppUnavailable, false, UNPAID, Some(APP), 0),
+			(AppUnavailable, false, UNFUNDED, Some(APP), 0),
+			(AppUnavailableLocked, false, RUNNING, Some(APP_TAKE_BACK), 1),
+			(AppUnavailableLocked, false, ENDED, Some(APP_TAKE_BACK), 1),
+			(AppUnavailableLocked, false, TAKEN_BACK, Some(APP_COPY), 1),
+			// A newer server knows why, so this build at least promises nothing.
+			(Other, false, RUNNING, None, 0),
+			(Other, false, UNFUNDED, None, 0),
+		] {
+			let [rewarded, funded, has_escrow] = reward;
+			let (mut ui, _) = screen(vec![DraftRow {
+				rewarded,
+				funded,
+				has_escrow,
+				availability: Some(ActionAvailability::Draft),
+				closed_for_good,
+				blocked_by: Some(block),
+				..row("bridge", None)
+			}]);
+			let case = format!("{block:?}, {closed_for_good}, {reward:?}");
+			let count = |text: &str| ui.find_all(&Finder::text(text)).len();
+			for line in LINES {
+				assert_eq!(
+					count(line),
+					usize::from(says == Some(line)),
+					"{case}: {line}"
+				);
+			}
+			assert_eq!(count("Draft"), 1, "{case}");
+			assert_eq!(count(FUNDED), usize::from(funded), "{case}");
+			assert_eq!(opens_or_copies(&ui), [1, 0, copies], "{case}");
+			let manages = ui.find_all(&button("Your reward")).len();
+			assert_eq!(manages, usize::from(has_escrow), "{case}");
+			assert!(changes(&ui).is_empty(), "{case}");
+			let Some(says) = says else {
+				continue;
+			};
+			for width in [320.0, 390.0, 1200.0] {
+				ui.resize(width, 2400.0).unwrap();
+				ui.pump();
+				let line = ui.find(&Finder::text(says)).unwrap().frame;
+				assert!(line.x >= 16.0 && line.x + line.width <= width - 16.0);
+				let edit = ui.find(&button("Edit")).unwrap().frame;
+				assert!(line.y + line.height <= edit.y, "{case}: {line:?}");
+				if funded {
+					let chip = ui.find(&Finder::text(FUNDED)).unwrap().frame;
+					assert!(chip.y + chip.height <= line.y, "{case}: {line:?}");
+				}
+			}
+		}
+	}
+
 	/// The answer calls both of them held.
 	#[test]
 	fn a_completed_action_that_is_held_is_not_edited_like_a_draft() {
@@ -794,6 +905,15 @@ mod tests {
 			assert_eq!(changes(&ui), offers, "{says}");
 			let draft = usize::from(!live && !paused);
 			assert_eq!(opens_or_copies(&ui), [draft, 1 - draft, 0], "{says}");
+		}
+		for (funded, says) in [(false, NEEDS_FUNDING), (true, READY)] {
+			let older = serde_json::json!({
+				"id": "bridge", "title": "Visit the bridge", "rewarded": true,
+				"funded": funded, "live": false,
+			});
+			let (ui, _) = screen(vec![serde_json::from_value(older).unwrap()]);
+			assert!(ui.find(&Finder::text(says)).is_ok(), "{says}");
+			assert_eq!(opens_or_copies(&ui), [1, 0, 0], "{says}");
 		}
 	}
 

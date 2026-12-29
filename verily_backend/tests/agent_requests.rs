@@ -257,6 +257,15 @@ impl World {
 			.unwrap()
 	}
 
+	/// Every action and request as it is stored, to compare.
+	async fn stored(&self) -> String {
+		format!(
+			"{:?} {:?}",
+			self.actions().await,
+			self.stored_requests().await
+		)
+	}
+
 	async fn stored_requests(&self) -> Vec<AgentRequestRow> {
 		AgentRequestRow::query()
 			.all(&self.app.db.system("read requests in a test"))
@@ -742,6 +751,14 @@ async fn change_pool(world: &World, action: &str, change: impl FnOnce(&mut Rewar
 	pool.save(&db).await.unwrap();
 }
 
+async fn change_action(world: &World, action: &str, change: impl FnOnce(&mut ActionRow)) {
+	let db = world.app.db.system("move an action on in a test");
+	let action = Id::<ActionRow>::from_uuid(action.parse().unwrap());
+	let mut row = ActionRow::get(&db, action).await.unwrap();
+	change(&mut row);
+	row.save(&db).await.unwrap();
+}
+
 fn funded(pool: &mut RewardPoolRow) {
 	"funded".clone_into(&mut pool.status);
 }
@@ -920,9 +937,15 @@ async fn an_agent_never_asks_to_publish_a_draft_whose_reward_has_ended() {
 		assert_eq!(state(&world, &ada, &action).await, "draft");
 		let asked = world.stored_requests().await.len();
 		let publish = json!({"action_id":action});
-		let refusal = world.refusal(&ada, "propose_publish", publish).await;
+		let refusal = world
+			.refusal(&ada, "propose_publish", publish.clone())
+			.await;
 		assert!(refusal.contains("reward has ended"), "{refusal}");
+		change_action(&world, &action, |row| row.closes_at = Some(Utc::now())).await;
+		let again = world.refusal(&ada, "propose_publish", publish).await;
+		assert_eq!(again, refusal, "it says what to do once it has closed");
 		assert_eq!(world.stored_requests().await.len(), asked);
+		change_action(&world, &action, |row| row.closes_at = None).await;
 
 		// She can, once the app has told her that it pays nothing.
 		let publish = PublishAction {
@@ -1027,17 +1050,72 @@ async fn an_agent_never_asks_for_a_reward_on_an_action_that_has_closed() {
 	let publish = json!({"action_id":action});
 	let proposed = world.tool(&ada, "propose_publish", publish.clone()).await;
 	let confirmation = world.begin(&ada, &request_id(&proposed)).await;
-	let mut row = world.actions().await.remove(0);
-	row.closes_at = Some(Utc::now());
-	row.save(&world.app.db.system("close an action in a test"))
-		.await
-		.unwrap();
+	change_action(&world, &action, |row| row.closes_at = Some(Utc::now())).await;
+	let before = world.stored().await;
 	let approval = iphone.confirm(&confirmation);
 	let late = world.confirm(&ada, &confirmation, approval).await;
 	assert_eq!(late.unwrap_err().message(), "rewardAfterClosing");
-	assert_eq!(world.actions().await.remove(0).status, "draft");
+	assert_eq!(
+		world.stored().await,
+		before,
+		"the draft and the request stay as they were"
+	);
+	assert_eq!(world.actions().await[0].status, "draft");
 	let refusal = world.refusal(&ada, "propose_publish", publish).await;
 	assert!(refusal.contains("only the person can end"), "{refusal}");
+}
+
+/// A date that has passed can be saved, for as long as nothing goes live with it.
+#[tokio::test]
+async fn an_agent_never_asks_to_publish_a_draft_that_has_closed() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let closing = |at: chrono::DateTime<Utc>| {
+		let mut draft = draft("Find the oak");
+		draft["schedule"]["closes_at"] = json!(at.to_rfc3339());
+		draft
+	};
+	let yesterday = closing(Utc::now() - Duration::days(1));
+	let live = json!({"draft":yesterday, "publish":true});
+	for tool in ["check_action", "propose_new_action"] {
+		world.refusal(&ada, tool, live.clone()).await;
+	}
+	assert!(world.stored_requests().await.is_empty());
+	assert!(world.actions().await.is_empty());
+
+	let id = world.propose(&ada, yesterday.clone(), false).await;
+	let saved = world.approve(&ada, &mut iphone, &id).await;
+	assert_eq!(saved.outcome, Some(AgentRequestOutcome::Saved));
+	let action = saved.action_id.unwrap();
+	let publish = json!({"action_id":action});
+	let edit = |draft: Value, publish: bool| json!({"action_id":action, "revision":1, "draft":draft, "publish":publish});
+	let before = world.stored().await;
+	for (tool, arguments) in [
+		("propose_publish", publish.clone()),
+		("propose_draft_edit", edit(yesterday, true)),
+	] {
+		world.refusal(&ada, tool, arguments).await;
+	}
+	assert_eq!(world.stored().await, before);
+
+	let soon = closing(Utc::now() + Duration::minutes(20));
+	let later = world
+		.tool(&ada, "propose_draft_edit", edit(soon, false))
+		.await;
+	world.approve(&ada, &mut iphone, &request_id(&later)).await;
+	let proposed = world.tool(&ada, "propose_publish", publish).await;
+	assert_eq!(proposed["after_confirming"], "published");
+
+	// It closes while the request waits for the phone.
+	let confirmation = world.begin(&ada, &request_id(&proposed)).await;
+	change_action(&world, &action, |row| row.closes_at = Some(Utc::now())).await;
+	let before = world.stored().await;
+	let approval = iphone.confirm(&confirmation);
+	let late = world.confirm(&ada, &confirmation, approval).await;
+	assert_eq!(late.unwrap_err().message(), "draftClosed");
+	assert_eq!(world.stored().await, before);
+	assert_eq!(world.actions().await[0].status, "draft");
 }
 
 #[tokio::test]

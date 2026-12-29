@@ -367,6 +367,9 @@ pub async fn ensure_can_go_live(
 /// Publishes a draft, or resumes a paused action as a new revision that keeps
 /// its first publish time. A reward pool must already be funded from chain
 /// state. Publishing a live action again changes nothing.
+///
+/// A draft that has closed never goes live, because a published action can't get
+/// a later date. A paused one resumes as it was published.
 pub async fn publish_action(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -400,15 +403,25 @@ pub async fn publish_action(
 	}
 	ensure_can_go_live(connection, action.id).await?;
 	let now = Utc::now();
-	// A paused action resumes as it was published, and a reward that is over
-	// promises nothing.
-	if status == Some(ActionDefinitionStatus::Draft)
-		&& let Some(pool) = pool_for_action(connection, action.id).await?
-		&& parse_status(&pool.status) == Some(RewardPoolStatus::Funded)
-		&& now < pool.expires_at
-	{
-		ensure_not_closed(action.closes_at, now)?;
-		ensure_earnable(&action, &pool)?;
+	if status == Some(ActionDefinitionStatus::Draft) {
+		match pool_for_action(connection, action.id).await? {
+			Some(pool)
+				if parse_status(&pool.status) == Some(RewardPoolStatus::Funded)
+					&& now < pool.expires_at =>
+			{
+				ensure_not_closed(action.closes_at, now)?;
+				ensure_earnable(&action, &pool)?;
+			}
+			// A reward that is over promises nothing, so until its draft closes it
+			// can go live without it.
+			Some(_) if has_closed(action.closes_at, now) => {
+				return Err(RewardsError::Reward(RewardProblem::PoolEnded));
+			}
+			None if has_closed(action.closes_at, now) => {
+				return Err(RewardsError::Authoring(ActionAuthoringProblem::DraftClosed));
+			}
+			_ => {}
+		}
 	}
 	action.status = name(&ActionDefinitionStatus::Active);
 	action.published_at.get_or_insert(now);
@@ -2296,11 +2309,15 @@ fn ensure_earnable(action: &ActionRow, pool: &RewardPoolRow) -> Result<(), Rewar
 	Ok(())
 }
 
+fn has_closed(closes_at: Option<Timestamp>, now: Timestamp) -> bool {
+	closes_at.is_some_and(|closes_at| closes_at <= now)
+}
+
 /// Refuses a reward for an action that has closed by `now`, so that no money is
 /// locked for it and nobody is promised it. Any time before that is enough: an
 /// action can be open for a few minutes at an event.
 fn ensure_not_closed(closes_at: Option<Timestamp>, now: Timestamp) -> Result<(), RewardsError> {
-	if closes_at.is_some_and(|closes_at| closes_at <= now) {
+	if has_closed(closes_at, now) {
 		return Err(RewardsError::Authoring(
 			ActionAuthoringProblem::RewardAfterClosing,
 		));

@@ -21,6 +21,7 @@ use serde_json::Value;
 use serde_json::json;
 use support::Person;
 use support::World;
+use support::assert_invalid;
 use support::assert_not_found;
 use support::assert_unauthorized;
 use support::save_draft;
@@ -30,6 +31,7 @@ use verily_api::ActionAvailability;
 use verily_api::ActionFilter;
 use verily_api::CATALOGUE_PAGE;
 use verily_api::ConfirmationMode;
+use verily_api::DraftBlock;
 use verily_api::DraftInput;
 use verily_api::ProofCheck;
 use verily_api::ProofKind;
@@ -43,6 +45,7 @@ use verily_app::ops::GetAction;
 use verily_app::ops::ListActionMap;
 use verily_app::ops::ListAppActions;
 use verily_app::ops::ListAvailableActions;
+use verily_app::ops::ListMyActions;
 use verily_app::ops::PauseAction;
 use verily_app::ops::PublishAction;
 use verily_app::ops::UpdateApp;
@@ -426,6 +429,80 @@ async fn nobody_is_sent_to_an_action_that_its_app_cannot_confirm() {
 	finds(&["Photo", "Run"]).await;
 	hold(&world, &walker, "app", &other.app.id).await;
 	finds(&["Photo"]).await;
+}
+
+#[tokio::test]
+async fn a_creators_list_says_which_drafts_wait_for_their_app() {
+	use ConfirmationMode::{Pull, Push};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let reporter = world.person("reporter@example.test").await;
+	let app = register(&world, &owner, "club").await;
+	let other = register(&world, &owner, "track").await;
+	let live = save(&world, &owner, "Live", Some((&app, Pull))).await;
+	publish(&world, &owner, &live).await;
+	let mut drafts = Vec::new();
+	for (title, confirms) in [
+		("Photo", None),
+		("Push", Some((&app, Push))),
+		("Pull", Some((&app, Pull))),
+		("Run", Some((&other, Push))),
+	] {
+		drafts.push((title, save(&world, &owner, title, confirms).await));
+	}
+	// What the list names can't be published, and nothing but a draft is named.
+	let waits = async |wanted: &[&str]| {
+		let rows = world.call(&owner.identity, ListMyActions {}).await.unwrap();
+		assert_eq!(rows.len(), drafts.len() + 1);
+		for row in rows {
+			let waits = wanted.contains(&row.title.as_str());
+			let block = waits.then_some(DraftBlock::AppUnavailable);
+			assert_eq!(row.blocked_by, block, "{}", row.title);
+			if waits {
+				let publish = PublishAction {
+					action_id: row.id,
+					revision: 1,
+					with_reward: false,
+				};
+				let refused = world.call(&owner.identity, publish).await;
+				assert_invalid(refused, "appUnavailable");
+			}
+		}
+	};
+	let address = |webhook_url: Option<&str>| UpdateApp {
+		app_id: app.app.id.clone(),
+		name: app.app.name.clone(),
+		webhook_url: webhook_url.map(Into::into),
+		active: true,
+	};
+	waits(&[]).await;
+	world.call(&owner.identity, address(None)).await.unwrap();
+	waits(&["Pull"]).await;
+	let working = address(Some("https://partner.example/verify"));
+	world.call(&owner.identity, working).await.unwrap();
+	waits(&[]).await;
+	revoke(&world, &owner, &app).await;
+	hold(&world, &reporter, "app", &other.app.id).await;
+	waits(&["Push", "Pull", "Run"]).await;
+
+	// A closed one needs another date first, and one under review can only wait.
+	let closed = Some(Utc::now() - Duration::hours(1));
+	change(&world, &drafts[1].1, |row| row.closes_at = closed).await;
+	hold(&world, &reporter, "action", &drafts[2].1).await;
+	let rows = world.call(&owner.identity, ListMyActions {}).await.unwrap();
+	for (title, block) in [
+		("Live", None),
+		("Photo", None),
+		("Push", Some(DraftBlock::Closed)),
+		("Pull", None),
+		("Run", Some(DraftBlock::AppUnavailable)),
+	] {
+		let row = rows.iter().find(|row| row.title == title).unwrap();
+		assert_eq!(row.blocked_by, block, "{title}");
+	}
+	// What works is published as before.
+	publish(&world, &owner, &drafts[0].1).await;
 }
 
 /// Posts an action like `action` at `created_at`.

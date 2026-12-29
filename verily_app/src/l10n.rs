@@ -4315,6 +4315,34 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Details`
 	fn hub_details(&self) -> &'static str;
+	/// On a draft whose App is turned off, under review or has no webhook address. The draft can still change. In the creator's list, and in the editor after hubFund was refused for that reason.
+	///
+	/// `Its App can't confirm it, so it can't go live. Check the App, or choose another one.`
+	fn hub_draft_app(&self) -> &'static str;
+	/// Replaces hubDraftAppTakeBack once the creator has the money back. The draft still can't change.
+	///
+	/// `Its App can't confirm it, so it can't go live. Check the App, or make a copy with another one.`
+	fn hub_draft_app_copy(&self) -> &'static str;
+	/// Replaces hubDraftApp once the reward was funded, because the draft can't name another App from then on. “Your reward” is the button hubReward on the same card, and hubCopy makes the copy.
+	///
+	/// `Its App can't confirm it, so it can't go live. Check the App, or take your money back under “Your reward” and make a copy.`
+	fn hub_draft_app_take_back(&self) -> &'static str;
+	/// On a draft whose date in editorClosesLabel has passed and can still change. In the creator's list, where it may have a reward that waits for funding, and in the editor under that date, when publishing a draft without a reward was refused.
+	///
+	/// `Its closing date has passed. Choose a later one before you publish it.`
+	fn hub_draft_closed(&self) -> &'static str;
+	/// Replaces hubDraftClosedTakeBack once the creator has the money back.
+	///
+	/// `It closed before it was published. Make a copy to post it again.`
+	fn hub_draft_closed_copy(&self) -> &'static str;
+	/// Creator's list: on a draft that closed after its reward was funded, so its dates can't change any more. “Your reward” is the button hubReward on the same card, and hubCopy makes the copy.
+	///
+	/// `It closed before it was published. Take your money back under “Your reward”, then make a copy to post it again.`
+	fn hub_draft_closed_take_back(&self) -> &'static str;
+	/// Creator's list: on a draft whose reward was never funded and would be over already. The action itself hasn't closed.
+	///
+	/// `Its reward's end date has passed. Choose a later one before you fund it.`
+	fn hub_draft_reward_ended(&self) -> &'static str;
 	/// Button that opens the action editor.
 	///
 	/// `Edit`
@@ -10397,6 +10425,27 @@ impl Messages for En {
 	}
 	fn hub_details(&self) -> &'static str {
 		"Details"
+	}
+	fn hub_draft_app(&self) -> &'static str {
+		"Its App can't confirm it, so it can't go live. Check the App, or choose another one."
+	}
+	fn hub_draft_app_copy(&self) -> &'static str {
+		"Its App can't confirm it, so it can't go live. Check the App, or make a copy with another one."
+	}
+	fn hub_draft_app_take_back(&self) -> &'static str {
+		"Its App can't confirm it, so it can't go live. Check the App, or take your money back under “Your reward” and make a copy."
+	}
+	fn hub_draft_closed(&self) -> &'static str {
+		"Its closing date has passed. Choose a later one before you publish it."
+	}
+	fn hub_draft_closed_copy(&self) -> &'static str {
+		"It closed before it was published. Make a copy to post it again."
+	}
+	fn hub_draft_closed_take_back(&self) -> &'static str {
+		"It closed before it was published. Take your money back under “Your reward”, then make a copy to post it again."
+	}
+	fn hub_draft_reward_ended(&self) -> &'static str {
+		"Its reward's end date has passed. Choose a later one before you fund it."
 	}
 	fn hub_edit(&self) -> &'static str {
 		"Edit"

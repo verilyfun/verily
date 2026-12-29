@@ -588,12 +588,36 @@ pub struct DraftRow {
 	/// funded. Only a new action can take its place. Older answers don't have it.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub closed_for_good: bool,
+	/// What keeps a draft from going live, in the creator's list. A draft that's
+	/// held for safety waits for the review first, and says nothing here. Older
+	/// answers don't have it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub blocked_by: Option<DraftBlock>,
 	/// When it opens or opened, if it has a date for that.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub opens_at_unix: Option<i64>,
 	/// How it's going, in the creator's list. A draft has nothing to say.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub uptake: Option<ActionUptake>,
+}
+
+/// Why a draft can't go live. With more than one reason it's the first of these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftBlock {
+	/// Its closing date has passed. `closed_for_good` says whether it can still
+	/// get a later one.
+	Closed,
+	/// Its reward would be over before anyone funds it. The end date can change.
+	RewardEnded,
+	/// Its App can't confirm it, and it can still name another one.
+	AppUnavailable,
+	/// Its App can't confirm it. It can't name another one, because its reward was
+	/// funded.
+	AppUnavailableLocked,
+	/// A reason that this build of the app doesn't know.
+	#[serde(other)]
+	Other,
 }
 
 /// A creator can describe evidence, but cannot choose a model, a live word,
@@ -2202,11 +2226,30 @@ mod tests {
 		assert!(!old.has_escrow);
 		assert_eq!((old.availability, old.opens_at_unix), (None, None));
 		assert!(!old.closed_for_good);
+		assert_eq!(old.blocked_by, None);
 		let sent = serde_json::to_value(&old).unwrap();
-		for field in ["uptake", "availability", "closed_for_good", "opens_at_unix"] {
+		for field in [
+			"uptake",
+			"availability",
+			"closed_for_good",
+			"blocked_by",
+			"opens_at_unix",
+		] {
 			assert!(sent.get(field).is_none(), "{field}");
 		}
 
+		for (reason, block) in [
+			("closed", DraftBlock::Closed),
+			("reward_ended", DraftBlock::RewardEnded),
+			("app_unavailable", DraftBlock::AppUnavailable),
+			("app_unavailable_locked", DraftBlock::AppUnavailableLocked),
+			// One reason nobody knows here doesn't lose the whole list.
+			("a_later_reason", DraftBlock::Other),
+		] {
+			row["blocked_by"] = serde_json::json!(reason);
+			let new: DraftRow = serde_json::from_value(row.clone()).unwrap();
+			assert_eq!(new.blocked_by, Some(block));
+		}
 		row["closed_for_good"] = serde_json::json!(true);
 		row["availability"] = serde_json::json!("not_yet_open");
 		row["opens_at_unix"] = serde_json::json!(1_798_318_800);

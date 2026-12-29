@@ -25,6 +25,7 @@ use verily_shared::RewardPoolView;
 use super::amount_label;
 use super::backend;
 use super::catalogue::owned_action;
+use super::catalogue::proof_rules;
 use super::me;
 use super::name;
 use super::parse_id;
@@ -62,6 +63,9 @@ pub async fn get_reward_pool(
 /// Derives the escrow and vault addresses a creator wallet signs `OpenEscrow` for,
 /// if the draft is still at the `revision` whose terms they read, and no escrow
 /// for this reward exists or could still appear.
+///
+/// `appUnavailable` when the draft's App can't confirm it. Publishing refuses it
+/// then, so its creator would lock money for something that can't go live.
 pub async fn prepare_reward_funding(
 	cx: &rpc::MutationCx,
 	action_id: String,
@@ -76,6 +80,7 @@ pub async fn prepare_reward_funding(
 	if action.revision != revision {
 		return Err(rpc::Error::conflict("revisionConflict"));
 	}
+	proof_rules::authorize_stored(cx.tx(), creator, &action).await?;
 	let plan = store::prepare_funding(
 		cx.tx(),
 		&backend.rewards,

@@ -1113,19 +1113,67 @@ async fn a_funded_reward_whose_action_has_closed_never_goes_live_but_comes_back(
 
 	// Ending the reward returns the money. It doesn't free the closing date, so
 	// only another action can open again.
+	let draft = stored(&db).await;
 	let refund_after = end_reward(&db, &rewards, &pool).await;
 	terms_locked(move_it().await);
+	assert_eq!(refusal(publish().await), RewardProblem::PoolEnded);
 	take_back(&db, &rewards, &pool, refund_after).await;
 	terms_locked(move_it().await);
+	let before = stored_rows(&db).await;
+	assert_eq!(refusal(publish().await), RewardProblem::PoolEnded);
+	assert_eq!(stored_rows(&db).await, before);
+	assert_eq!(stored(&db).await, draft);
 	"another".clone_into(&mut later.action_key);
 	create_action(&db, &rewards, pool.creator, "Ada", &later)
 		.await
 		.unwrap();
-	let live = publish().await.unwrap();
-	assert_eq!(live.status, ActionDefinitionStatus::Active);
 }
 
-/// What went live stays as it is, and a reward that is over promises nothing.
+/// Without a reward its creator can still choose a later date, and what went live
+/// before it closed stays as it is.
+#[tokio::test]
+async fn a_draft_without_a_reward_goes_live_only_until_it_closes() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, creator) = (rewards(), Uuid::new_v4());
+	let mut wanted = request("walk");
+	wanted.reward = None;
+	wanted.closes_at = Some(Utc::now() - Duration::days(1));
+	let draft = create_action(&db, &rewards, creator, "Ada", &wanted)
+		.await
+		.unwrap();
+	let publish = |revision| publish_action(&db, &rewards, creator, draft.id, revision);
+	for closes_at in [Utc::now() - Duration::days(1), Utc::now()] {
+		close_at(&db, closes_at).await;
+		let before = stored(&db).await;
+		let refused = publish(draft.revision).await;
+		assert!(
+			matches!(
+				refused,
+				Err(RewardsError::Authoring(ActionAuthoringProblem::DraftClosed))
+			),
+			"{refused:?}"
+		);
+		assert_eq!(stored(&db).await, before);
+	}
+
+	wanted.closes_at = Some(Utc::now() + Duration::minutes(20));
+	let later = save_action(&db, &rewards, creator, draft.id, draft.revision, &wanted)
+		.await
+		.unwrap();
+	publish(later.revision).await.unwrap();
+	close_at(&db, Utc::now()).await;
+	let live = stored(&db).await;
+	assert_eq!(live.status, "active");
+	for revision in [later.revision, live.revision] {
+		publish(revision).await.unwrap();
+		assert_eq!(stored(&db).await, live);
+	}
+	force_status(&db, "paused").await;
+	publish(live.revision).await.unwrap();
+	assert_eq!(stored(&db).await.status, "active");
+}
+
+/// The rule is for a draft. What went live stays as it is.
 #[tokio::test]
 async fn an_action_that_went_live_before_is_not_held_to_its_closing() {
 	for status in ["active", "paused"] {
@@ -1147,10 +1195,10 @@ async fn an_action_that_went_live_before_is_not_held_to_its_closing() {
 	let now = Utc::now();
 	pool.change(&db, |row| row.expires_at = now).await;
 	close_at(&db, now).await;
-	let revision = ActionRow::query().one(&db).await.unwrap().revision;
-	publish_action(&db, &rewards, pool.creator, pool.action, revision)
-		.await
-		.unwrap();
+	let draft = stored(&db).await;
+	let refused = publish_action(&db, &rewards, pool.creator, pool.action, draft.revision).await;
+	assert_eq!(refusal(refused), RewardProblem::PoolEnded);
+	assert_eq!(stored(&db).await, draft);
 }
 
 #[tokio::test]
