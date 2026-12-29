@@ -165,8 +165,8 @@ devenv shell docs:check
 
 ## Production container
 
-Pushing a protected stable `vX.Y.Z` tag on `main` deploys Verily to LeptosKit
-Cloud production once its preflight checks pass. See
+Every merge to `main` deploys Verily to LeptosKit Cloud staging once its checks
+pass. Publishing a stable `vX.Y.Z` release deploys it to production. See
 [Deploying to LeptosKit Cloud](docs/deploying.md) for the release guards,
 environment credentials, and prerequisites.
 

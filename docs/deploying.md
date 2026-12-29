@@ -1,10 +1,31 @@
 # Deploying to LeptosKit Cloud
 
 Verily runs on [LeptosKit Cloud](https://leptoskit.dev/guide/41-leptoskit-cloud.html)
-as the project `verily`. A published stable `vX.Y.Z` GitHub release whose tag
-points at an exact commit on `main` is deployed to the `production` environment
-through the project's pinned LeptosKit CLI. Store uploads stay on the separate
+as the project `verily`. Every merge to `main` is deployed to the `staging`
+environment. A published stable `vX.Y.Z` GitHub release whose tag points at an
+exact commit on `main` is deployed to the `production` environment through the
+project's pinned LeptosKit CLI. Store uploads stay on the separate
 [release workflow](../.github/workflows/release.yml) and its policy.
+
+## What a merge does
+
+1. A push to `main` runs the [`ci`](../.github/workflows/ci.yml) workflow.
+2. When every job passes, the
+   [staging workflow](../.github/workflows/deploy-staging.yml) checks out the
+   tip of `main` and runs `lk cloud deploy --environment staging`. It deploys
+   nothing when that commit's own checks haven't passed yet, because it runs
+   again once they do.
+3. The cloud builds the [`Dockerfile`](../Dockerfile), starts the new version
+   beside the old one, and moves traffic once `/readyz` answers.
+
+A deployment that fails to build or start leaves the version before it
+serving, and the workflow run turns red. The cloud builds one image at a time.
+Merges that arrive meanwhile wait, and only the newest of them is deployed. To
+deploy the tip of `main` again, run the workflow by hand from the repository's
+Actions tab. It refuses a commit whose checks haven't passed.
+
+Try a release on staging before you publish it. Both environments run the same
+image and settings, each with its own secrets, database and bucket.
 
 ## What a release does
 
@@ -64,6 +85,10 @@ group and never waits for production. The production environment remains
 restricted to deployments from `main`; no repository or environment settings
 are changed by this workflow.
 
+Two versions share the database for a short time in every rollout, so a
+migration must keep the version before it working. Remove a column or table
+one deployment after the code stops using it.
+
 [`leptoskit.toml`](../leptoskit.toml) has the `[cloud]` table linking the
 `verily` project and keeping production awake for its in-server job worker.
 [`.leptoskitignore`](../.leptoskitignore) excludes public test certificates
@@ -93,41 +118,110 @@ release deploy.
 
 ### Repository protections and credentials
 
-- Keep the `production` GitHub environment restricted to the `main` branch and
-  keep its secret `LEPTOSKIT_CLOUD_TOKEN` scoped to that environment. The token
-  belongs to the `verily` cloud project alone and needs only the `deploy`
+- Two GitHub environments, `staging` and `production`, each hold a secret
+  `LEPTOSKIT_CLOUD_TOKEN`. Keep both restricted to the `main` branch. The
+  tokens belong to the `verily` cloud project alone and need only the `deploy`
   scope:
 
   ```sh
-  lk cloud token create github-verily-deploy --scope deploy
+  lk cloud token create github-verily-deploy --project verily --scope deploy
+  lk cloud token create github-verily-staging --project verily --scope deploy
   ```
 
-  Save the value as the `production` environment secret
-  `LEPTOSKIT_CLOUD_TOKEN`. The workflow refuses an empty secret and never
-  exposes it to preflight, validation, or dispatcher jobs.
+  A token expires after 90 days unless `--expires` says otherwise. A run fails
+  when its token has expired, and the live version keeps running. The production
+  workflow refuses an empty secret and never exposes it to preflight,
+  validation, or dispatcher jobs.
 - Protect `main` and release tags with repository rulesets when available; the
   workflow does not require a ruleset to be present, but it validates the exact
   tag, `main` ancestry, published release, CI result, and current refs on every
   run.
 
-### Cloud readiness still outstanding
+### The project and its database
 
-The release workflow and pack configuration are in place, but these operator
-and application prerequisites remain outside this change:
+The LeptosKit Cloud project `verily` and both environments must already exist.
+Don't provision them from a workflow:
 
-- The LeptosKit Cloud project `verily` and its `production` environment must
-  already exist; do not provision them from a release workflow.
-- Production Cloud secrets must already be set for core runtime, B2 evidence
-  storage ([Backblaze setup](evidence-storage.md)), sign-in mail, receipt
-  signing, and webhook signing. Rewards stay disabled until their custody and
-  chain settings are configured.
-- The cluster must provide PostGIS for Verily's Postgres migrations.
-  `leptoskit_cli` 0.5.2 declares the extensions the migrations create.
-- The release server still needs its Cloud public origin and database-pool
-  settings wired up or supplied explicitly. This change adds no application
-  logic and does not trust arbitrary proxy headers; until that hosting
-  decision is reviewed separately, startup fails closed when
-  `VERILY_AUTH_ORIGIN` is missing.
+```sh
+lk cloud project create verily
+lk cloud env create staging
+```
+
+The migrations need PostGIS, which an environment's own database role isn't
+allowed to create. The cluster's Postgres image has to offer it. From
+`leptoskit_cli` 0.5.2, `lk cloud deploy` tells the cloud which extensions the
+migrations create, and the cloud creates them in the schema `extensions` before
+the app starts.
+
+### Secrets
+
+Set each one with `lk cloud secret set <NAME>`, which reads the value from
+standard input. `--environment staging` sets it for staging. A change applies
+at the next deployment. Never reuse a development value, and use different
+values in staging and production.
+
+| Secret                               | Needed | What it is                                                                   |
+| ------------------------------------ | ------ | ---------------------------------------------------------------------------- |
+| `AUTH_ENCRYPTION_KEYS`               | Yes    | `<id>:<key>`, where the key is 32 random bytes in unpadded base64url         |
+| `VERILY_ABUSE_RISK_SALT`             | Yes    | 32 random bytes in base64                                                    |
+| `VERILY_WEBHOOK_SIGNING_MASTER_KEY`  | Yes    | 32 random bytes in base64. Replacing it breaks every App's webhook signature |
+| `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` | Yes    | 32 random bytes in unpadded base64url. Without it no receipt is signed       |
+| `VERILY_B2_ENDPOINT`                 | Yes    | See [Backblaze setup](evidence-storage.md)                                   |
+| `VERILY_B2_REGION`                   | Yes    | See [Backblaze setup](evidence-storage.md)                                   |
+| `VERILY_B2_BUCKET`                   | Yes    | One private, versioned bucket for each environment                           |
+| `VERILY_B2_KEY_ID`                   | Yes    | A key for that bucket alone                                                  |
+| `VERILY_B2_APPLICATION_KEY`          | Yes    | A key for that bucket alone                                                  |
+| `VERILY_RESEND_API_KEY`              | Yes    | Sends the sign-in codes. The server stops at startup without it              |
+| `VERILY_GOOGLE_CLIENT_ID`            | No     | Adds Google sign-in, together with the next one                              |
+| `VERILY_GOOGLE_CLIENT_SECRET`        | No     | Adds Google sign-in, together with the one before                            |
+
+Sign-in mail comes from `Verily <no-reply@verily.fun>`, so verify that domain
+with Resend, or set another sender:
+`lk cloud var set VERILY_AUTH_EMAIL_FROM "Verily <hello@example.com>"`.
+
+`monosecret.toml` declares the optional ones, for AI verification, device
+attestation and rewards.
+
+**Leave rewards off for now.** Without `VERILY_REWARD_ESCROW_MODE` they are off.
+Funding, paying out, ending early and taking a refund haven't been run on
+devnet yet.
+
+These commands make the generated values. They never print one:
+
+```sh
+base64url() { openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'; }
+
+printf '%s:%s' "$(date +%Y-%m)" "$(base64url)" | lk cloud secret set AUTH_ENCRYPTION_KEYS
+base64url | lk cloud secret set VERILY_RECEIPT_SIGNING_PRIVATE_KEY
+openssl rand -base64 32 | tr -d '\n' | lk cloud secret set VERILY_ABUSE_RISK_SALT
+openssl rand -base64 32 | tr -d '\n' | lk cloud secret set VERILY_WEBHOOK_SIGNING_MASTER_KEY
+```
+
+### Settings the cloud provides
+
+The cloud sets `DATABASE_URL`, `PORT` and its own `LEPTOSKIT_` names, and
+refuses an attempt to set them. `verily_backend::Hosting` reads them:
+
+| Name                           | What Verily uses it for                                                               |
+| ------------------------------ | ------------------------------------------------------------------------------------- |
+| `LEPTOSKIT_DEPLOYMENT`         | Knowing that the cloud started the process                                            |
+| `LEPTOSKIT_PUBLIC_ORIGIN`      | The origin for sign-in, OAuth and MCP, unless `VERILY_AUTH_ORIGIN` is set             |
+| `LEPTOSKIT_DB_MAX_CONNECTIONS` | The size of the database pool                                                         |
+| `cf-connecting-ip` (header)    | Each client's address for rate limits, unless `[auth].client_ip_header` names another |
+
+## Use a domain
+
+```sh
+lk cloud domain add app.verily.fun --environment production
+lk cloud domain verify app.verily.fun --environment production
+```
+
+The first command prints the DNS records to publish. The first verified domain
+becomes the public origin at the next deployment, and the sign-in address
+changes with it. Passkeys belong to the domain they were made on. So attach the
+domain, or set `VERILY_AUTH_ORIGIN` with `lk cloud var set`, before real people
+sign up. Then add its Google redirect URL, and build the phone apps with it as
+`VERILY_API_ORIGIN`.
 
 ## Failure and rollback
 
@@ -142,6 +236,32 @@ release skips deployment after a successful deploy step for that exact tag and
 commit; a failed prior deploy step does not block a retry. Roll back from the
 Cloud console or with `lk cloud rollback <number>`; the database stays as it is,
 so revert the commit too.
+
+## Look after it
+
+| To                       | Run                          |
+| ------------------------ | ---------------------------- |
+| See whether it is ready  | `lk cloud status`            |
+| Read its logs            | `lk cloud logs --follow`     |
+| List deployments         | `lk cloud deployments`       |
+| Return to an earlier one | `lk cloud rollback <number>` |
+| Back up the database     | `lk cloud db backup`         |
+| See the cost of a change | `lk cloud estimate`          |
+
+The cloud schedules no backup of a shared database. Take one before a risky
+migration. `lk cloud db restore` brings PostGIS back as well.
+
+## Limits to know
+
+- The container's disk is read-only except for 128 MiB of `/tmp`. Proofs live
+  in Backblaze B2, never on that disk. Verily replays a local check on proofs
+  up to 112 MiB, one at a time.
+- `lk cloud deploy` refuses to upload files named like secrets.
+  [`.leptoskitignore`](../.leptoskitignore) names the public test certificates
+  and the example environment file that it would otherwise stop at.
+- Production keeps one replica awake (`min = 1`, `sleep = "never"`), because the
+  background jobs that check proofs run inside the server. Staging sleeps when
+  idle, so its jobs run only while somebody uses it.
 
 ## Store releases
 

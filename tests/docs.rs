@@ -858,9 +858,9 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 			.lines()
 			.any(|line| line == format!("ARG LEPTOSKIT_VERSION={version}"))
 			&& dockerfile.contains(
-				r#"cargo install leptoskit_cli --version "${LEPTOSKIT_VERSION}" --locked"#
+				r#"echo "${LEPTOSKIT_SHA256}  /tmp/leptoskit.tar.gz" | sha256sum --check --strict"#
 			),
-		"Dockerfile must install leptoskit_cli {version}"
+		"Dockerfile must install the checked LeptosKit CLI {version}"
 	);
 	assert!(
 		release_yml.contains(&format!(
@@ -1474,6 +1474,60 @@ fn jobs_json(attempts: &[(&str, Option<&str>)]) -> String {
 		})
 		.collect();
 	format!(r#"{{"jobs":[{}]}}"#, jobs.join(","))
+}
+
+#[test]
+fn staging_deploys_only_the_checked_tip_of_main() {
+	let root = repo_root();
+	let staging_yml = fs::read_to_string(root.join(".github/workflows/deploy-staging.yml"))
+		.expect("failed to read .github/workflows/deploy-staging.yml");
+	let leptoskit_toml =
+		fs::read_to_string(root.join("leptoskit.toml")).expect("failed to read leptoskit.toml");
+	let deploy_doc = fs::read_to_string(root.join("docs/deploying.md"))
+		.expect("failed to read docs/deploying.md");
+
+	for guard in [
+		"workflows: [\"ci\"]",
+		"github.ref == 'refs/heads/main'",
+		"github.event.workflow_run.conclusion == 'success'",
+		"github.event.workflow_run.event == 'push'",
+		"github.event.workflow_run.head_branch == 'main'",
+		"github.event.workflow_run.head_repository.full_name == github.repository",
+	] {
+		assert!(
+			staging_yml.contains(guard),
+			"deploy-staging.yml must keep its guard {guard}"
+		);
+	}
+	assert!(
+		staging_yml.contains("actions/workflows/ci.yml/runs")
+			&& staging_yml.contains("ref: ${{ steps.head.outputs.commit }}"),
+		"staging must deploy only a commit whose own checks passed"
+	);
+	assert!(
+		staging_yml.contains("environment: staging\n")
+			&& staging_yml
+				.contains("leptoskit cloud deploy --project verily --environment staging\n")
+			&& !staging_yml.contains("--environment production"),
+		"the staging workflow must reach staging alone"
+	);
+	assert_eq!(
+		staging_yml.matches("secrets.").count(),
+		1,
+		"only the deploy step may read the cloud token"
+	);
+	assert!(
+		staging_yml.contains("tool/install_leptoskit_cli.sh"),
+		"staging must deploy with the CLI the Dockerfile pins"
+	);
+	assert!(
+		leptoskit_toml.contains("[cloud.environments.staging]"),
+		"leptoskit.toml must size the staging environment"
+	);
+	assert!(
+		deploy_doc.contains("deploy-staging.yml"),
+		"docs/deploying.md must describe the staging workflow"
+	);
 }
 
 #[test]
