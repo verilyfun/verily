@@ -695,7 +695,16 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			let is_shown = revision.get() > Some(replaced.get())
 				|| !status.get().is_draft()
 				|| schedule.locked();
-			match args.error.message() {
+			let code = args.error.message();
+			// Something else may be stored by now than what the form was based on. So
+			// nothing counts as saved until an answer or a read says what is, not even
+			// the words from before when somebody types them again. A save that changed
+			// nothing leaves no doubt about the words.
+			let in_doubt = code == "revisionConflict" || unanswered.is_lost();
+			if in_doubt && !is_shown && !saved_form.matches(&args.variables.draft) {
+				saved_form.set(None);
+			}
+			match code {
 				"revisionConflict" | "rewardTermsLocked" if is_shown => {}
 				"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
 				_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
