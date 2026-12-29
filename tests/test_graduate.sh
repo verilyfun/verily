@@ -25,13 +25,22 @@ commit_all() {
 	git rev-parse HEAD
 }
 
+on_main() {
+	commit_all "$1" >/dev/null
+	git update-ref refs/remotes/origin/main HEAD
+}
+edit() {
+	sed "$2" "$1" >"$TMP/edited"
+	cat "$TMP/edited" >"$1"
+}
+
 # --- Which releases ship the code of main --------------------------------
 REPO="$TMP/source"
 git init --quiet --initial-branch=main "$REPO"
 cd "$REPO"
 mkdir -p src .changeset
 printf '[package]\nname = "verily_kit"\nversion = "1.0.0"\n\n[dependencies]\nserde = "1.0.0"\n' >Cargo.toml
-printf '[[package]]\nname = "serde"\nversion = "1.0.9"\n\n[[package]]\nname = "verily_kit"\nversion = "1.0.0"\n' >Cargo.lock
+printf '[[package]]\nname = "leb"\nversion = "1.0.0"\n\n[[package]]\nname = "serde"\nversion = "1.0.9"\n\n[[package]]\nname = "verily_kit"\nversion = "1.0.0"\n' >Cargo.lock
 printf '[app]\nversion = "1.0.0"\n\n[serve]\nport = 8184\n' >leptoskit.toml
 printf '{\n  "build": 4\n}\n' >build.json
 printf 'fn main() {}\n' >src/main.rs
@@ -45,10 +54,9 @@ git update-ref refs/remotes/origin/main "$MAIN"
 cut() {
 	git checkout --quiet --force --detach "$BASE"
 	git clean --quiet -fdx
-	for file in Cargo.toml Cargo.lock leptoskit.toml; do
-		sed 's/^version = "1\.0\.0"$/version = "1.0.1"/' "$file" >"$TMP/edited"
-		cat "$TMP/edited" >"$file"
-	done
+	edit Cargo.toml '3s/1\.0\.0/1.0.1/'
+	edit Cargo.lock '11s/1\.0\.0/1.0.1/'
+	edit leptoskit.toml '2s/1\.0\.0/1.0.1/'
 	printf '{\n  "build": 5\n}\n' >build.json
 	printf '# Changelog\n' >CHANGELOG.md
 	rm .changeset/fix.md
@@ -92,10 +100,6 @@ change() {
 }
 write() { printf '%b' "$2" >"$1"; }
 append() { printf '%b' "$2" >>"$1"; }
-edit() {
-	sed "$2" "$1" >"$TMP/edited"
-	cat "$TMP/edited" >"$1"
-}
 change "it changes src/main.rs" "a cut with other code" write src/main.rs 'fn main() { evil() }\n'
 change "it changes src/new.rs" "a cut with a new file" write src/new.rs 'evil\n'
 change "it changes src/main.rs" "a cut without a file" rm src/main.rs
@@ -106,6 +110,9 @@ change "must be an ordinary file" "a cut with a link" ln -sf /etc/passwd CHANGEL
 change "Cargo.toml may only change its version" "a cut with another dependency" edit Cargo.toml 's/serde = "1.0.0"/serde = "2.0.0"/'
 change "Cargo.toml may only change its version" "a cut with a build script" append Cargo.toml '[lib]\npath = "evil.rs"\n'
 change "Cargo.lock may only change its version" "a cut with another locked dependency" edit Cargo.lock 's/1\.0\.9/1.0.8/'
+change "Cargo.lock may only change its version" "a cut with the new version for another package too" edit Cargo.lock '3s/1\.0\.0/1.0.1/'
+change "Cargo.lock may only change its version" "a cut that leaves the lock behind" git checkout --quiet "$BASE" -- Cargo.lock
+change "leptoskit.toml may only change its version" "a cut with a second version" append leptoskit.toml 'version = "1.0.1"\n'
 change "leptoskit.toml may only change its version" "a cut with other settings" edit leptoskit.toml 's/8184/9999/'
 change "[app].version must change" "a cut without a new version" git checkout --quiet "$BASE" -- leptoskit.toml
 change "the build number must grow" "a cut with the old build number" write build.json '{"build": 4}\n'
@@ -125,6 +132,13 @@ accepts "$CUT" "$BASE" "a cut with its own tag"
 cut
 printf 'Other notes\n' >>CHANGELOG.md
 refuses "$(commit_all 'again')" "v1.0.1 already has the build number 5" "a second release with the same build number"
+
+git tag --delete v1.0.1 >/dev/null
+git checkout --quiet --force --detach "$CUT"
+printf 'fn main() { stray() }\n' >src/main.rs
+git tag v1.0.9 "$(commit_all 'stray')"
+accepts "$CUT" "$BASE" "a cut while a stray tag has its build number"
+git tag --delete v1.0.9 >/dev/null
 
 # --- Which commit is released --------------------------------------------
 # Runs the workflow's own step, with a GitHub that knows only STAGED.
@@ -170,22 +184,25 @@ STAGED="$BASE" UNREACHABLE="$BASE" finds_none "$BASE" "didn't say whether stagin
 REPO="$TMP/notes"
 git init --quiet --initial-branch=main "$REPO"
 cd "$REPO"
-commit_all 'feat: start' >/dev/null
+! output="$(bash "$ROOT/tool/write_release_notes.sh" 2>&1)" || fail "notes are written without knowing main"
+grep -Fq "origin/main was not fetched" <<<"$output" || fail "unexpected: $output"
+on_main 'feat: start'
 bash "$ROOT/tool/write_release_notes.sh" >/dev/null
 [ "$(cat .changeset/*.md)" = "$(printf -- '---\nverily: minor\n---\n\n# The first release')" ] ||
 	fail "the first release has other notes: $(cat .changeset/*.md)"
 git clean --quiet -fdx
 git tag v1.0.0
 
-commit_all 'docs: explain it (#1)' >/dev/null
-commit_all 'Merge something' >/dev/null
+on_main 'docs: explain it (#1)'
+on_main 'Merge something'
 ! output="$(bash "$ROOT/tool/write_release_notes.sh" 2>&1)" || fail "a release without changes is accepted"
 grep -Fq "nothing that reaches people changed since v1.0.0" <<<"$output" || fail "unexpected: $output"
 
-commit_all 'feat(create): say what is next (#2)' >/dev/null
-commit_all 'fix: keep the name (#3)' >/dev/null
-commit_all 'refactor(api)!: drop the old address (#4)' >/dev/null
-grep -Fq "Wrote 3 changesets" <<<"$(bash "$ROOT/tool/write_release_notes.sh")" || fail "every change needs a changeset"
+on_main 'feat(create): say what is next (#2)'
+on_main 'fix: keep the name (#3)'
+on_main 'refactor(api)!: drop the old address (#4)'
+git tag v9.9.9 "$(git commit-tree -p HEAD -m 'stray' 'HEAD^{tree}')"
+grep -Fq "Wrote 3 changesets for the changes since v1.0.0" <<<"$(bash "$ROOT/tool/write_release_notes.sh")" || fail "every change needs a changeset"
 written="$(cat .changeset/*.md)"
 for expected in '# Say what is next (#2)' '# Keep the name (#3)' '# Drop the old address (#4)'; do
 	grep -Fxq -- "$expected" <<<"$written" || fail "the notes lack [$expected]"

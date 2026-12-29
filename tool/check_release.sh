@@ -185,6 +185,9 @@ latest_release_tag="$(printf '%s' "$latest_release_json" | jq -r '.tag_name // e
 echo "Release $release_tag matches the latest published stable GitHub release."
 
 if [ "$event_name" = "workflow_dispatch" ]; then
+	# A run says "v1.2.3", not whether that is a tag or a branch.
+	! git show-ref --verify --quiet "refs/remotes/origin/$release_tag" ||
+		fail "a branch is named $release_tag too, so its run can't be told from the tag's. Delete the branch."
 	# The graduate workflow tags with the workflow token, which starts no push
 	# run, so it starts the release workflow on the tag itself.
 	release_runs="$(
