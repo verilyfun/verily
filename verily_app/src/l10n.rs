@@ -143,6 +143,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The closing date has passed: {date}`
 	fn action_closing_date_passed(&self, date: &str) -> String;
+	/// Creator panel: why nobody can start a published action whose App can't confirm it, and what to do. An App that was revoked can't be turned on again. The button hubCopy is right below.
+	///
+	/// `Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.`
+	fn action_creator_app_unavailable(&self) -> &'static str;
 	/// Why nobody can start a finished action, shown to everyone beside Start.
 	///
 	/// `It's finished.`
@@ -4367,6 +4371,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The reward needs funding before this action can go live.`
 	fn hub_reward_needs_funding(&self) -> &'static str;
+	/// Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do.
+	///
+	/// `Its App can't confirm it`
+	fn hub_status_app_unavailable(&self) -> &'static str;
 	/// Action status: not published yet.
 	///
 	/// `Draft`
@@ -7034,6 +7042,9 @@ impl Messages for En {
 	}
 	fn action_closing_date_passed(&self, date: &str) -> String {
 		format!("The closing date has passed: {date}")
+	}
+	fn action_creator_app_unavailable(&self) -> &'static str {
+		"Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof."
 	}
 	fn action_creator_completed(&self) -> &'static str {
 		"It's finished."
@@ -10412,6 +10423,9 @@ impl Messages for En {
 	}
 	fn hub_reward_needs_funding(&self) -> &'static str {
 		"The reward needs funding before this action can go live."
+	}
+	fn hub_status_app_unavailable(&self) -> &'static str {
+		"Its App can't confirm it"
 	}
 	fn hub_status_draft(&self) -> &'static str {
 		"Draft"

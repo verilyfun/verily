@@ -555,6 +555,12 @@ mod tests {
 		assert!(!full.contains("proof steps"));
 		let fresh = shown(card(kinds, None), false);
 		assert!(!fresh.contains("You:"), "{fresh}");
+		assert!(fresh.contains("Be within 100 m of the pin"), "{fresh}");
+		let mut pinless = card(Vec::new(), None);
+		pinless.radius_meters = 0;
+		let pinless = shown(pinless, false);
+		assert!(pinless.contains("Hyde Park"), "{pinless}");
+		assert!(!pinless.contains("Be within"), "{pinless}");
 		// An older server sends only the number.
 		let older = shown(card(Vec::new(), None), false);
 		assert!(older.contains("3 proof steps"), "{older}");

@@ -34,8 +34,8 @@ use super::attempts::evidence_for;
 use super::attempts::latest_decision;
 use super::attempts::status_of;
 use super::catalogue::accepts_proof;
-use super::catalogue::can_confirm;
 use super::db;
+use super::external::unconfirmable;
 use super::moderation::is_action_safety_held;
 use super::name;
 use super::requirements;
@@ -118,7 +118,7 @@ pub(super) async fn attempt_row(
 			let requirements = requirements(action)?;
 			(
 				reason(connection, attempt, &requirements).await?,
-				can_continue(connection, attempt, action, &requirements, Utc::now()).await?,
+				can_continue(connection, attempt, action, Utc::now()).await?,
 			)
 		}
 		None => (None, false),
@@ -169,7 +169,6 @@ async fn can_continue(
 	connection: &impl Read,
 	attempt: &Attempt,
 	action: &ActionRow,
-	requirements: &[ActionRequirementView],
 	now: DateTime<Utc>,
 ) -> rpc::Result<bool> {
 	if status_of(&attempt.status) != AttemptStatus::CollectingEvidence
@@ -179,7 +178,7 @@ async fn can_continue(
 	{
 		return Ok(false);
 	}
-	can_confirm(connection, action, requirements).await
+	Ok(unconfirmable(connection, [action]).await?.is_empty())
 }
 
 /// The person's attempt at the action in this period, if they started one.

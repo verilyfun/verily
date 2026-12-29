@@ -1523,6 +1523,10 @@
   "@hubStatusPaused": {
     "description": "Action status: no new attempts until published again."
   },
+  "hubStatusAppUnavailable": "Its App can't confirm it",
+  "@hubStatusAppUnavailable": {
+    "description": "Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do."
+  },
   "hubStatusHeld": "We've hidden this action for safety. Its page says why.",
   "@hubStatusHeld": {
     "description": "Action status: hidden for safety, during a review or for good. safetyState on the action's page says which."
@@ -2979,6 +2983,10 @@
   "actionCreatorLive": "It's live. This is what people see.",
   "@actionCreatorLive": {
     "description": "Creator panel: live status."
+  },
+  "actionCreatorAppUnavailable": "Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.",
+  "@actionCreatorAppUnavailable": {
+    "description": "Creator panel: why nobody can start a published action whose App can't confirm it, and what to do. An App that was revoked can't be turned on again. The button hubCopy is right below."
   },
   "actionCreatorPaused": "It's paused, so nobody can start it.",
   "@actionCreatorPaused": {

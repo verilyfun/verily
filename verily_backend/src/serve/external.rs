@@ -1,6 +1,9 @@
 //! A participant can read the status of app proof. Only the partner bound
 //! to the published requirement can supply a decision.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use chrono::{DateTime, Duration, Offset, TimeZone, Utc};
 use leptoskit_db::Id;
 use leptoskit_db::Read;
@@ -135,14 +138,62 @@ pub(super) async fn confirming_app(
 	let app = VerilyAppRow::find(db, Id::from_uuid(app_id))
 		.await?
 		.ok_or_else(unavailable)?;
-	if !in_use(db, &app).await?
-		|| action.creator_id != app.owner_id.uuid()
-		|| app.name.chars().any(unsafe_display_char)
-		|| (rule.app_verification_mode == Some(AppVerificationMode::Pull) && !can_pull(&app))
-	{
+	if !in_use(db, &app).await? || !may_confirm(&app, action, rule) {
 		return Err(unavailable());
 	}
 	Ok(app)
+}
+
+/// Whether an App that is in use can confirm this action.
+fn may_confirm(app: &VerilyAppRow, action: &ActionRow, rule: &ActionRequirementView) -> bool {
+	action.creator_id == app.owner_id.uuid()
+		&& !app.name.chars().any(unsafe_display_char)
+		&& (rule.app_verification_mode != Some(AppVerificationMode::Pull) || can_pull(app))
+}
+
+/// Which of these actions need an App that can't confirm them, by the same rule
+/// as [`confirming_app`]. It reads each App once, and none when no action here
+/// needs one.
+pub(super) async fn unconfirmable(
+	db: &impl Read,
+	actions: impl IntoIterator<Item = &ActionRow>,
+) -> rpc::Result<HashSet<Id<ActionRow>>> {
+	let mut asking = Vec::new();
+	for action in actions {
+		let rules = requirements(action)?;
+		if rules
+			.iter()
+			.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
+		{
+			asking.push((action, requirement(&rules).ok().cloned()));
+		}
+	}
+	if asking.is_empty() {
+		return Ok(HashSet::new());
+	}
+	let named: HashSet<_> = asking
+		.iter()
+		.filter_map(|(_, rule)| rule.as_ref()?.app_id)
+		.collect();
+	let named = VerilyAppRow::query()
+		.filter(|app| app.id.in_list(named.into_iter().map(Id::from_uuid)))
+		.all(db)
+		.await?;
+	let mut apps = HashMap::new();
+	for app in named {
+		if in_use(db, &app).await? {
+			apps.insert(app.id.uuid(), app);
+		}
+	}
+	let confirmable = |action: &ActionRow, rule: &ActionRequirementView| {
+		let app = rule.app_id.and_then(|id| apps.get(&id));
+		app.is_some_and(|app| may_confirm(app, action, rule))
+	};
+	Ok(asking
+		.into_iter()
+		.filter(|(action, rule)| !rule.as_ref().is_some_and(|rule| confirmable(action, rule)))
+		.map(|(action, _)| action.id)
+		.collect())
 }
 
 fn can_pull(app: &VerilyAppRow) -> bool {
