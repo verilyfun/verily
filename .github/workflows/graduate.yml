@@ -35,6 +35,8 @@ on:
 permissions: {}
 
 env:
+  # The package takes any later patch of the program itself, so every install
+  # names both.
   MONOCHANGE_VERSION: "0.27.1"
   MONOCHANGE_RELEASE_BACKEND: hosted
 
@@ -104,7 +106,7 @@ jobs:
         run: tool/write_release_notes.sh
 
       - name: Install monochange
-        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION"
+        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION" "@monochange/cli-linux-x64-gnu@$MONOCHANGE_VERSION"
 
       - name: Open the release pull request
         shell: bash
@@ -176,7 +178,7 @@ jobs:
           persist-credentials: true
 
       - name: Install monochange
-        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION"
+        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION" "@monochange/cli-linux-x64-gnu@$MONOCHANGE_VERSION"
 
       - name: Tag the release
         run: monochange step tag-release --from HEAD
@@ -222,7 +224,7 @@ jobs:
           persist-credentials: false
 
       - name: Install monochange
-        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION"
+        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION" "@monochange/cli-linux-x64-gnu@$MONOCHANGE_VERSION"
 
       - name: Open the pull request
         env:
