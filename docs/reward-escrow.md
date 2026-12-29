@@ -224,6 +224,20 @@ sequenceDiagram
 
 ### Funding
 
+`get_reward_support` tells anyone who is signed in what rewards are like on this
+server, before they write one:
+
+| Answer       | Rewards                                                        |
+| ------------ | -------------------------------------------------------------- |
+| `off`        | Nobody can fund one: every `prepare` says `rewardsUnavailable` |
+| `test_money` | On devnet, or on the in-memory gateway of a debug build        |
+| `real_money` | On mainnet                                                     |
+
+It comes from the [server's gateway](#server-gateway) and says nothing else about
+it. It allows nothing either: saving, funding and publishing check for
+themselves. The editor offers no new reward while it's `off`, and claims nothing
+while it has no answer.
+
 The creator signs once, for the terms they saw. The app names the version of the
 draft on its page, and `prepare_reward_funding` refuses any other as
 `revisionConflict` before it builds a transaction. Once it has built one, the
@@ -238,6 +252,15 @@ answered, it looks once more. Opening the draft asks again, on any device, and s
 does its "Check the escrow again" button. None of these funds anything. They need no
 signature, and name no version of the draft, because by then the money may be in
 the escrow whatever happened to the draft since.
+
+Only the Android app can open a wallet. Every other build says so as soon as a
+reward has an amount. Once the draft is saved, a browser leads to it on that
+phone, with a QR code on a computer and a button on the phone itself.
+`verily://actions/<id>/edit` opens the draft in the app and does nothing else, and
+only its creator can read it. The page left behind reads the draft every 10
+seconds while it's in view, at most 90 times a visit, and again when somebody
+comes back to it. Once the phone has asked for the transaction, that page checks
+as described above.
 
 | `confirm_reward_funding` says | What the chain showed                                    | Pool      |
 | ----------------------------- | -------------------------------------------------------- | --------- |

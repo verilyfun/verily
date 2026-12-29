@@ -1,5 +1,6 @@
 //! The way to the Verily app on a phone, for what no other build can do:
-//! capture proof live, and confirm what an agent prepared.
+//! capture proof live, confirm what an agent prepared, and open the wallet that
+//! funds a reward.
 
 #[cfg(not(test))]
 use leptoskit::auth::client::go_to;
@@ -20,6 +21,7 @@ use crate::ops::ListMyAttempts;
 #[cfg(test)]
 use crate::partner_test::go_to;
 use crate::routes::Action;
+use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
@@ -62,6 +64,69 @@ fn device() -> Device {
 /// Whether proof can be captured here.
 pub(crate) fn captures() -> bool {
 	device() == Device::Phone
+}
+
+/// Whether Verily can open a wallet here. Only the Android app can.
+pub(crate) fn opens_wallet() -> bool {
+	#[cfg(test)]
+	{
+		captures() && phone() != Some(Phone::Iphone)
+	}
+	#[cfg(not(test))]
+	{
+		crate::wallet::mobile_link_supported()
+	}
+}
+
+/// A kind of phone. Only one of them opens a wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phone {
+	Android,
+	Iphone,
+}
+
+/// The phone that this browser runs on, if it's on one. The width of the page
+/// doesn't tell: a phone can be held sideways, and a window can be narrow.
+fn phone() -> Option<Phone> {
+	#[cfg(test)]
+	{
+		tests::BROWSER_OF.get()
+	}
+	#[cfg(not(test))]
+	{
+		user_agent().as_deref().and_then(phone_of)
+	}
+}
+
+/// What this browser calls itself. The apps have nothing to say here.
+#[cfg(not(test))]
+fn user_agent() -> Option<String> {
+	#[cfg(all(target_arch = "wasm32", feature = "web"))]
+	{
+		use wasm_bindgen::prelude::wasm_bindgen;
+
+		#[wasm_bindgen]
+		extern "C" {
+			#[wasm_bindgen(thread_local_v2, js_namespace = navigator, js_name = userAgent)]
+			static USER_AGENT: String;
+		}
+		Some(USER_AGENT.with(Clone::clone))
+	}
+	#[cfg(not(all(target_arch = "wasm32", feature = "web")))]
+	{
+		None
+	}
+}
+
+/// The phone that a browser names in its user agent.
+fn phone_of(user_agent: &str) -> Option<Phone> {
+	if user_agent.contains("iPhone") {
+		Some(Phone::Iphone)
+	} else if user_agent.contains("Android") {
+		Some(Phone::Android)
+	} else {
+		None
+	}
 }
 
 /// What takes the place of Start where the proof can't be captured. An App
@@ -159,6 +224,32 @@ fn live_proof(route: &Route, origin: Option<&str>) -> Element {
 	}
 }
 
+/// The way from a browser to the draft `action_id` on an Android phone: a button
+/// in that phone's own browser, and a code on a computer. An iPhone's app can't
+/// open a wallet either, so its browser leads nowhere.
+pub(crate) fn way_to_wallet(action_id: &str) -> Option<Element> {
+	if device() != Device::Browser {
+		return None;
+	}
+	let l10n = use_l10n();
+	let draft = Route::EditAction(EditAction {
+		action: action_id.to_owned(),
+	});
+	match phone() {
+		Some(Phone::Iphone) => None,
+		Some(Phone::Android) => Some(chrome::Quiet(
+			l10n.approve_open_app(),
+			follow(app_link(&draft)),
+			false,
+			935,
+		)),
+		None => {
+			let address = page_origin().map(|origin| format!("{origin}{}", draft.href()));
+			scan(address, l10n.funding_code())
+		}
+	}
+}
+
 /// Opens `route` in the installed app. Both phone apps take these links.
 fn app_link(route: &Route) -> String {
 	// The href starts with the second slash.
@@ -208,7 +299,7 @@ pub(crate) fn scan(address: Option<String>, label: &str) -> Option<Element> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::on;
+pub(crate) use tests::{on, on_phone};
 
 #[cfg(test)]
 mod tests {
@@ -223,14 +314,23 @@ mod tests {
 
 	thread_local! {
 		pub(super) static DEVICE: Cell<Device> = const { Cell::new(Device::Phone) };
+		pub(super) static BROWSER_OF: Cell<Option<Phone>> = const { Cell::new(None) };
 	}
 
 	/// Puts this thread's screens on `device` until the guard goes. The rest of
-	/// the app's tests are on a phone, where every screen does all it can.
+	/// the app's tests are on an Android phone, where every screen does all it
+	/// can.
 	#[must_use]
 	pub(crate) fn on(device: Device) -> On {
 		DEVICE.set(device);
 		On
+	}
+
+	/// Like [`on`], for the app or the browser of `phone`.
+	#[must_use]
+	pub(crate) fn on_phone(phone: Phone, device: Device) -> On {
+		BROWSER_OF.set(Some(phone));
+		on(device)
 	}
 
 	pub(crate) struct On;
@@ -238,6 +338,7 @@ mod tests {
 	impl Drop for On {
 		fn drop(&mut self) {
 			DEVICE.set(Device::Phone);
+			BROWSER_OF.set(None);
 		}
 	}
 
@@ -253,6 +354,37 @@ mod tests {
 	fn only_the_phone_apps_are_phones() {
 		assert_eq!(BUILT_FOR == Device::Phone, PHONE);
 		assert_eq!(BUILT_FOR == Device::Browser, !cfg!(feature = "native"));
+	}
+
+	#[test]
+	fn a_browser_says_which_phone_it_runs_on() {
+		for (user_agent, phone) in [
+			(
+				"Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) \
+				 Chrome/140.0.0.0 Mobile Safari/537.36",
+				Some(Phone::Android),
+			),
+			(
+				"Mozilla/5.0 (Android 16; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0",
+				Some(Phone::Android),
+			),
+			(
+				"Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 \
+				 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
+				Some(Phone::Iphone),
+			),
+			(
+				"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like \
+				 Gecko) Chrome/140.0.0.0 Safari/537.36",
+				None,
+			),
+			(
+				"Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+				None,
+			),
+		] {
+			assert_eq!(phone_of(user_agent), phone, "{user_agent}");
+		}
 	}
 
 	#[test]
@@ -291,8 +423,12 @@ mod tests {
 		let request = Route::VerifyRequest(VerifyRequest {
 			request: "req_99".into(),
 		});
+		let draft = Route::EditAction(EditAction {
+			action: "river-0123".into(),
+		});
 		for (route, link) in [
 			(action(), "verily://actions/river-0123"),
+			(draft, "verily://actions/river-0123/edit"),
 			(request, "verily://r/req_99"),
 		] {
 			assert_eq!(app_link(&route), link);

@@ -12,10 +12,12 @@ use verily_api::RewardEscrowMismatch;
 use verily_api::RewardEscrowStage;
 use verily_api::RewardEscrowView;
 use verily_api::RewardPoolStatusView;
+use verily_api::RewardSupport;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::store;
 use verily_rewards::store::EscrowStage;
 use verily_shared::RewardClosePlan;
+use verily_shared::RewardCluster;
 use verily_shared::RewardEndPlan;
 use verily_shared::RewardPoolStatus;
 use verily_shared::RewardPoolView;
@@ -27,6 +29,22 @@ use super::me;
 use super::name;
 use super::parse_id;
 use super::require_active;
+
+/// Says whether a reward can be funded on this server, and whether its money is
+/// real, so that a creator knows before they write one.
+///
+/// Rewards are off until the network and the keys have been checked, exactly as
+/// long as `prepare_reward_funding` is `rewardsUnavailable` for every draft. The
+/// pretend chain of a debug build is always on devnet.
+pub async fn get_reward_support(cx: &rpc::QueryCx) -> rpc::Result<RewardSupport> {
+	me(cx.context())?;
+	let rewards = &backend(cx.context())?.rewards;
+	Ok(match rewards.cluster {
+		_ if !rewards.chain_ready() => RewardSupport::Off,
+		RewardCluster::Devnet => RewardSupport::TestMoney,
+		RewardCluster::Mainnet => RewardSupport::RealMoney,
+	})
+}
 
 /// Reads the creator's reward pool summary for an action.
 pub async fn get_reward_pool(

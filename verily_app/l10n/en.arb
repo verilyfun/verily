@@ -1098,6 +1098,14 @@
   "@editorRewardHelp": {
     "description": "Explains rewards in the editor."
   },
+  "editorRewardTestMoney": "Rewards here use Solana's test network, so this USDC has no value.",
+  "@editorRewardTestMoney": {
+    "description": "Under editorRewardHelp on a server whose rewards run on the test network. It goes once the funding has started."
+  },
+  "editorRewardUnavailable": "Rewards aren't available on this server yet. To publish this action without one, clear the amount and save.",
+  "@editorRewardUnavailable": {
+    "description": "Above the amount of a reward that nobody can fund on this server, and by the Publish button that was pressed anyway. Without an amount, fundingUnavailable says it."
+  },
   "editorRewardAmountLabel": "Per completion (USDC)",
   "@editorRewardAmountLabel": {
     "description": "Label of the payout amount field."
@@ -1435,7 +1443,11 @@
   },
   "fundingNeedsAndroid": "To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.",
   "@fundingNeedsAndroid": {
-    "description": "Shown on platforms that cannot sign the funding transaction."
+    "description": "Shown on platforms that cannot sign the funding transaction, as soon as a reward has an amount. A code or the button approveOpenApp can follow."
+  },
+  "fundingCode": "Code that opens this draft on your phone",
+  "@fundingCode": {
+    "description": "Read out for the QR code under fundingNeedsAndroid."
   },
   "fundingApprove": "Approve in your wallet",
   "@fundingApprove": {
@@ -1479,7 +1491,7 @@
   },
   "fundingUnavailable": "Rewards aren't available on this server yet.",
   "@fundingUnavailable": {
-    "description": "Shown when the server has no real escrow."
+    "description": "Shown when the server has no real escrow: in place of the fields for a new reward, or under the amount when saving is refused."
   },
   "fundingWalletCancelled": "You declined in your wallet. Nothing was sent.",
   "@fundingWalletCancelled": {
@@ -4456,7 +4468,7 @@
   },
   "signInHaveApp": "Have the Verily app on this phone? Open this page there.",
   "@signInHaveApp": {
-    "description": "Above the sign-in form in a phone's browser, when the page is an action or a request. The button approveOpenApp is under it."
+    "description": "Above the sign-in form in a phone's browser, when the page is an action, a draft or a request. The button approveOpenApp is under it."
   },
   "signInEmailSignUpTitle": "Sign up with email",
   "@signInEmailSignUpTitle": {

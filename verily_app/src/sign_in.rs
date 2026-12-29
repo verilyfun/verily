@@ -274,16 +274,17 @@ fn purpose(route: &Route, l10n: &L10n) -> Option<&'static str> {
 	})
 }
 
-/// The way to a shared link's page in the app, where the person is probably
-/// signed in already. Nobody knows yet who they are, so it says nothing about
-/// the page.
+/// The way to a link's page in the app, where the person is probably signed in
+/// already. A creator comes to their draft that way, to fund it. Nobody knows
+/// yet who they are, so it says nothing about the page.
 fn in_app(route: &Route) -> Option<Element> {
-	let shared = match route {
+	let linked = match route {
 		Route::Action(page) => valid_id(&page.action),
+		Route::EditAction(page) => valid_id(&page.action),
 		Route::VerifyRequest(request) => request.valid(),
 		_ => false,
 	};
-	if shared {
+	if linked {
 		handoff::offer_app(route)
 	} else {
 		None
@@ -656,6 +657,7 @@ mod tests {
 		let _browser = handoff::on(Device::Browser);
 		for (path, link) in [
 			("/actions/river", "verily://actions/river"),
+			("/actions/river/edit", "verily://actions/river/edit"),
 			("/r/req_99?return_to=//elsewhere.test", "verily://r/req_99"),
 		] {
 			let nav = Navigation::new(crate::initial_route(path));
@@ -697,11 +699,12 @@ mod tests {
 			ui.find(&button(submit)).unwrap();
 			ui.find(&button(OPEN_APP)).is_ok()
 		};
-		let shared = [
+		let linked = [
 			crate::initial_route("/actions/river"),
+			crate::initial_route("/actions/river/edit"),
 			crate::initial_route("/r/req_99"),
 		];
-		for route in &shared {
+		for route in &linked {
 			assert!(offered(Device::Browser, route, Step::Email, 390.0));
 			assert!(!offered(Device::Browser, route, Step::Email, 1200.0));
 			assert!(!offered(Device::Browser, route, Step::Code, 390.0));
@@ -716,7 +719,6 @@ mod tests {
 			"/capture/walk/photo",
 			"/create",
 			"/actions/new",
-			"/actions/river/edit",
 			"/actions/river/copy",
 			"/me",
 			"/apps/hiker",
@@ -730,8 +732,9 @@ mod tests {
 		}
 		for id in ["../outside", "id?next=x", "//elsewhere.test", ""] {
 			let action = crate::Action { action: id.into() };
+			let editor = crate::EditAction { action: id.into() };
 			let request = crate::VerifyRequest { request: id.into() };
-			for route in [action.into(), request.into()] {
+			for route in [action.into(), editor.into(), request.into()] {
 				assert!(
 					!offered(Device::Browser, &route, Step::Email, 390.0),
 					"{id}"

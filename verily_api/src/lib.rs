@@ -1481,6 +1481,18 @@ pub struct RewardPoolStatusView {
 	pub funded: bool,
 }
 
+/// What a reward on this server is worth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RewardSupport {
+	/// Nobody can fund a reward here.
+	Off,
+	/// Rewards work, and their USDC has no value.
+	TestMoney,
+	/// Rewards work, and their USDC is real.
+	RealMoney,
+}
+
 /// Where a creator's escrow stands. Each stage offers at most one step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

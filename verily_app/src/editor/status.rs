@@ -37,6 +37,14 @@ impl Saved {
 	pub fn matches(self, form: &DraftInput) -> bool {
 		self.0.get() == Some(written(form.clone()))
 	}
+
+	/// Whether the server would store `form` as it was last saved, so that it makes
+	/// no difference whether it did.
+	pub fn is_stored_as(self, form: DraftInput) -> bool {
+		self.0
+			.get_untracked()
+			.is_some_and(|saved| as_stored(saved) == as_stored(form))
+	}
 }
 
 /// Only what the creator writes. The id, the version, the status, and whether
@@ -1354,6 +1362,18 @@ pub(super) mod tests {
 				assert_eq!(screen.shows(CONFIRM), 1);
 			}
 		}
+	}
+
+	/// The server takes the space away, so it stores the same with and without it.
+	#[test]
+	fn a_lost_save_that_only_added_a_space_leaves_no_doubt() {
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title(&format!("{PHOTO} "));
+		lose_the_answer(&mut screen);
+		screen.type_title(PHOTO);
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(CONFIRM), 1);
 	}
 
 	/// Funding fixes the draft that's stored, whatever the page shows.

@@ -53,6 +53,7 @@ use crate::model::RewardClosePlan;
 use crate::model::RewardEndPlan;
 use crate::model::RewardEscrowView;
 use crate::model::RewardPoolStatusView;
+use crate::model::RewardSupport;
 use crate::model::SpokenWord;
 use crate::model::VerificationRequestAnswer;
 use crate::model::VerificationRequestView;
@@ -590,6 +591,14 @@ pub async fn end_mismatched_escrow(
 	action_id: String,
 ) -> leptoskit::rpc::Result<RewardEndPlan> {
 	verily_backend::serve::end_mismatched_escrow(cx, action_id).await
+}
+
+/// Says whether rewards work on this server, and whether their money is real.
+#[leptoskit::rpc::query(name = "verily.get_reward_support", crate = "leptoskit::rpc")]
+pub async fn get_reward_support(
+	cx: &leptoskit::rpc::QueryCx,
+) -> leptoskit::rpc::Result<RewardSupport> {
+	verily_backend::serve::get_reward_support(cx).await
 }
 
 /// Reads what the creator's escrow holds and what they can do about it now.
