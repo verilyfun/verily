@@ -315,10 +315,10 @@ in [`leptoskit.toml`](../leptoskit.toml), or their requests are refused.
 ## Failure and rollback
 
 Validation rejects non-release tags, missing or deleted tag refs, moved tags,
-commits off `main`, stale tags, old-tag replays, unpublished/draft/prerelease
-releases, non-latest releases, missing CI success, failed release workflow
-runs, and missing repository configuration before any environment secret is
-used. The deploy job rechecks current refs and tags from the trusted main
+commits that are neither on `main` nor a release cut of it, code that staging
+never ran, stale tags, old-tag replays, unpublished/draft/prerelease releases,
+non-latest releases, missing CI success, failed release workflow runs, and
+missing repository configuration before any environment secret is used. The deploy job rechecks current refs and tags from the trusted main
 validation script immediately before deployment, so a release superseded while
 queued cannot deploy over a newer one. A duplicate concurrent or replayed
 release skips deployment after a successful deploy step for that exact tag and

@@ -1736,12 +1736,14 @@ fn a_release_cut_ships_the_commit_it_froze() {
 	let fixture = ReleaseFixture::new("cut");
 	fixture.write("deploy_runs.json", r#"{"workflow_runs":[]}"#);
 	let manifest = |version: &str| format!("[package]\nversion = \"{version}\"\n");
+	let lock =
+		|version: &str| format!("[[package]]\nname = \"verily_kit\"\nversion = \"{version}\"\n");
 	let settings = fs::read_to_string(fixture.dir.join("repo/leptoskit.toml"))
 		.expect("failed to read the fixture settings");
 
 	// The commit to release, and one that landed after it.
 	fixture.write("repo/Cargo.toml", &manifest("1.0.0"));
-	fixture.write("repo/Cargo.lock", &manifest("1.0.0"));
+	fixture.write("repo/Cargo.lock", &lock("1.0.0"));
 	fixture.write("repo/build.json", "{\"build\": 1}\n");
 	fixture.git(&["add", "."]);
 	fixture.git(&["commit", "--quiet", "-m", "feat: ready"]);
@@ -1755,7 +1757,7 @@ fn a_release_cut_ships_the_commit_it_froze() {
 		let version = &tag[1..];
 		fixture.git(&["checkout", "--quiet", "--detach", &base]);
 		fixture.write("repo/Cargo.toml", &manifest(version));
-		fixture.write("repo/Cargo.lock", &manifest(version));
+		fixture.write("repo/Cargo.lock", &lock(version));
 		fixture.write(
 			"repo/leptoskit.toml",
 			&settings.replace("version = \"1.0.0\"", &format!("version = \"{version}\"")),
@@ -1799,6 +1801,14 @@ fn a_release_cut_ships_the_commit_it_froze() {
 	fixture.write(&format!("statuses_{base}.json"), STAGING_RAN);
 	assert_eq!(refusal("workflow_dispatch"), None);
 
+	// A run on a branch of that name would look like the tag's.
+	fixture.git(&["update-ref", "refs/remotes/origin/v1.0.1", &release]);
+	assert!(
+		refusal("workflow_dispatch").is_some_and(|why| why.contains("a branch is named v1.0.1")),
+		"a branch must not stand in for the tag"
+	);
+	fixture.git(&["update-ref", "-d", "refs/remotes/origin/v1.0.1"]);
+
 	// A stray tag blocks nothing, a newer release does.
 	fixture.git(&["tag", "v9.0.0", &fixture.off_main]);
 	assert_eq!(refusal("workflow_dispatch"), None);
@@ -1837,6 +1847,7 @@ fn graduating_releases_only_what_main_and_staging_have_seen() {
 		"needs: check",
 		"step publish-release --from-ref HEAD --draft",
 		"cancel-in-progress: false\n      queue: max\n",
+		"[ \"$run\" != \"$before\" ]",
 	] {
 		assert!(
 			graduate.contains(guard),

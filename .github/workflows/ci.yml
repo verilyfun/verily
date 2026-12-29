@@ -408,6 +408,10 @@ jobs:
               die "build.json must increase monotonically (base $base_build, head $head_build)"
           fi
 
+          # A run by hand checks the tip of main, which a frozen commit rarely is.
+          retry='dispatch a new run on main, then re-run this job'
+          [[ $frozen == false ]] || retry='graduate a newer commit whose signing-readiness run passed'
+
           # Sixty ten-second waits cover a readiness run started by the same push.
           for attempt in {1..61}; do
             require_base_on_main
@@ -425,16 +429,16 @@ jobs:
               break
             fi
             ((attempt <= 60)) ||
-              die "no completed signing-readiness run for $base; dispatch it on main, then re-run this job"
+              die "no completed signing-readiness run for $base; $retry"
             sleep 10
           done
 
           id="$(jq -er '.id' <<<"$run")" || die 'invalid readiness run'
           jq -e '.conclusion == "success"' <<<"$run" >/dev/null ||
-            die "signing-readiness run $id did not succeed; fix the environment, dispatch a new run on main, then re-run this job"
+            die "signing-readiness run $id did not succeed; fix the environment, $retry"
           # A partial re-run keeps results from an earlier attempt.
           jq -e '.run_attempt == 1' <<<"$run" >/dev/null ||
-            die "signing-readiness run $id was re-run; dispatch a new run on main, then re-run this job"
+            die "signing-readiness run $id was re-run; $retry"
 
           jobs="$(gh api "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" 2>/dev/null)" ||
             die "could not list the jobs of run $id"

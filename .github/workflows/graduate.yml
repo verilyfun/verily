@@ -188,15 +188,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          newest() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&per_page=1" \
+              --jq '.workflow_runs[0].id // 0'
+          }
+          # When this job runs again, the run it started before is still there.
+          before="$(newest)"
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
-          run=""
+          run="$before"
           for _ in $(seq 30); do
             sleep 5
-            run="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&per_page=1" \
-              --jq '.workflow_runs[0].id // empty')"
-            [ -z "$run" ] || break
+            run="$(newest)"
+            [ "$run" = "$before" ] || break
           done
-          [ -n "$run" ] || { echo "::error::the release workflow didn't start on $TAG."; exit 1; }
+          [ "$run" != "$before" ] || { echo "::error::the release workflow didn't start on $TAG."; exit 1; }
           gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status
 
       - name: Draft the GitHub release

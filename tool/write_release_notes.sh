@@ -6,11 +6,13 @@
 # notes of this release. Changes that only touch docs, tests or tooling are left
 # out. Fails when nothing that reaches people changed.
 #
-# Usage: tool/write_release_notes.sh   (in a checkout of the commit to release)
+# Usage: tool/write_release_notes.sh   (in a checkout of the commit to release,
+# with `main` fetched as `origin/main`)
 set -euo pipefail
 
 export LC_ALL=C
 
+source="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release_source.sh"
 cd "$(git rev-parse --show-toplevel)"
 if [ -n "$(git ls-files '.changeset/*.md')" ]; then
 	echo "Using the changesets that are already here."
@@ -22,7 +24,19 @@ changeset() {
 	printf -- '---\nverily: %s\n---\n\n# %s\n' "$2" "$3" >".changeset/$1.md"
 }
 
-last="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+# The newest release. A stray tag is none, and would hide what changed.
+git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null || {
+	echo "::error::origin/main was not fetched, so the last release can't be told." >&2
+	exit 1
+}
+last=""
+while read -r tag; do
+	if bash "$source" "$tag" >/dev/null 2>&1; then
+		last="$tag"
+		break
+	fi
+	echo "Passing over $tag, which is no release." >&2
+done < <(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV)
 if [ -z "$last" ]; then
 	changeset first-release minor "The first release"
 	echo "Wrote the notes of the first release."
