@@ -47,7 +47,7 @@ build_number() {
 	show "$1" build.json | jq -ser '
 		if length == 1 and (.[0] | keys == ["build"] and (.build | type == "number" and . > 0 and floor == .))
 		then .[0].build else error("not a build number") end
-	' 2>/dev/null || refuse "build.json must hold one build number."
+	' 2>/dev/null || refuse "build.json must contain a single positive integer build field."
 }
 # Prints a file of the base with the release's version in the one place that
 # holds it: the first version below the line $2.
