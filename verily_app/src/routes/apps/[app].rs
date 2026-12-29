@@ -19,8 +19,10 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Update;
 use leptoskit::prelude::View;
+use leptoskit::query::QueryClient;
 use leptoskit::query::QueryHandle;
 use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::Refetches;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_with;
@@ -49,9 +51,13 @@ use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKey;
 use crate::model::VerilyAppRow;
 use crate::ops::AddAppRedirectUri;
+use crate::ops::GetAction;
+use crate::ops::ListActionMap;
 use crate::ops::ListAppActions;
 use crate::ops::ListAppConfirmations;
 use crate::ops::ListAppDeliveries;
+use crate::ops::ListAvailableActions;
+use crate::ops::ListMyActions;
 use crate::ops::ListMyApps;
 use crate::ops::RemoveAppRedirectUri;
 use crate::ops::RevokeAppKey;
@@ -309,9 +315,7 @@ where
 		Executor::spawn_local(async move {
 			let result = result.await;
 			// Whoever leaves and comes back sees what this changed, too.
-			let listed = client.invalidate_scope(&query_scope::<ListMyApps>());
-			// Whether people can start its actions depends on the App.
-			drop(client.invalidate_scope(&query_scope::<ListAppActions>()));
+			let listed = refresh(&client);
 			// A new credential doesn't wait for the list. Settle destructive edits
 			// before enabling controls.
 			if !matches!(result, Ok(Panel::Key(_) | Panel::Secret(_))) {
@@ -338,6 +342,18 @@ where
 		// A test already says its result beside its button.
 		.child(confirmations(app.id.clone()))
 		.child(deliveries(app.id.clone()))
+}
+
+/// Reads the creator's Apps again, which is what the answer waits for. Whether
+/// people can start an action depends on its App, so every page that offers one or
+/// says where it stands is read again, too.
+fn refresh(client: &QueryClient) -> Refetches {
+	drop(client.invalidate_scope(&query_scope::<ListAppActions>()));
+	drop(client.invalidate_scope(&query_scope::<ListMyActions>()));
+	drop(client.invalidate_scope(&query_scope::<GetAction>()));
+	drop(client.invalidate_scope(&query_scope::<ListAvailableActions>()));
+	drop(client.invalidate_scope(&query_scope::<ListActionMap>()));
+	client.invalidate_scope(&query_scope::<ListMyApps>())
 }
 
 fn controls(
@@ -1290,7 +1306,7 @@ where
 					Err(error) => {
 						if error.message() == "appInactive" {
 							// The rest of the page doesn't know yet that it's revoked.
-							drop(client.invalidate_scope(&query_scope::<ListMyApps>()));
+							drop(refresh(&client));
 						}
 						Test::Refused(refusal(l10n, &error, l10n.error_generic()))
 					}
@@ -1497,15 +1513,16 @@ mod tests {
 	use std::sync::Mutex;
 
 	use leptoskit::native::NativeKind;
-	use leptoskit::query::QueryClient;
 	use leptoskit::query::QueryFilter;
 	use leptoskit::reactive::Owner;
+	use leptoskit::rpc::Operation;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::Widget;
 
 	use super::*;
+	use crate::model::ActionFilter;
 	use crate::partner_test::{
-		ButtonState, Visit, button, copied, credential_count, serve_from, tester,
+		ButtonState, Visit, any_action, button, copied, credential_count, serve_from, tester,
 	};
 
 	/// A working key, from a server that doesn't say when anything happened.
@@ -2619,22 +2636,76 @@ mod tests {
 	#[test]
 	fn revoking_an_app_reads_again_where_its_actions_stand() {
 		let mut page = Managed::open(app(true), || Ok(Panel::Saved));
-		let walk = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
-		list_actions(&page.client, vec![walk]);
+		know_actions(&page.client);
 		page.ui.pump();
-		// What the page reads by itself may be from before the App was revoked.
-		let outdated = |page: &Managed| {
-			let args = ListAppActions {
-				app_id: "first".into(),
-			};
-			let scope = query_scope::<ListAppActions>();
-			let listed = page.client.get_query_state(&scope, &args.into());
-			listed.unwrap().meta.is_invalidated
-		};
+		// What a page reads by itself may be from before the App was revoked.
 		page.press("Revoke this App");
-		assert_eq!((page.shows("Live"), outdated(&page)), (1, false));
+		assert_eq!(page.shows("Live"), 1);
+		assert_eq!(outdated(&page.client), [false; 5]);
 		page.press("Revoke");
-		assert!(outdated(&page));
+		assert_eq!(outdated(&page.client), [true; 5]);
+	}
+
+	fn everything() -> (ListAvailableActions, ListActionMap) {
+		(
+			ListAvailableActions {
+				filter: ActionFilter::All,
+				latitude: None,
+				longitude: None,
+			},
+			ListActionMap {
+				filter: ActionFilter::All,
+				latitude: None,
+				longitude: None,
+			},
+		)
+	}
+
+	fn walk() -> GetAction {
+		GetAction {
+			action_id: "walk".into(),
+		}
+	}
+
+	/// Every page that offers an action of the App, or says where it stands, was
+	/// open before.
+	fn know_actions(client: &QueryClient) {
+		let live = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
+		list_actions(client, vec![live]);
+		let (list, map) = everything();
+		client.set_query_data(
+			&query_scope::<ListMyActions>(),
+			ListMyActions {}.into(),
+			Vec::new(),
+		);
+		client.set_query_data(&query_scope::<GetAction>(), walk().into(), any_action());
+		client.set_query_data(
+			&query_scope::<ListAvailableActions>(),
+			list.into(),
+			Vec::new(),
+		);
+		client.set_query_data(&query_scope::<ListActionMap>(), map.into(), Vec::new());
+	}
+
+	/// Which of those are read again when somebody comes back to them.
+	fn outdated(client: &QueryClient) -> [bool; 5] {
+		fn is<M>(client: &QueryClient, op: M) -> bool
+		where
+			M: Operation,
+			M::Output: Clone,
+		{
+			let known = client.get_query_state(&query_scope::<M>(), &op.into());
+			known.unwrap().meta.is_invalidated
+		}
+		let (list, map) = everything();
+		let app_id = "first".into();
+		[
+			is(client, ListAppActions { app_id }),
+			is(client, ListMyActions {}),
+			is(client, walk()),
+			is(client, list),
+			is(client, map),
+		]
 	}
 
 	/// The old list doesn't have the new key, so they could make another.
@@ -3109,11 +3180,13 @@ mod tests {
 			let mut ui = server.open(false);
 			let client = server.client.lock().unwrap().clone().unwrap();
 			list_apps(&client);
+			know_actions(&client);
 			ui.tap(&button(SEND)).unwrap();
 			wait(&mut ui, 0);
 			assert!(says(&ui, AriaRole::Alert, text), "{:?}", lines(&ui));
 			let apps = client.get_query_state(&query_scope::<ListMyApps>(), &ListMyApps {}.into());
 			assert_eq!(apps.unwrap().meta.is_invalidated, again, "{code}");
+			assert_eq!(outdated(&client), [again; 5], "{code}");
 		}
 	}
 

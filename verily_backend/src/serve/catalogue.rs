@@ -164,8 +164,9 @@ async fn available(
 	let mut candidates = candidates.into_iter();
 	let mut found = Vec::new();
 	while found.len() < CATALOGUE_PAGE {
-		// A page at a time, because whatever a hold or an App keeps out makes room
-		// for the next ones. Nobody asks about what comes after a full page.
+		// Asked about in batches as long as a page, because whatever a hold or an App
+		// keeps out makes room for the next ones. The last batch can say more than
+		// the page still needs.
 		let mut batch = Vec::new();
 		for (action, place, distance) in candidates.by_ref() {
 			if !is_open(&action, now) {
