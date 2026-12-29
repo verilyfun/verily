@@ -12,6 +12,9 @@ repo="${GITHUB_REPOSITORY:-}"
 sha="${1:-}"
 [[ -n $repo ]] || die "GITHUB_REPOSITORY is required"
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "expected a lowercase 40-character commit SHA"
+# A run by hand checks the tip of main, which a graduated commit rarely is.
+retry="dispatch signing-readiness on main, then retry; if $sha is no longer its newest commit, graduate a newer one"
+
 command -v gh >/dev/null 2>&1 || die "gh is required"
 command -v jq >/dev/null 2>&1 || die "jq is required"
 
@@ -25,15 +28,15 @@ run="$(printf '%s' "$runs" | jq -c --arg repo "$repo" --arg sha "$sha" '
 		and .repository.full_name == $repo and .head_repository.full_name == $repo
 	)] | max_by([.run_started_at, .run_number]) // empty
 ')" || die "invalid signing-readiness run list for $sha"
-[[ -n $run ]] || die "no signing-readiness run exists for $sha; dispatch signing-readiness on main, then retry"
+[[ -n $run ]] || die "no signing-readiness run exists for $sha; $retry"
 
 id="$(jq -er '.id' <<<"$run")" || die "invalid signing-readiness run for $sha"
 jq -e '.status == "completed"' <<<"$run" >/dev/null ||
 	die "signing-readiness run $id for $sha is not completed"
 jq -e '.conclusion == "success"' <<<"$run" >/dev/null ||
-	die "signing-readiness run $id for $sha did not succeed"
+	die "signing-readiness run $id for $sha did not succeed; $retry"
 jq -e '.run_attempt == 1' <<<"$run" >/dev/null ||
-	die "signing-readiness run $id for $sha was re-run; dispatch a new run on main, then retry"
+	die "signing-readiness run $id for $sha was re-run; $retry"
 
 jobs="$(gh api "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" 2>/dev/null)" ||
 	die "could not list jobs of signing-readiness run $id"
