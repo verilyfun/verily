@@ -266,20 +266,20 @@ database stays as it is, so revert the commit too.
 
 ## Look after it
 
-Each command needs `--environment staging` or `--environment production`. Without
-it, `lk cloud` acts on production.
+Name the environment every time. Without it, `lk cloud` acts on production.
 
-| To                       | Run                          |
-| ------------------------ | ---------------------------- |
-| See whether it is ready  | `lk cloud status`            |
-| Read its logs            | `lk cloud logs --follow`     |
-| List deployments         | `lk cloud deployments`       |
-| Return to an earlier one | `lk cloud rollback <number>` |
-| Back up the database     | `lk cloud db backup`         |
-| See the cost of a change | `lk cloud estimate`          |
+| To                       | Run                                                      |
+| ------------------------ | -------------------------------------------------------- |
+| See whether it is ready  | `lk cloud status --environment <environment>`            |
+| Read its logs            | `lk cloud logs --follow --environment <environment>`     |
+| List deployments         | `lk cloud deployments --environment <environment>`       |
+| Return to an earlier one | `lk cloud rollback <number> --environment <environment>` |
+| Back up the database     | `lk cloud db backup --environment <environment>`         |
+| See the cost of a change | `lk cloud estimate --environment <environment>`          |
 
 The cloud schedules no backup of a shared database. Take one before a risky
-migration. `lk cloud db restore` brings PostGIS back as well.
+migration. `lk cloud db restore --environment <environment>` brings PostGIS back
+as well.
 
 ## Limits to know
 

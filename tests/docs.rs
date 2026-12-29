@@ -1533,14 +1533,37 @@ fn staging_deploys_only_the_checked_tip_of_main() {
 		"docs/deploying.md must describe the staging workflow"
 	);
 	// `lk cloud` takes production when no environment is named.
+	let mut in_block = false;
 	for line in deploy_doc.lines() {
-		let changes = ["lk cloud secret set", "lk cloud var set", "lk cloud domain"]
+		if line.trim_start().starts_with("```") {
+			in_block = !in_block;
+			continue;
+		}
+		let commands: Vec<&str> = if in_block {
+			vec![line]
+		} else {
+			line.split('`').skip(1).step_by(2).collect()
+		};
+		for command in commands {
+			let acts_on_one = [
+				"lk cloud secret",
+				"lk cloud var",
+				"lk cloud domain",
+				"lk cloud rollback",
+				"lk cloud db",
+				"lk cloud env update",
+				"lk cloud status",
+				"lk cloud logs",
+				"lk cloud deployments",
+				"lk cloud estimate",
+			]
 			.iter()
-			.any(|command| line.contains(command));
-		assert!(
-			!changes || line.contains("--environment"),
-			"docs/deploying.md must name the environment in: {line}"
-		);
+			.any(|name| command.contains(name));
+			assert!(
+				!acts_on_one || command.contains("--environment"),
+				"docs/deploying.md must name the environment in: {command}"
+			);
+		}
 	}
 }
 
