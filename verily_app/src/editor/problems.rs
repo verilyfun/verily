@@ -135,6 +135,8 @@ pub(super) enum Issue {
 	ClosesFirst,
 	/// It has closed already, so nobody could earn its reward.
 	ClosesPassed,
+	/// It has closed already, so it can't go live.
+	Closed,
 	WholeNumber,
 	Amount,
 	AmountTooLarge,
@@ -175,6 +177,7 @@ impl Issue {
 			Self::DateUnfinished => l10n.editor_date_unfinished(),
 			Self::ClosesFirst => l10n.editor_closes_before_opens(),
 			Self::ClosesPassed => l10n.editor_closes_passed(),
+			Self::Closed => l10n.hub_draft_closed(),
 			Self::WholeNumber => l10n.editor_whole_number_invalid(),
 			Self::Amount => l10n.editor_reward_amount_invalid(),
 			Self::AmountTooLarge => l10n.editor_reward_amount_too_large(),
@@ -258,6 +261,7 @@ pub(super) fn refused(code: &str, sent: Option<&DraftSchedule>) -> Vec<Problem> 
 		"rewardsUnavailable" => (Spot::Amount, Issue::NoRewards),
 		"rewardEndsBeforeOpening" => (Spot::Ends, Issue::EndsBeforeOpening),
 		"rewardAfterClosing" => (Spot::Closes, Issue::ClosesPassed),
+		"draftClosed" => (Spot::Closes, Issue::Closed),
 		// It doesn't say which, so ask about every date that was sent.
 		"invalidScheduleDate" => {
 			return sent.map_or_else(Vec::new, |terms| {
@@ -512,6 +516,8 @@ pub(super) mod tests {
 	pub(in crate::editor) const NO_TIME: &str = "People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.";
 	pub(in crate::editor) const PASSED: &str =
 		"This date has passed, so nobody could earn the reward. Choose a later one.";
+	pub(in crate::editor) const CLOSED: &str =
+		"Its closing date has passed. Choose a later one before you publish it.";
 	const INCOMPLETE: &str = "Enter an amount and the number of payouts to see the total.";
 
 	/// A draft with nothing left to fix.
@@ -846,7 +852,7 @@ pub(super) mod tests {
 		}
 		assert_eq!(times_sent::<PublishAction>(), 0);
 
-		// Whether an action that pays nothing has closed is up to its creator.
+		// One that pays nothing can be saved like that, but it can't go live.
 		let mut free = paying(None, Some("2020-01-01T00:00:00+00:00"));
 		free.reward_amount.clear();
 		free.schedule.as_mut().unwrap().expires_at = None;
@@ -854,8 +860,17 @@ pub(super) mod tests {
 		screen.press(SAVE);
 		screen.settle();
 		assert_eq!(times_sent::<SaveAction>(), sent + 1);
+		assert_eq!(wrong(&screen, CLOSES), None);
 		screen.press(PUBLISH);
-		assert_eq!(screen.buttons(&["Publish now"]), [1]);
+		assert_eq!(wrong(&screen, CLOSES).as_deref(), Some(CLOSED));
+		assert_eq!(
+			summary(&screen).as_deref(),
+			Some("One thing to fix: Closes.")
+		);
+		assert_eq!(screen.buttons(&["Publish now"]), [0]);
+		enter(&mut screen, CLOSES, "2027-02-01");
+		assert_eq!(wrong(&screen, CLOSES), None);
+		assert_eq!(summary(&screen), None);
 	}
 
 	#[test]
@@ -1066,6 +1081,7 @@ pub(super) mod tests {
 			),
 			("rewardEndsBeforeOpening", &[ENDS], NO_TIME),
 			("rewardAfterClosing", &[CLOSES], PASSED),
+			("draftClosed", &[CLOSES], CLOSED),
 		] {
 			refuse(&mut screen, code, Some(&sent));
 			for label in [

@@ -196,6 +196,13 @@ fn revision_conflict() -> Failure {
 	)
 }
 
+fn reward_ended() -> Failure {
+	unprocessable(
+		"reward_ended",
+		"This action's reward has ended, so it would go live without one. Its creator can still publish it in the Verily app, unless it has closed. Then post a new action.",
+	)
+}
+
 impl From<rpc::Error> for Failure {
 	/// The editor's rules and the rewards store refuse with the codes the
 	/// app's own screens translate. An App hears the documented ones.
@@ -222,6 +229,11 @@ impl From<rpc::Error> for Failure {
 				"reward_after_closing",
 				"This action has already closed, so nobody can earn its reward. Send a later closesAt. Once the reward is funded that date is fixed: ask its creator to end the reward in the Verily app, and use a new actionKey.",
 			),
+			"draftClosed" => unprocessable(
+				"draft_closed",
+				"This action has already closed, so it cannot go live. Send a later closesAt, then publish it.",
+			),
+			"poolEnded" => reward_ended(),
 			"rewardTermsLocked" => unprocessable(
 				"reward_terms_locked",
 				"Funding this draft's reward has started, so it can't be updated. If no money was locked, it unlocks by itself after a while, or sooner if its creator opens the draft in Verily a few minutes later. Otherwise publish it, or use a new actionKey.",
@@ -866,10 +878,7 @@ impl Target {
 			if action.status == name(&ActionDefinitionStatus::Draft)
 				&& schedule::read(&published).funding == DraftFunding::Ended
 			{
-				return Err(unprocessable(
-					"reward_ended",
-					"This action's reward has ended, so it would go live without one. Its creator can still publish it in the Verily app, unless it has closed. Then post a new action.",
-				));
+				return Err(reward_ended());
 			}
 		}
 		Ok(action.id)

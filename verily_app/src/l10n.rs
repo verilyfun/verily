@@ -4315,7 +4315,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Details`
 	fn hub_details(&self) -> &'static str;
-	/// Creator's list: on a draft whose App is turned off, under review or has no webhook address. The draft can still change.
+	/// On a draft whose App is turned off, under review or has no webhook address. The draft can still change. In the creator's list, and in the editor after hubFund was refused for that reason.
 	///
 	/// `Its App can't confirm it, so it can't go live. Check the App, or choose another one.`
 	fn hub_draft_app(&self) -> &'static str;
@@ -4327,7 +4327,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Its App can't confirm it, so it can't go live. Check the App, or take your money back under “Your reward” and make a copy.`
 	fn hub_draft_app_take_back(&self) -> &'static str;
-	/// Creator's list: on a draft whose date in editorClosesLabel has passed and can still change. It may have a reward that waits for funding.
+	/// On a draft whose date in editorClosesLabel has passed and can still change. In the creator's list, where it may have a reward that waits for funding, and in the editor under that date, when publishing a draft without a reward was refused.
 	///
 	/// `Its closing date has passed. Choose a later one before you publish it.`
 	fn hub_draft_closed(&self) -> &'static str;

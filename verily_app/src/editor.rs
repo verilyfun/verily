@@ -607,8 +607,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		}
 	};
 
-	// Its reward has ended and it has closed. The server would publish it, but
-	// only as something that's over.
+	// Its reward has ended and it has closed. It can't go live any more, and its
+	// dates can't change.
 	let is_over = move || schedule.funding.get() == DraftFunding::Ended && schedule.has_closed();
 	let show_over = move || {
 		notice.set_with(l10n.editor_closed_unpublished().to_owned(), Way::ANEW);
@@ -867,6 +867,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			match compose(false) {
 				Err(found) if !schedule.locked() => problems.show(found),
 				_ if closed_unfunded() && !schedule.locked() => show_closed(),
+				// Saving allows it, so this shows like a refusal by the server, which
+				// no check of the form settles.
+				_ if schedule.has_closed() && can_change() => {
+					problems.refuse(problems::refused("draftClosed", None));
+				}
 				Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
 					notice.set_while(l10n.editor_save_before_publishing(), move || !is_saved());
 				}

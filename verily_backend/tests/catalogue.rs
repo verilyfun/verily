@@ -826,8 +826,8 @@ async fn a_creators_list_says_where_each_action_stands_and_what_a_pause_does_to_
 	}
 }
 
-/// Nothing is owed without a reward, so the server publishes such a draft. But
-/// nobody could start it, which the list says before that.
+/// Nobody could start it, so the server refuses to publish it, too. A later date
+/// is all it needs.
 #[tokio::test]
 async fn a_creators_list_says_that_a_draft_closed_before_it_was_published() {
 	use chrono::Duration;
@@ -849,12 +849,15 @@ async fn a_creators_list_says_that_a_draft_closed_before_it_was_published() {
 			revision,
 			with_reward: false,
 		};
-		world.call(&ada.identity, live).await.unwrap();
-		my_row(&world, &ada, action_id).await
+		world.call(&ada.identity, live).await
+	};
+	let stored = async |action_id: &str| {
+		let id = Id::<ActionRow>::from_uuid(action_id.parse().unwrap());
+		ActionRow::get(&world.db, id).await.unwrap()
 	};
 	let (over, ahead) = (-Duration::days(1), Duration::days(1));
 	let mut drafts = Vec::new();
-	for title in ["Published anyway", "Given a later date", "Held"] {
+	for title in ["Given a later date", "Held"] {
 		let saved = world.call(&ada.identity, save_draft(closing(title, over)));
 		let id = saved.await.unwrap().id;
 		let row = my_row(&world, &ada, &id).await;
@@ -863,22 +866,38 @@ async fn a_creators_list_says_that_a_draft_closed_before_it_was_published() {
 		drafts.push(id);
 	}
 
-	let row = publish(&drafts[0], 1).await;
-	assert_eq!(row.availability, Some(ActionAvailability::Closed));
-	assert_eq!(row.blocked_by, None);
+	let before = format!("{:?}", stored(&drafts[0]).await);
+	assert_invalid(publish(&drafts[0], 1).await, "draftClosed");
+	assert_eq!(format!("{:?}", stored(&drafts[0]).await), before);
 
 	let later = DraftInput {
-		id: Some(drafts[1].clone()),
+		id: Some(drafts[0].clone()),
 		revision: Some(1),
 		..closing("Given a later date", ahead)
 	};
 	world.call(&ada.identity, save_draft(later)).await.unwrap();
-	assert_eq!(my_row(&world, &ada, &drafts[1]).await.blocked_by, None);
-	let row = publish(&drafts[1], 2).await;
+	assert_eq!(my_row(&world, &ada, &drafts[0]).await.blocked_by, None);
+	assert!(publish(&drafts[0], 2).await.unwrap().is_live());
+	let row = my_row(&world, &ada, &drafts[0]).await;
 	assert_eq!(row.availability, Some(ActionAvailability::Open));
 
-	hold(&world, &bea, &drafts[2]).await;
-	assert_eq!(my_row(&world, &ada, &drafts[2]).await.blocked_by, None);
+	// Once it's live, closing is no reason to refuse the same request again, or
+	// to keep it paused.
+	let mut live = stored(&drafts[0]).await;
+	live.closes_at = Some(Utc::now());
+	live.save(&world.db).await.unwrap();
+	assert!(publish(&drafts[0], 2).await.unwrap().is_live());
+	for paused in [true, false] {
+		let action_id = drafts[0].clone();
+		let row = world.call(&ada.identity, PauseAction { action_id, paused });
+		let row = row.await.unwrap();
+		assert_eq!((row.live, row.paused), (!paused, paused));
+		assert_eq!(row.availability, Some(ActionAvailability::Closed));
+		assert_eq!(row.blocked_by, None);
+	}
+
+	hold(&world, &bea, &drafts[1]).await;
+	assert_eq!(my_row(&world, &ada, &drafts[1]).await.blocked_by, None);
 }
 
 #[tokio::test]

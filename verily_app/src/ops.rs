@@ -522,7 +522,8 @@ pub async fn save_action(
 ///
 /// Refused as `revisionConflict` when the draft isn't the `revision` the creator
 /// saw, and as `poolEnded` when they confirmed it `with_reward` and that has
-/// ended since.
+/// ended since. A draft that has closed is refused too, as `draftClosed` when it
+/// has no reward.
 #[leptoskit::rpc::mutation(name = "verily.publish_action", crate = "leptoskit::rpc")]
 pub async fn publish_action(
 	cx: &leptoskit::rpc::MutationCx,
@@ -545,9 +546,9 @@ pub async fn get_reward_pool(
 /// Prepares the unsigned Solana escrow funding transaction for the creator's wallet.
 ///
 /// Refused as `revisionConflict` when the draft isn't the `revision` whose terms
-/// the creator saw, as `escrowExists` when there is an escrow to check instead,
-/// and as `fundingPending` while another wallet's transaction could still open
-/// one.
+/// the creator saw, as `appUnavailable` when its App can't confirm it, as
+/// `escrowExists` when there is an escrow to check instead, and as
+/// `fundingPending` while another wallet's transaction could still open one.
 #[leptoskit::rpc::mutation(name = "verily.prepare_reward_funding", crate = "leptoskit::rpc")]
 pub async fn prepare_reward_funding(
 	cx: &leptoskit::rpc::MutationCx,

@@ -601,8 +601,7 @@ pub struct DraftRow {
 	pub uptake: Option<ActionUptake>,
 }
 
-/// Why a draft can't go live, or would be over as soon as it did. With more than
-/// one reason it's the first of these.
+/// Why a draft can't go live. With more than one reason it's the first of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftBlock {

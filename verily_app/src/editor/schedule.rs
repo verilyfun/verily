@@ -190,8 +190,8 @@ impl Schedule {
 		self.ends().is_ok_and(|end| end.is_some_and(has_passed))
 	}
 
-	/// Whether the action would be over already, so that nobody could earn a
-	/// reward. Without one, that's for the creator to decide.
+	/// Whether the action would be over already. Nobody could earn its reward, and
+	/// a draft can't go live.
 	pub fn has_closed(self) -> bool {
 		self.closing().is_some_and(has_passed)
 	}

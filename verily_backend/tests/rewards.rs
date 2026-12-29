@@ -52,6 +52,7 @@ use verily_api::RewardEscrowMismatch;
 use verily_api::RewardEscrowStage;
 use verily_api::RewardEscrowView;
 use verily_api::RewardSupport;
+use verily_api::VerilyAppRow;
 use verily_api::WinLimit;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
@@ -1787,9 +1788,14 @@ async fn a_reward_for_an_action_that_has_closed_is_neither_funded_nor_published(
 		};
 		world.call(&ada.identity, request).await
 	};
-	for with_reward in [true, false] {
-		assert_invalid(publish(with_reward).await, REFUSED);
-	}
+	let refuse = async |code: &str| {
+		let before = stored(&world, &funded).await;
+		for with_reward in [true, false] {
+			assert_invalid(publish(with_reward).await, code);
+		}
+		assert_eq!(stored(&world, &funded).await, before);
+	};
+	refuse(REFUSED).await;
 	let reopen = async || {
 		let mut later = reload(&world, &ada, &funded).await;
 		let week = Some((Utc::now() + Duration::days(7)).to_rfc3339());
@@ -1807,13 +1813,13 @@ async fn a_reward_for_an_action_that_has_closed_is_neither_funded_nor_published(
 	end_reward(&world, &ada, &funded).await;
 	reopen().await;
 
-	// Without its reward it can go live, but only as something that's over.
-	assert!(publish(false).await.unwrap().is_live());
-	let page = GetAction {
-		action_id: funded.clone(),
-	};
-	let page = world.call(&ada.identity, page).await.unwrap();
-	assert_eq!(page.availability, Some(ActionAvailability::Closed));
+	// It would only go live as something that's over, also without its reward.
+	refuse("poolEnded").await;
+	change_pool(&world, &funded, |pool| {
+		"closed".clone_into(&mut pool.status);
+	})
+	.await;
+	refuse("poolEnded").await;
 	let mut again = rewarded_draft("Once more");
 	let closes = |at: chrono::DateTime<Utc>| {
 		Some(DraftSchedule {
@@ -1973,6 +1979,94 @@ async fn a_creators_list_says_which_date_an_unfunded_draft_needs() {
 	prepare(&id).await.unwrap();
 }
 
+/// The App that confirms who came along.
+async fn club(world: &World, creator: &Person, webhook: Option<&str>) -> VerilyAppRow {
+	let app = CreateApp {
+		name: "club".into(),
+		slug: "club".into(),
+		webhook_url: webhook.map(Into::into),
+	};
+	world.call(&creator.identity, app).await.unwrap().app
+}
+
+fn confirmed_by(app: &VerilyAppRow, mode: ConfirmationMode, title: &str) -> DraftInput {
+	let mut rule = ProofRule::new(ProofKind::App, "Come along", "Tell the walk leader.");
+	rule.check = ProofCheck::Partner {
+		app_id: app.id.clone(),
+		mode,
+	};
+	DraftInput {
+		proofs: vec![ProofKind::App],
+		proof_rules: vec![rule],
+		..rewarded_draft(title)
+	}
+}
+
+/// It couldn't go live, so no money may be locked for it. What a wallet sent
+/// before that is still found, and still its creator's to take back.
+#[tokio::test]
+async fn a_draft_that_its_app_cannot_confirm_gets_no_funding_plan() {
+	const WEBHOOK: Option<&str> = Some("https://partner.example/verify");
+
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let app = club(&world, &ada, WEBHOOK).await;
+	let ask_at = async |webhook: Option<&str>| {
+		let change = UpdateApp {
+			app_id: app.id.clone(),
+			name: app.name.clone(),
+			webhook_url: webhook.map(Into::into),
+			active: true,
+		};
+		world.call(&ada.identity, change).await.unwrap();
+	};
+	let prepare = async |id: &str| {
+		let request = PrepareRewardFunding {
+			action_id: id.to_owned(),
+			creator_wallet: Address::from_bytes(WALLET).to_string(),
+			revision: 1,
+		};
+		world.call(&ada.identity, request).await
+	};
+	let mut drafts = Vec::new();
+	for title in ["Not asked yet", "Asked already"] {
+		let draft = save_draft(confirmed_by(&app, ConfirmationMode::Pull, title));
+		drafts.push(world.call(&ada.identity, draft).await.unwrap().id);
+	}
+	let [fresh, asked] = drafts.try_into().unwrap();
+	prepare(&asked).await.unwrap();
+
+	ask_at(None).await;
+	for (id, status) in [(&fresh, "draft"), (&asked, "awaitingFunding")] {
+		let pool = pool_row(&world, id).await;
+		assert_eq!(pool.status, status);
+		assert_eq!(pool.escrow_address.is_none(), id == &fresh);
+		let before = stored(&world, id).await;
+		assert_invalid(prepare(id).await, "appUnavailable");
+		assert_eq!(stored(&world, id).await, before);
+	}
+
+	let action = Uuid::parse_str(&asked).unwrap();
+	let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
+		.await
+		.unwrap();
+	verily_backend::plant_funded_escrow(&world.rewards, &pool, Address::from_bytes(WALLET));
+	assert_invalid(prepare(&asked).await, "appUnavailable");
+	let request = ConfirmRewardFunding {
+		action_id: asked.clone(),
+		funding_signature: String::new(),
+	};
+	assert!(world.call(&ada.identity, request).await.unwrap().funded);
+	end_reward(&world, &ada, &asked).await;
+	planted(&world).set_time((Utc::now() + Duration::days(365)).timestamp());
+	prepare_close(&world, &ada.identity, &asked).await.unwrap();
+	planted(&world).set_time(Utc::now().timestamp());
+
+	ask_at(WEBHOOK).await;
+	prepare(&fresh).await.unwrap();
+	assert_eq!(pool_row(&world, &fresh).await.status, "awaitingFunding");
+}
+
 /// A funded draft can't name another App, also once its creator has the money
 /// back.
 #[tokio::test]
@@ -1981,24 +2075,8 @@ async fn a_creators_list_says_when_a_draft_is_stuck_with_its_app() {
 
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
-	let app = CreateApp {
-		name: "club".into(),
-		slug: "club".into(),
-		webhook_url: None,
-	};
-	let app = world.call(&ada.identity, app).await.unwrap().app;
-	let confirmed = |title: &str| {
-		let mut rule = ProofRule::new(ProofKind::App, "Come along", "Tell the walk leader.");
-		rule.check = ProofCheck::Partner {
-			app_id: app.id.clone(),
-			mode: ConfirmationMode::Push,
-		};
-		DraftInput {
-			proofs: vec![ProofKind::App],
-			proof_rules: vec![rule],
-			..rewarded_draft(title)
-		}
-	};
+	let app = club(&world, &ada, None).await;
+	let confirmed = |title| confirmed_by(&app, ConfirmationMode::Push, title);
 	let draft = confirmed("Not funded");
 	let open = world.call(&ada.identity, save_draft(draft)).await.unwrap();
 	let open = open.id;
@@ -2297,6 +2375,13 @@ async fn pool_row(world: &World, action: &str) -> RewardPoolRow {
 		.one(&sys)
 		.await
 		.unwrap()
+}
+
+/// Everything that is stored about a rewarded action, to compare.
+async fn stored(world: &World, action: &str) -> String {
+	let pool = pool_row(world, action).await;
+	let row = ActionRow::get(&world.db, pool.action_id).await.unwrap();
+	format!("{row:?} {pool:?}")
 }
 
 /// Changes the stored pool, standing in for time that has passed.

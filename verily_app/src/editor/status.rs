@@ -435,7 +435,7 @@ pub(super) mod tests {
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
-	use crate::editor::problems::tests::{NO_TIME, PASSED};
+	use crate::editor::problems::tests::{CLOSED, NO_TIME, PASSED};
 	use crate::editor::schedule::dates::tests::at;
 	use crate::model::{DraftRow, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
 	use crate::ops::{PauseAction, PublishAction};
@@ -2534,7 +2534,7 @@ pub(super) mod tests {
 		assert_eq!([screen.shows(WITHOUT), screen.shows(OVER)], [1, 0]);
 		assert_eq!(screen.buttons(&WAYS), [0, 0]);
 		assert!(screen.scrolls().is_empty());
-		// It can close before she answers, and the server would still publish it.
+		// It can close before she answers, and then the server refuses it.
 		clock(0);
 		screen.press("Publish now");
 		screen.settle();
@@ -2559,6 +2559,39 @@ pub(super) mod tests {
 		screen.later(draft(DraftFunding::Ended));
 		assert_eq!([screen.shows(CONFIRM), screen.shows(OVER)], [0, 1]);
 		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+	}
+
+	/// Its date can still change, so that's where the page takes her. A paused
+	/// action resumes as it was published.
+	#[test]
+	fn a_draft_that_closes_before_she_confirms_leads_to_its_date() {
+		const CLOSES: &str = "2026-12-26T21:00:00+00:00";
+		let closing = |status| {
+			let mut draft = action(status);
+			draft.schedule.as_mut().unwrap().closes_at = Some(CLOSES.into());
+			draft
+		};
+		let clock = |minutes: i64| set_clock(at(CLOSES).timestamp_millis() + minutes * 60_000);
+		clock(-1);
+		let mut screen = Screen::editing(closing(DraftStatus::Draft));
+		screen.settle();
+		screen.press(PUBLISH);
+		assert_eq!([screen.shows(CONFIRM), screen.shows(CLOSED)], [1, 0]);
+		clock(0);
+		server_answers::<PublishAction>(Err(refused("draftClosed")));
+		let scrolls = screen.scrolls().len();
+		screen.press("Publish now");
+		screen.settle();
+		assert_eq!([screen.shows(CONFIRM), screen.shows(CLOSED)], [0, 1]);
+		assert_eq!(screen.shows("One thing to fix: Closes."), 1);
+		assert_eq!(screen.scrolls().len(), scrolls + 1);
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
+		assert_eq!(times_sent::<PublishAction>(), 1);
+
+		let mut screen = Screen::editing(closing(DraftStatus::Paused));
+		screen.settle();
+		screen.press(PUBLISH);
+		assert_eq!([screen.shows(CONFIRM), screen.shows(CLOSED)], [1, 0]);
 	}
 
 	#[test]

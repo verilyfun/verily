@@ -781,6 +781,9 @@ async fn save_place(
 /// `with_reward` is what they confirmed. A draft goes live only if that's still
 /// true: `poolEnded` when its reward has ended since. A repeated request and a
 /// paused action publish nothing new, so neither is asked.
+///
+/// A draft that has closed is refused: `draftClosed` without a reward,
+/// `rewardAfterClosing` while it runs, and `poolEnded` after it has ended.
 pub async fn publish_action(
 	cx: &rpc::MutationCx,
 	action_id: String,
@@ -1407,11 +1410,10 @@ fn was_funded(reward: &RewardSummary) -> bool {
 }
 
 /// What keeps a draft from going live, by the rules that funding and publishing
-/// it follow, too. Without a reward that still runs, one that has closed would be
-/// published, but only as something that's over.
+/// it follow, too.
 ///
-/// A funded reward that has ended is in nobody's way: the draft goes live
-/// without it.
+/// A funded reward that has ended is in nobody's way: until the draft closes, it
+/// goes live without it.
 fn draft_block(
 	opportunity: &ActionOpportunity,
 	app_unavailable: bool,

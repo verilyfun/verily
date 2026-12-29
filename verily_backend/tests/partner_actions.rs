@@ -224,6 +224,11 @@ async fn stored(world: &World, id: &str) -> ActionRow {
 		.unwrap()
 }
 
+/// Everything that is stored about the action, to compare.
+async fn row_text(world: &World, id: &str) -> String {
+	format!("{:?}", stored(world, id).await)
+}
+
 async fn count(world: &World) -> u64 {
 	ActionRow::query().count(&world.db).await.unwrap()
 }
@@ -1203,9 +1208,58 @@ async fn an_app_cannot_keep_a_reward_on_an_action_that_has_closed() {
 	let mut row = stored(&world, &id).await;
 	row.closes_at = Some(Utc::now());
 	row.save(&world.db).await.unwrap();
-	let answer = change(&world, &app, &id, "publish", before + 1).await;
+	assert_eq!(row.status, "draft");
+	let standing = async || (row_text(&world, &id).await, pool(&world, &owner, &id).await);
+	let before = standing().await;
+	let answer = change(&world, &app, &id, "publish", row.revision).await;
 	refused(answer, StatusCode::UNPROCESSABLE_ENTITY, REFUSED).await;
-	assert_eq!(stored(&world, &id).await.status, "draft");
+	assert_eq!(standing().await, before);
+}
+
+/// It would go live as something that's over, and a published action can't get a
+/// later date.
+#[tokio::test]
+async fn an_app_publishes_a_draft_only_until_it_closes() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let closing = |at: DateTime<Utc>| {
+		let mut body = sit_ups();
+		body["closesAt"] = json!(at.to_rfc3339_opts(SecondsFormat::Micros, true));
+		body
+	};
+	let yesterday = Utc::now() - Duration::days(1);
+	let id = id_of(&create(&world, &app, &closing(yesterday)).await);
+	let before = row_text(&world, &id).await;
+	let message = refused(
+		change(&world, &app, &id, "publish", 1).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+		"draft_closed",
+	)
+	.await;
+	assert!(message.contains("later closesAt"), "{message}");
+	assert_eq!(row_text(&world, &id).await, before);
+
+	let soon = closing(Utc::now() + Duration::minutes(20));
+	action(post(&world, &app, ACTIONS, &soon).await, StatusCode::OK).await;
+	action(
+		change(&world, &app, &id, "publish", 2).await,
+		StatusCode::OK,
+	)
+	.await;
+
+	// Once it's live, closing is no reason to refuse the App anything.
+	let mut row = stored(&world, &id).await;
+	row.closes_at = Some(Utc::now());
+	row.save(&world.db).await.unwrap();
+	for (verb, revision, status) in [
+		("publish", 2, "active"),
+		("pause", 3, "paused"),
+		("publish", 3, "active"),
+	] {
+		let answer = change(&world, &app, &id, verb, revision).await;
+		assert_eq!(action(answer, StatusCode::OK).await["status"], status);
+	}
 }
 
 /// The App can't read the chain, and doesn't have to: it can update the draft
@@ -1325,11 +1379,31 @@ async fn a_draft_whose_reward_has_ended_is_left_to_its_creator() {
 		assert!(message.contains("creator"), "{message}");
 		assert_eq!(standing().await, before, "{status}");
 
+		// Its creator can publish it without one, unless it has closed.
+		let close = async |at: Option<DateTime<Utc>>| {
+			let mut row = stored(&world, &id).await;
+			row.closes_at = at;
+			row.save(&world.db).await.unwrap();
+		};
 		let request = PublishAction {
 			action_id: id.clone(),
 			revision: 2,
 			with_reward: false,
 		};
+		close(Some(Utc::now())).await;
+		let closed = standing().await;
+		let again = refused(
+			change(&world, &app, &id, "publish", 2).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"reward_ended",
+		)
+		.await;
+		assert_eq!(again, message);
+		let hers = world.call(&owner.identity, request.clone()).await;
+		support::assert_invalid(hers, "poolEnded");
+		assert_eq!(standing().await, closed, "{status}");
+		close(None).await;
+
 		let outcome = world.call(&owner.identity, request).await.unwrap();
 		assert!(outcome.is_live(), "{status}");
 

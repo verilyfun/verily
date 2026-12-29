@@ -320,9 +320,12 @@ funded either, and a draft with one can't be published: both answer
 `rewardEndsBeforeOpening`, which a save also gives when less than an hour is left
 between the two. Once `closes_at` has passed, a save, funding and publishing
 answer `rewardAfterClosing`. A funded draft keeps its dates, also after its reward
-has ended, so its creator ends the reward and posts another action. Neither rule
-ever keeps a reward from being confirmed, ended or closed, or a paused action from
-resuming.
+has ended, and publishing it answers `poolEnded` then. So its creator ends the
+reward and posts another action. A draft whose App can't confirm it can't be
+published, so it can't be funded either: `prepare_reward_funding` answers
+`appUnavailable`, also for a pool that already waits for its escrow. None of these
+rules ever keeps a reward from being confirmed, ended or closed. The ones about
+dates don't keep a paused action from resuming.
 
 **An escrow that doesn't match gives its money back.** `confirm_reward_funding`
 refuses it, so nobody ever earns anything from it, and the pool keeps waiting.
