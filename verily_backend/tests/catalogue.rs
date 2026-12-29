@@ -22,6 +22,7 @@ use verily_api::ActionFilter;
 use verily_api::ActionUptake;
 use verily_api::AttemptStatus;
 use verily_api::CardProof;
+use verily_api::DraftBlock;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
 use verily_api::DraftRow;
@@ -823,6 +824,61 @@ async fn a_creators_list_says_where_each_action_stands_and_what_a_pause_does_to_
 			}
 		}
 	}
+}
+
+/// Nothing is owed without a reward, so the server publishes such a draft. But
+/// nobody could start it, which the list says before that.
+#[tokio::test]
+async fn a_creators_list_says_that_a_draft_closed_before_it_was_published() {
+	use chrono::Duration;
+	use chrono::Utc;
+
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let closing = |title: &str, at: Duration| DraftInput {
+		schedule: Some(DraftSchedule {
+			closes_at: Some((Utc::now() + at).to_rfc3339()),
+			..DraftSchedule::default()
+		}),
+		..draft(title)
+	};
+	let publish = async |action_id: &str, revision| {
+		let live = PublishAction {
+			action_id: action_id.into(),
+			revision,
+			with_reward: false,
+		};
+		world.call(&ada.identity, live).await.unwrap();
+		my_row(&world, &ada, action_id).await
+	};
+	let (over, ahead) = (-Duration::days(1), Duration::days(1));
+	let mut drafts = Vec::new();
+	for title in ["Published anyway", "Given a later date", "Held"] {
+		let saved = world.call(&ada.identity, save_draft(closing(title, over)));
+		let id = saved.await.unwrap().id;
+		let row = my_row(&world, &ada, &id).await;
+		assert_eq!(row.blocked_by, Some(DraftBlock::Closed), "{title}");
+		assert!(!row.closed_for_good, "{title}");
+		drafts.push(id);
+	}
+
+	let row = publish(&drafts[0], 1).await;
+	assert_eq!(row.availability, Some(ActionAvailability::Closed));
+	assert_eq!(row.blocked_by, None);
+
+	let later = DraftInput {
+		id: Some(drafts[1].clone()),
+		revision: Some(1),
+		..closing("Given a later date", ahead)
+	};
+	world.call(&ada.identity, save_draft(later)).await.unwrap();
+	assert_eq!(my_row(&world, &ada, &drafts[1]).await.blocked_by, None);
+	let row = publish(&drafts[1], 2).await;
+	assert_eq!(row.availability, Some(ActionAvailability::Open));
+
+	hold(&world, &bea, &drafts[2]).await;
+	assert_eq!(my_row(&world, &ada, &drafts[2]).await.blocked_by, None);
 }
 
 #[tokio::test]

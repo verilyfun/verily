@@ -32,15 +32,21 @@ use verily_api::ActionDetail;
 use verily_api::ActionFilter;
 use verily_api::ActionUptake;
 use verily_api::AttemptStatus;
+use verily_api::ConfirmationMode;
+use verily_api::DraftBlock;
 use verily_api::DraftFunding;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
+use verily_api::DraftRow;
 use verily_api::DraftSchedule;
 use verily_api::DraftStatus;
 use verily_api::NoReward;
 use verily_api::PayoutsTaken;
+use verily_api::ProofCheck;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
+use verily_api::ProofRule;
+use verily_api::PublishOutcome;
 use verily_api::RewardAmount;
 use verily_api::RewardEscrowMismatch;
 use verily_api::RewardEscrowStage;
@@ -53,6 +59,7 @@ use verily_app::ops::CloseAccount;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::ConfirmRewardClose;
 use verily_app::ops::ConfirmRewardFunding;
+use verily_app::ops::CreateApp;
 use verily_app::ops::CreateWalletLinkChallenge;
 use verily_app::ops::EndMismatchedEscrow;
 use verily_app::ops::EndRewardEarly;
@@ -78,6 +85,7 @@ use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
+use verily_app::ops::UpdateApp;
 use verily_backend::jobs::run_escrow_watch_sweep;
 use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::ActionRow;
@@ -1649,6 +1657,7 @@ async fn a_draft_confirmed_with_a_reward_never_goes_live_without_it() {
 		assert_eq!(refused.status, DraftStatus::Draft);
 		assert_eq!(refused.revision, Some(1));
 		assert_eq!(refused.schedule.unwrap().funding, DraftFunding::Ended);
+		assert_eq!(listed(&world, &ada, &id).await.blocked_by, None);
 
 		// She knows now, and may still want the action. Once it's live, its
 		// reward is no news to a repeated request.
@@ -1852,8 +1861,12 @@ async fn a_creators_list_marks_only_a_funded_draft_that_has_closed() {
 	let waiting = awaiting_action(&world, &ada, "Maybe funded").await;
 	let live = live_action(&world, &ada, vec![ProofKind::Photo]).await;
 	for action in [&unpaid.id, &unfunded.id, &waiting, &live] {
+		assert_eq!(row(action).await.blocked_by, None);
 		close_now(&world, action).await;
-		assert!(!row(action).await.closed_for_good);
+		let row = row(action).await;
+		assert!(!row.closed_for_good);
+		let block = (action != &live).then_some(DraftBlock::Closed);
+		assert_eq!(row.blocked_by, block, "{}", row.title);
 	}
 	// Without its reward this one can still go live.
 	let (late, ..) = funded_action(&world, &ada, "Opens too late").await;
@@ -1861,19 +1874,199 @@ async fn a_creators_list_marks_only_a_funded_draft_that_has_closed() {
 	assert!(!row(&late).await.closed_for_good);
 
 	let (funded, ..) = funded_action(&world, &ada, "Funded").await;
-	assert!(!row(&funded).await.closed_for_good);
+	let marks = async || {
+		let row = row(&funded).await;
+		(row.closed_for_good, row.blocked_by)
+	};
+	assert_eq!(marks().await, (false, None));
 	close_now(&world, &funded).await;
-	assert!(row(&funded).await.closed_for_good);
+	assert_eq!(marks().await, (true, Some(DraftBlock::Closed)));
+	let refused = publish_draft(&world, &ada, &funded, true).await;
+	assert_invalid(refused, "rewardAfterClosing");
 	// Its dates stay fixed, whatever became of the reward since.
 	end_reward(&world, &ada, &funded).await;
-	assert!(row(&funded).await.closed_for_good);
+	assert_eq!(marks().await, (true, Some(DraftBlock::Closed)));
 	change_pool(&world, &funded, |pool| {
 		"closed".clone_into(&mut pool.status);
 	})
 	.await;
 	let back = row(&funded).await;
 	assert_eq!((back.closed_for_good, back.has_escrow), (true, false));
+	assert_eq!(back.blocked_by, Some(DraftBlock::Closed));
 	assert_eq!(back.availability, Some(ActionAvailability::Draft));
+}
+
+/// The action `id` as its creator's list has it.
+async fn listed(world: &World, creator: &Person, id: &str) -> DraftRow {
+	let rows = world.call(&creator.identity, ListMyActions {}).await;
+	rows.unwrap().into_iter().find(|row| row.id == id).unwrap()
+}
+
+/// `id` as it is stored, going live with a reward or without one.
+async fn publish_draft(
+	world: &World,
+	creator: &Person,
+	id: &str,
+	with_reward: bool,
+) -> leptoskit_rpc::Result<PublishOutcome> {
+	let revision = reload(world, creator, id).await.revision.unwrap();
+	let request = PublishAction {
+		action_id: id.to_owned(),
+		revision,
+		with_reward,
+	};
+	world.call(&creator.identity, request).await
+}
+
+/// Its creator can still put these right, and then funds it.
+#[tokio::test]
+async fn a_creators_list_says_which_date_an_unfunded_draft_needs() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let prepare = async |id: &str| {
+		let request = PrepareRewardFunding {
+			action_id: id.to_owned(),
+			creator_wallet: Address::from_bytes(WALLET).to_string(),
+			revision: reload(&world, &ada, id).await.revision.unwrap(),
+		};
+		world.call(&ada.identity, request).await
+	};
+	let draft = rewarded_draft("Not funded");
+	let id = world.call(&ada.identity, save_draft(draft)).await.unwrap();
+	let id = id.id;
+	let row = listed(&world, &ada, &id).await;
+	assert_eq!((row.blocked_by, row.rewarded), (None, true));
+
+	change_pool(&world, &id, |pool| {
+		pool.expires_at = Utc::now() - Duration::seconds(1);
+	})
+	.await;
+	let block = listed(&world, &ada, &id).await.blocked_by;
+	assert_eq!(block, Some(DraftBlock::RewardEnded));
+	assert_invalid(prepare(&id).await, "poolEnded");
+	assert!(
+		!publish_draft(&world, &ada, &id, true)
+			.await
+			.unwrap()
+			.is_live()
+	);
+
+	// The reward can't get a later end than the action.
+	close_now(&world, &id).await;
+	let row = listed(&world, &ada, &id).await;
+	assert_eq!(row.blocked_by, Some(DraftBlock::Closed));
+	assert!(!row.closed_for_good);
+	assert_invalid(prepare(&id).await, "rewardAfterClosing");
+	assert!(
+		!publish_draft(&world, &ada, &id, true)
+			.await
+			.unwrap()
+			.is_live()
+	);
+
+	let mut later = reload(&world, &ada, &id).await;
+	let week = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+	let schedule = later.schedule.as_mut().unwrap();
+	(schedule.closes_at, schedule.expires_at) = (week.clone(), week);
+	world.call(&ada.identity, save_draft(later)).await.unwrap();
+	assert_eq!(listed(&world, &ada, &id).await.blocked_by, None);
+	prepare(&id).await.unwrap();
+}
+
+/// A funded draft can't name another App, also once its creator has the money
+/// back.
+#[tokio::test]
+async fn a_creators_list_says_when_a_draft_is_stuck_with_its_app() {
+	const LOCKED: Option<DraftBlock> = Some(DraftBlock::AppUnavailableLocked);
+
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let app = CreateApp {
+		name: "club".into(),
+		slug: "club".into(),
+		webhook_url: None,
+	};
+	let app = world.call(&ada.identity, app).await.unwrap().app;
+	let confirmed = |title: &str| {
+		let mut rule = ProofRule::new(ProofKind::App, "Come along", "Tell the walk leader.");
+		rule.check = ProofCheck::Partner {
+			app_id: app.id.clone(),
+			mode: ConfirmationMode::Push,
+		};
+		DraftInput {
+			proofs: vec![ProofKind::App],
+			proof_rules: vec![rule],
+			..rewarded_draft(title)
+		}
+	};
+	let draft = confirmed("Not funded");
+	let open = world.call(&ada.identity, save_draft(draft)).await.unwrap();
+	let open = open.id;
+	let (funded, ..) = funded_draft(&world, &ada, confirmed("Funded")).await;
+	for id in [&open, &funded] {
+		assert_eq!(listed(&world, &ada, id).await.blocked_by, None);
+	}
+
+	let revoke = UpdateApp {
+		app_id: app.id.clone(),
+		name: app.name.clone(),
+		webhook_url: None,
+		active: false,
+	};
+	world.call(&ada.identity, revoke).await.unwrap();
+	let block = listed(&world, &ada, &open).await.blocked_by;
+	assert_eq!(block, Some(DraftBlock::AppUnavailable));
+	assert_eq!(listed(&world, &ada, &funded).await.blocked_by, LOCKED);
+	for id in [&open, &funded] {
+		let refused = publish_draft(&world, &ada, id, true).await;
+		assert_invalid(refused, "appUnavailable");
+	}
+
+	// Only a draft whose reward was never funded can name something else.
+	let photo = async |id: &str| {
+		let mut rule = ProofRule::new(ProofKind::Photo, "The oak", "Take a photo of it.");
+		rule.check = ProofCheck::Media {
+			prompt: "Show the oak by the gate.".to_owned(),
+			local_check: None,
+		};
+		let changed = DraftInput {
+			id: Some(id.to_owned()),
+			revision: reload(&world, &ada, id).await.revision,
+			proof_rules: vec![rule],
+			schedule: Some(DraftSchedule {
+				expires_at: Some((Utc::now() + Duration::days(7)).to_rfc3339()),
+				..DraftSchedule::default()
+			}),
+			..rewarded_draft("With a photo")
+		};
+		world.call(&ada.identity, save_draft(changed)).await
+	};
+	change_pool(&world, &open, |pool| {
+		pool.expires_at = Utc::now() - Duration::seconds(1);
+	})
+	.await;
+	let block = listed(&world, &ada, &open).await.blocked_by;
+	assert_eq!(block, Some(DraftBlock::RewardEnded), "its date comes first");
+	photo(&open).await.unwrap();
+	assert_eq!(listed(&world, &ada, &open).await.blocked_by, None);
+
+	assert_invalid(photo(&funded).await, "rewardTermsLocked");
+	end_reward(&world, &ada, &funded).await;
+	let row = listed(&world, &ada, &funded).await;
+	assert_eq!((row.blocked_by, row.has_escrow), (LOCKED, true));
+	change_pool(&world, &funded, |pool| {
+		"closed".clone_into(&mut pool.status);
+	})
+	.await;
+	let row = listed(&world, &ada, &funded).await;
+	assert_eq!((row.blocked_by, row.has_escrow), (LOCKED, false));
+	assert_invalid(photo(&funded).await, "rewardTermsLocked");
+	let refused = publish_draft(&world, &ada, &funded, false).await;
+	assert_invalid(refused, "appUnavailable");
+	close_now(&world, &funded).await;
+	let row = listed(&world, &ada, &funded).await;
+	assert_eq!(row.blocked_by, Some(DraftBlock::Closed));
+	assert!(row.closed_for_good);
 }
 
 #[tokio::test]

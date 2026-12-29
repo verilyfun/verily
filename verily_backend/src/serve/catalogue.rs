@@ -27,6 +27,7 @@ use verily_api::ActionUptake;
 use verily_api::AttemptStatus;
 use verily_api::CATALOGUE_PAGE;
 use verily_api::CardProof;
+use verily_api::DraftBlock;
 use verily_api::DraftInput;
 use verily_api::DraftRow;
 use verily_api::DraftSaved;
@@ -41,6 +42,7 @@ use verily_api::PublishOutcome;
 use verily_api::WinLimit;
 use verily_rewards::Rewards;
 use verily_rewards::RewardsError;
+use verily_rewards::decide::publish_block;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::store;
@@ -500,7 +502,11 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		.await
 		.map_err(db)?;
 	let counts = uptake::counts(cx.db(), creator, actions.iter().map(|action| action.id)).await?;
-	let standings = standings(cx.db(), &actions, Utc::now()).await?;
+	let now = Utc::now();
+	let standings = standings(cx.db(), &actions, now).await?;
+	let is_draft = |action: &ActionRow| standings[&action.id] == ActionAvailability::Draft;
+	let drafts = actions.iter().filter(|action| is_draft(action));
+	let unconfirmable = unconfirmable(cx.db(), drafts).await?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
@@ -508,12 +514,17 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 			.map_err(into_rpc)?;
 		let availability = standings[&action.id];
 		let uptake = uptake::of(&opportunity, &counts);
-		rows.push(draft_row(action, &opportunity, availability, uptake));
+		let blocked_by = is_draft(&action)
+			.then(|| draft_block(&opportunity, unconfirmable.contains(&action.id), now))
+			.flatten();
+		let row = draft_row(action, &opportunity, availability, uptake);
+		rows.push(DraftRow { blocked_by, ..row });
 	}
 	Ok(rows)
 }
 
-/// One of the creator's own actions, as their list and a pause answer it.
+/// One of the creator's own actions, as their list and a pause answer it. Only
+/// the list has drafts, and says what keeps one from going live.
 fn draft_row(
 	action: ActionRow,
 	opportunity: &ActionOpportunity,
@@ -531,6 +542,7 @@ fn draft_row(
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 		availability: Some(availability),
 		closed_for_good: closed_for_good(opportunity, now),
+		blocked_by: None,
 		opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
 		uptake,
 		title: action.title,
@@ -1380,13 +1392,43 @@ fn has_escrow(opportunity: &ActionOpportunity) -> bool {
 /// was funded. What became of the reward since doesn't matter.
 fn closed_for_good(opportunity: &ActionOpportunity, now: chrono::DateTime<Utc>) -> bool {
 	opportunity.status == ActionDefinitionStatus::Draft
-		&& opportunity.closes_at.is_some_and(|closes| closes <= now)
-		&& opportunity.reward.as_ref().is_some_and(|reward| {
-			!matches!(
-				reward.status,
-				RewardPoolStatus::Draft | RewardPoolStatus::AwaitingFunding
-			)
-		})
+		&& has_closed(opportunity, now)
+		&& opportunity.reward.as_ref().is_some_and(was_funded)
+}
+
+fn has_closed(opportunity: &ActionOpportunity, now: chrono::DateTime<Utc>) -> bool {
+	opportunity.closes_at.is_some_and(|closes| closes <= now)
+}
+
+/// Whether a reward no longer keeps its draft from going live for want of money.
+/// Nothing in the draft can change from then on, whatever becomes of the reward.
+fn was_funded(reward: &RewardSummary) -> bool {
+	publish_block(Some(reward.status)).is_none()
+}
+
+/// What keeps a draft from going live, by the rules that funding and publishing
+/// it follow, too. Without a reward that still runs, one that has closed would be
+/// published, but only as something that's over.
+///
+/// A funded reward that has ended is in nobody's way: the draft goes live
+/// without it.
+fn draft_block(
+	opportunity: &ActionOpportunity,
+	app_unavailable: bool,
+	now: chrono::DateTime<Utc>,
+) -> Option<DraftBlock> {
+	let reward = opportunity.reward.as_ref();
+	if has_closed(opportunity, now) {
+		Some(DraftBlock::Closed)
+	} else if reward.is_some_and(|reward| !was_funded(reward) && reward.expires_at <= now) {
+		Some(DraftBlock::RewardEnded)
+	} else if !app_unavailable {
+		None
+	} else if reward.is_some_and(was_funded) {
+		Some(DraftBlock::AppUnavailableLocked)
+	} else {
+		Some(DraftBlock::AppUnavailable)
+	}
 }
 
 /// Snap even a custom client's search to the public grid.

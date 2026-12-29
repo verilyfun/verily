@@ -561,6 +561,7 @@ pub(super) mod tests {
 			paused: false,
 			availability: None,
 			closed_for_good: false,
+			blocked_by: None,
 			opens_at_unix: None,
 			uptake: None,
 		}

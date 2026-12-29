@@ -1595,6 +1595,34 @@
   "@hubRewardReady": {
     "description": "Creator's list: on a draft whose reward is in escrow. It isn't live until its creator publishes it."
   },
+  "hubDraftClosed": "Its closing date has passed. Choose a later one before you publish it.",
+  "@hubDraftClosed": {
+    "description": "Creator's list: on a draft whose date in editorClosesLabel has passed and can still change. It may have a reward that waits for funding."
+  },
+  "hubDraftClosedTakeBack": "It closed before it was published. Take your money back under “Your reward”, then make a copy to post it again.",
+  "@hubDraftClosedTakeBack": {
+    "description": "Creator's list: on a draft that closed after its reward was funded, so its dates can't change any more. “Your reward” is the button hubReward on the same card, and hubCopy makes the copy."
+  },
+  "hubDraftClosedCopy": "It closed before it was published. Make a copy to post it again.",
+  "@hubDraftClosedCopy": {
+    "description": "Replaces hubDraftClosedTakeBack once the creator has the money back."
+  },
+  "hubDraftRewardEnded": "Its reward's end date has passed. Choose a later one before you fund it.",
+  "@hubDraftRewardEnded": {
+    "description": "Creator's list: on a draft whose reward was never funded and would be over already. The action itself hasn't closed."
+  },
+  "hubDraftApp": "Its App can't confirm it, so it can't go live. Check the App, or choose another one.",
+  "@hubDraftApp": {
+    "description": "Creator's list: on a draft whose App is turned off, under review or has no webhook address. The draft can still change."
+  },
+  "hubDraftAppTakeBack": "Its App can't confirm it, so it can't go live. Check the App, or take your money back under “Your reward” and make a copy.",
+  "@hubDraftAppTakeBack": {
+    "description": "Replaces hubDraftApp once the reward was funded, because the draft can't name another App from then on. “Your reward” is the button hubReward on the same card, and hubCopy makes the copy."
+  },
+  "hubDraftAppCopy": "Its App can't confirm it, so it can't go live. Check the App, or make a copy with another one.",
+  "@hubDraftAppCopy": {
+    "description": "Replaces hubDraftAppTakeBack once the creator has the money back. The draft still can't change."
+  },
   "hubRewardEnded": "This reward has ended, so new proof doesn't earn it.",
   "@hubRewardEnded": {
     "description": "Creator's reward card: the reward ended, by its date or early. When the rest can be taken back follows."
