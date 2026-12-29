@@ -124,21 +124,36 @@ impl FirstSave {
 		Self(remember(&format!("{key}.first_save"), || None))
 	}
 
+	/// What was sent first, once the app has found the draft it made. No answer is
+	/// needed from then on.
+	pub fn take(self) -> Option<DraftInput> {
+		let first = self.0.get_untracked()?;
+		self.0.set(None);
+		Some(first.draft)
+	}
+
 	/// Sends `save`, after the first one if that has no answer yet. What the
 	/// server says about the first goes to `keep` at once, so the form has its
 	/// draft even if the second then fails.
 	pub async fn send(
 		self,
 		save: SaveAction,
-		keep: impl Fn(DraftInput, DraftSaved) + Send,
+		keep: impl Fn(DraftInput, DraftSaved) -> bool + Send,
 	) -> Result<DraftSaved, FnError> {
+		// It can have waited for the network, and its creator signed out meanwhile.
+		let Some(first) = self.0.try_get_untracked() else {
+			return Err(signed_out());
+		};
 		// Without an id of its own, the server can't know a first save again.
 		if save.draft.id.is_some() || save.new_id.is_none() {
 			return call(save).await;
 		}
-		let first = self.0.get_untracked();
 		if let Some(first) = first.filter(|first| first.draft != save.draft) {
-			match self.send_first(first.clone()).await {
+			let answer = self.send_first(first.clone()).await;
+			if self.0.try_get_untracked().is_none() {
+				return Err(signed_out());
+			}
+			match answer {
 				Ok(saved) => {
 					let draft = DraftInput {
 						id: Some(saved.id.clone()),
@@ -149,6 +164,9 @@ impl FirstSave {
 					let new_id = None;
 					return call(SaveAction { draft, new_id }).await;
 				}
+				// It was stored, and changed on another device since. So what the form
+				// says now is no first save any more.
+				Err(error) if error.message() == "revisionConflict" => return Err(error),
 				Err(error) if is_unanswered(&error) => return Err(error),
 				// Nothing was stored. What was wrong with it can be put right by now.
 				Err(_) => {}
@@ -168,6 +186,12 @@ impl FirstSave {
 		}
 		answer
 	}
+}
+
+/// What a save comes to that isn't sent, because its creator has signed out. A new
+/// draft would go to whoever is signed in by now.
+fn signed_out() -> FnError {
+	FnError::Invalid("signedOut".into())
 }
 
 /// Whether a failed save leaves open what becomes of it: the answer got lost, or
@@ -345,6 +369,7 @@ pub(super) mod tests {
 	use crate::model::{DraftRow, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
 	use crate::ops::{PauseAction, PublishAction};
 	use crate::partner_test::{ButtonState, button};
+	use crate::session_tests::signed_in;
 	use crate::test_runtime::{advance, install, set_clock, settle};
 	use crate::wallet::{FUNDING, LinkFault, StepFault};
 	use crate::{Action, CopyAction, EditAction, Navigation, Route, Shared};
@@ -453,10 +478,28 @@ pub(super) mod tests {
 		}
 	}
 
+	/// The action `id` in its creator's list, and what a pause answers.
+	fn row(id: &str, status: DraftStatus) -> DraftRow {
+		DraftRow {
+			id: id.into(),
+			title: "Photograph the river".into(),
+			rewarded: false,
+			funded: false,
+			has_escrow: false,
+			live: !status.is_draft(),
+			paused: false,
+			availability: None,
+			closed_for_good: false,
+			opens_at_unix: None,
+			uptake: None,
+		}
+	}
+
 	pub(in crate::editor) struct Screen {
 		pub ui: WidgetTester,
 		pub navigation: Navigation,
 		pub owner: Owner,
+		shared: Shared,
 	}
 
 	impl Screen {
@@ -467,6 +510,7 @@ pub(super) mod tests {
 			let router = navigation.clone();
 			let owner = Owner::new();
 			let shared = Shared::new();
+			let session = shared.clone();
 			owner.with(|| {
 				shared.provide();
 				// Show a failed call at once instead of waiting for the retry timers.
@@ -474,7 +518,7 @@ pub(super) mod tests {
 				query.set_defaults(query.defaults().with_retry(RetryPolicy::Never));
 			});
 			let visit = owner.with(ScreenState::new);
-			let session = owner.clone();
+			let page = owner.clone();
 			let render = Owner::new();
 			let ui = WidgetTester::new(
 				move || {
@@ -491,7 +535,8 @@ pub(super) mod tests {
 			Self {
 				ui,
 				navigation,
-				owner: session,
+				owner: page,
+				shared: session,
 			}
 		}
 
@@ -531,19 +576,7 @@ pub(super) mod tests {
 
 		/// The server's answer about the creator's list: only the action `id`.
 		fn list(&mut self, id: &str, status: DraftStatus) {
-			let row = DraftRow {
-				id: id.into(),
-				title: "Photograph the river".into(),
-				rewarded: false,
-				funded: false,
-				has_escrow: false,
-				live: !status.is_draft(),
-				paused: false,
-				availability: None,
-				closed_for_good: false,
-				opens_at_unix: None,
-				uptake: None,
-			};
+			let row = row(id, status);
 			self.owner.with(|| {
 				use_query_client().set_query_data(
 					&query_scope::<ListMyActions>(),
@@ -559,6 +592,27 @@ pub(super) mod tests {
 			self.navigation.navigate(Route::Create);
 			self.ui.pump();
 			self.press("Post an action");
+		}
+
+		/// The creator leaves the page, and somebody else signs in.
+		pub fn sign_out(&mut self) {
+			self.navigation.navigate(Route::Create);
+			self.switch_account();
+		}
+
+		/// Somebody else signs in while the page is open, for example in another
+		/// tab, and nothing of what the creator had stays.
+		pub fn switch_account(&mut self) {
+			let kept = self.owner.with(|| remember("editor.kept", || ()));
+			self.owner.with(|| {
+				let other = signed_in("00000000-0000-4000-8000-000000000001");
+				self.shared.synchronize_session(Some(other));
+			});
+			self.ui.pump();
+			assert!(
+				kept.try_get_untracked().is_none(),
+				"the store is still there"
+			);
 		}
 
 		/// Goes back, as the browser's button does.
@@ -1187,6 +1241,271 @@ pub(super) mod tests {
 		assert_eq!(screen.shows(SAVED), 1);
 	}
 
+	/// A new form that chose the id of the river for its draft.
+	fn river_form() -> Screen {
+		let screen = new_form();
+		screen.owner.with(|| {
+			let id = remember("editor.new.0.new_id", || RwSignal::new(None::<String>));
+			id.get().set(Some("river".into()));
+		});
+		screen
+	}
+
+	/// A version from another device can be on the page before the save that made
+	/// the first one is answered.
+	#[test]
+	fn a_first_save_answered_after_a_newer_version_leaves_that_alone() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let stored = DraftSaved {
+			id: "river".into(),
+			revision: 1,
+		};
+		for (again, answer) in [
+			(false, Ok(stored)),
+			(true, Err(refused("revisionConflict"))),
+		] {
+			let mut screen = river_form();
+			if again {
+				lose_the_answer(&mut screen);
+			}
+			server_answers_late::<SaveAction>(answer);
+			screen.press(SAVE);
+			screen.settle();
+			screen.open_from_list("river", DraftStatus::Draft);
+			screen.answer(elsewhere(DraftStatus::Draft));
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			// The page reads the draft again after every save.
+			screen.answer(elsewhere(DraftStatus::Draft));
+			assert_eq!(screen.title(), "Photograph the river at noon");
+			assert_eq!(
+				[SAVED, NEWER, CHANGED].map(|text| screen.shows(text)),
+				[0, 1, 0]
+			);
+
+			screen.type_title(FILM);
+			save(&mut screen, 3);
+			screen.settle();
+			assert_eq!(saves().last(), Some(&edit(FILM, 2)));
+			assert_eq!(screen.shows(SAVED), 1);
+		}
+	}
+
+	/// Whoever loads the newer version lets go of their own words, also of those
+	/// that are on their way.
+	#[test]
+	fn a_save_answered_late_never_brings_back_what_somebody_let_go_of() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let stored = DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		};
+		let live = DraftInput {
+			revision: Some(3),
+			..elsewhere(DraftStatus::Live)
+		};
+		let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
+		for (answer, now) in [
+			(Ok(stored), live.clone()),
+			(Err(refused("revisionConflict")), live),
+			// Neither of these has to come with a new version.
+			(Err(refused("revisionConflict")), action(DraftStatus::Live)),
+			(
+				Err(refused("rewardTermsLocked")),
+				rewarded(DraftFunding::Locked),
+			),
+		] {
+			for is_read_first in [true, false] {
+				let mut screen = Screen::editing(action(DraftStatus::Draft));
+				screen.settle();
+				screen.type_title(FILM);
+				let before = saves().len();
+				server_answers_late::<SaveAction>(answer.clone());
+				screen.press(SAVE);
+				screen.settle();
+				assert_eq!(saves()[before..], [edit(FILM, 1)]);
+				advance(Duration::from_millis(1));
+				screen.answer(now.clone());
+				assert_eq!(screen.shows(CHANGED), 1);
+				screen.press(LOAD);
+				if is_read_first {
+					advance(Duration::from_millis(1));
+					screen.answer(now.clone());
+				}
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				if !is_read_first {
+					assert_eq!(screen.ui.find_all(&title).len(), 0);
+					screen.answer(now.clone());
+				}
+				assert_eq!(screen.title(), now.title);
+				assert_eq!([SAVED, CHANGED].map(|text| screen.shows(text)), [0, 0]);
+				let next = if now.status.is_draft() { PUBLISH } else { VIEW };
+				assert_eq!(screen.buttons(&[next, LOAD]), [1, 0]);
+			}
+		}
+	}
+
+	/// The first save can be a later version by now, when the same words were saved
+	/// again on another device. The form shows nothing newer than that.
+	#[test]
+	fn a_refusal_of_what_was_typed_since_is_told_whatever_version_it_was_about() {
+		for code in ["revisionConflict", "rewardTermsLocked"] {
+			let mut screen = new_form();
+			lose_the_answer(&mut screen);
+			screen.type_title(FILM);
+			save(&mut screen, 2);
+			server_answers::<SaveAction>(Err(refused(code)));
+			screen.settle();
+			assert_eq!(saves().last(), Some(&edit(FILM, 2)));
+			assert_eq!((screen.title().as_str(), screen.shows(CHANGED)), (FILM, 1));
+			assert_eq!(screen.buttons(&[SAVE, LOAD]), [0, 1]);
+		}
+	}
+
+	/// Presses what sends an `M`, and has the creator sign out before the `answer`.
+	fn sign_out_before<M: Operation>(
+		answer: Result<M::Output, FnError>,
+		status: DraftStatus,
+		press: impl FnOnce(&mut Screen),
+	) {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut screen = Screen::editing(action(status));
+		screen.settle();
+		let client = screen.owner.with(use_query_client);
+		server_answers_late::<M>(answer);
+		press(&mut screen);
+		screen.settle();
+		screen.sign_out();
+		advance(Duration::from_secs(1));
+		screen.ui.pump();
+		let river = GetDraft {
+			action_id: "river".into(),
+		};
+		let read = client.get_query_state(&query_scope::<GetDraft>(), &river.into());
+		let is_current = read.is_some_and(|read| !read.meta.is_invalidated);
+		assert!(is_current, "nobody is left to read it for");
+	}
+
+	/// The form is gone then, and a signal that's gone can't be read.
+	#[test]
+	fn an_answer_after_signing_out_changes_nothing() {
+		let stored = |revision| DraftSaved {
+			id: "river".into(),
+			revision,
+		};
+		let offline = || FnError::Network("offline".into());
+		for answer in [
+			Ok(stored(2)),
+			Err(offline()),
+			Err(refused("revisionConflict")),
+		] {
+			sign_out_before::<SaveAction>(answer, DraftStatus::Draft, |screen| {
+				screen.type_title(FILM);
+				screen.press(SAVE);
+			});
+		}
+		let live = PublishOutcome {
+			published: true,
+			rewarded: false,
+			funded: false,
+		};
+		for answer in [Ok(live), Err(offline())] {
+			sign_out_before::<PublishAction>(answer, DraftStatus::Draft, |screen| {
+				screen.press(PUBLISH);
+				screen.press("Publish now");
+			});
+		}
+		for answer in [Ok(row("river", DraftStatus::Paused)), Err(offline())] {
+			sign_out_before::<PauseAction>(answer, DraftStatus::Live, |screen| {
+				screen.press(PAUSE);
+			});
+		}
+	}
+
+	/// It would make a draft for whoever is signed in by then.
+	#[test]
+	fn a_new_draft_is_never_sent_after_signing_out() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let stored = DraftSaved {
+			id: "river".into(),
+			revision: 1,
+		};
+		// What was typed since the first save waits until that's answered.
+		for answer in [Ok(stored), Err(refused("invalidRequest"))] {
+			let mut screen = new_form();
+			lose_the_answer(&mut screen);
+			screen.type_title(FILM);
+			let before = saves().len();
+			server_answers_late::<SaveAction>(answer);
+			screen.press(SAVE);
+			screen.settle();
+			screen.sign_out();
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			assert_eq!(saves()[before..], [first(PHOTO)]);
+		}
+
+		// Without a network, a save only starts later.
+		for has_id in [true, false] {
+			let mut screen = new_form();
+			if !has_id {
+				screen.owner.with(|| {
+					let id = remember("editor.new.0.new_id", || RwSignal::new(None::<String>));
+					id.get().set(None);
+				});
+			}
+			let before = saves().len();
+			screen.press(SAVE);
+			screen.sign_out();
+			screen.settle();
+			assert_eq!(saves()[before..], [], "with an id: {has_id}");
+		}
+	}
+
+	/// What was typed since is no first save then, and no version either. It stays
+	/// until its creator lets it go, wherever they open the draft.
+	#[test]
+	fn what_was_typed_since_stays_after_the_first_save_was_changed_elsewhere() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let open = |screen: &mut Screen| {
+			screen.open_from_list("river", DraftStatus::Draft);
+			screen.answer(elsewhere(DraftStatus::Draft));
+		};
+		for (opens_before, opens_after) in [(false, false), (true, false), (false, true)] {
+			let mut screen = river_form();
+			lose_the_answer(&mut screen);
+			screen.type_title(FILM);
+			let before = saves().len();
+			server_answers_late::<SaveAction>(Err(refused("revisionConflict")));
+			screen.press(SAVE);
+			screen.settle();
+			if opens_before {
+				open(&mut screen);
+			}
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			if opens_after {
+				open(&mut screen);
+			}
+			assert_eq!(screen.title(), FILM);
+			assert_eq!(screen.shows(CHANGED), 1);
+			assert_eq!(screen.buttons(&[SAVE, PUBLISH, LOAD]), [0, 0, 1]);
+			assert_eq!(saves()[before..], [first(PHOTO)]);
+
+			screen.press(LOAD);
+			assert_eq!(screen.shows("Opening your action…"), 1);
+			advance(Duration::from_millis(1));
+			screen.later(elsewhere(DraftStatus::Draft));
+			assert_eq!(screen.title(), "Photograph the river at noon");
+			assert_eq!(screen.shows(CHANGED), 0);
+			screen.type_title(FILM);
+			save(&mut screen, 3);
+			screen.settle();
+			assert_eq!(saves()[before + 1..], [edit(FILM, 2)]);
+		}
+	}
+
 	#[test]
 	fn a_first_save_that_was_edited_elsewhere_can_load_the_newer_version() {
 		let mut screen = new_form();
@@ -1498,6 +1817,59 @@ pub(super) mod tests {
 		let edit = sent::<SaveAction>();
 		assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
 		assert_eq!((edit.new_id, screen.shows(SAVED)), (None, 1));
+	}
+
+	/// Nothing was typed since, so there's nothing to keep from a newer version.
+	#[test]
+	fn a_draft_whose_answer_got_lost_opens_as_it_was_changed_elsewhere() {
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen).new_id.unwrap();
+		screen.open_from_list(&lost, DraftStatus::Draft);
+		screen.answer(DraftInput {
+			id: Some(lost.clone()),
+			..elsewhere(DraftStatus::Draft)
+		});
+		assert_eq!(screen.title(), "Photograph the river at noon");
+		assert_eq!(screen.shows(NEWER), 1);
+		save_as(&mut screen, &lost, 3);
+		screen.settle();
+		assert_eq!(sent::<SaveAction>().draft.revision, Some(2));
+	}
+
+	/// It's stored as the form says, so it doesn't have to be saved again first.
+	#[test]
+	fn a_draft_whose_answer_got_lost_can_be_funded_as_it_is() {
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen).new_id.unwrap();
+		screen.open_from_list(&lost, DraftStatus::Draft);
+		screen.answer(DraftInput {
+			id: Some(lost.clone()),
+			..rewarded(DraftFunding::Editable)
+		});
+		screen.press(L10n::new(&[]).hub_fund());
+		let (action, revision, _) = FUNDING.take().expect("a wallet to open");
+		assert_eq!((action, revision), (lost, 1));
+	}
+
+	/// The browser's Forward leads to the address where it was written.
+	#[test]
+	fn a_first_save_whose_answer_got_lost_is_a_draft_after_back_and_forward() {
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen).new_id.unwrap();
+		screen.type_title("Film the river");
+		screen.back();
+		screen.list(&lost, DraftStatus::Draft);
+		screen.navigation.navigate(Route::NewAction);
+		screen.ui.pump();
+		let editor = EditAction { action: lost };
+		assert_eq!(screen.navigation.current(), editor.into());
+		let headings = ["New action", "Edit action"];
+		assert_eq!(headings.map(|text| screen.shows(text)), [0, 1]);
+		assert_eq!(screen.title(), "Film the river");
+		// It's a draft like one from the list, so nothing offers to fill it.
+		let l10n = L10n::new(&[]);
+		let starters = [l10n.editor_prompt_label(), l10n.editor_templates_heading()];
+		assert_eq!(screen.buttons(&starters), [0, 0]);
 	}
 
 	#[test]
@@ -2226,7 +2598,7 @@ pub(super) mod tests {
 			assert_eq!(screen.shows(CHANGED), 0);
 		}
 		// The page hadn't heard of it yet, and the server refuses the save.
-		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		let mut screen = Screen::editing(elsewhere(DraftStatus::Draft));
 		screen.settle();
 		screen.type_title("Film the river");
 		server_answers::<SaveAction>(Err(refused("rewardTermsLocked")));

@@ -146,7 +146,9 @@ impl Store {
 	/// Forgets the forms that hold the draft `action_id`, so the next editor
 	/// starts from the server's copy instead of saving old text over it.
 	pub(crate) fn forget_draft(&self, action_id: &str) {
-		let forms = self.forms_holding(action_id);
+		let mut forms = self.forms_holding(action_id);
+		// The one it was made in may not know yet that it's saved.
+		forms.extend(self.form_making(action_id));
 		self.0
 			.values
 			.lock()
@@ -339,12 +341,17 @@ mod tests {
 			("editor.act", Some("act")),
 			("editor.new", Some("act")),
 			("editor.act2", Some("act2")),
+			("editor.lost", None),
 		];
 		for (form, saved) in forms {
 			store.signal(&format!("{form}.saved"), || saved.map(str::to_owned));
 			store.signal(&format!("{form}.title"), || "typed".to_owned());
 			store.signal(&format!("{form}.hydrated"), || true);
 		}
+		// The answer to its first save got lost, so it only has the id it chose.
+		store.signal("editor.lost.new_id", || {
+			RwSignal::new(Some("act".to_owned()))
+		});
 		// The same id elsewhere is not a form.
 		store.signal("do.saved", || Some("act".to_owned()));
 		store.forget_draft("act");
@@ -352,6 +359,7 @@ mod tests {
 			("editor.act", false),
 			("editor.new", false),
 			("editor.act2", true),
+			("editor.lost", false),
 		] {
 			let title = store.signal(&format!("{form}.title"), String::new);
 			assert_eq!(title.get() == "typed", kept, "{form}");

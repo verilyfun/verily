@@ -33,6 +33,7 @@ use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::ScrollAlign;
 use leptoskit::prelude::Set;
@@ -41,7 +42,9 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_with;
+use leptoskit::reactive::use_context;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 #[cfg(not(test))]
@@ -78,6 +81,7 @@ use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::scroll::readdress;
+use crate::state::Store;
 use crate::state::query_scope;
 use crate::state::remember;
 use crate::state::use_rpc_query;
@@ -178,7 +182,51 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let is_copy = copy_of.is_some();
 	let new_id = is_new.then(|| status::new_draft_id(&key));
 	let first_save = status::FirstSave::new(&key);
+	// The answer to a first save can get lost. The list may know the draft by the
+	// time its creator comes back to this address.
+	if is_new && let Some(store) = use_context::<Store>() {
+		let client = use_query_client();
+		remember_keyed(&key, || status::is_known_saved(&store, &client, &key));
+	}
 	let saved_id = remember(&format!("{key}.saved"), move || own);
+	// The version that the save on its way is about. A first one makes version 1.
+	let replaced = remember(&format!("{key}.replaced"), || 1_i64);
+	// Signing out drops the form, and an answer can still come after that. Reading
+	// a signal that's gone would stop the whole app.
+	let is_gone = move || revision.try_get_untracked().is_none();
+	// What the server has from here on, whatever has been typed since. Says whether
+	// it's any news: when an answer comes late, the form can show a newer version by
+	// then, or be waiting for the one that somebody asked for.
+	let keep = move |draft: DraftInput, saved: DraftSaved| {
+		if is_gone() {
+			return false;
+		}
+		let is_awaited = saved_id.get().is_some() && revision.get().is_none();
+		if is_awaited || revision.get() > Some(saved.revision) {
+			return false;
+		}
+		revision.set(Some(saved.revision));
+		replaced.set(saved.revision);
+		saved_form.set(Some(draft.clone()));
+		saved_venue.set(
+			draft
+				.proofs
+				.contains(&ProofKind::VenueCode)
+				.then_some(draft.title),
+		);
+		schedule
+			.saved
+			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
+		saved_id.set(Some(saved.id));
+		true
+	};
+	// The app found the draft without that answer. Its first version says what was
+	// sent, so a newer one can replace that, but not what was typed since.
+	if let Some((id, revision)) = saved_id.get().zip(revision.get())
+		&& let Some(first) = first_save.take()
+	{
+		keep(first, DraftSaved { id, revision });
+	}
 	// Once it's saved, a reload and coming back should find this action and not a
 	// blank form. Another form can hold it by now, and then this one stays, with
 	// what was typed in it.
@@ -409,11 +457,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		daily: schedule.daily(),
 	};
 	let replacing = Replacing::new(&key, written);
-	// The first save makes this another page, but nothing on it may move. And a
-	// question about an AI draft has to be seen, wherever the draft is opened.
-	let is_blank = remember_keyed(&key, || is_new && !is_copy).get();
-	let offers_starters = (is_blank || replacing.is_asking()) && status.get().is_draft();
-
 	let notes = notes::Notes::new(&key);
 	let use_template = move |template: ActionTemplateItem| {
 		fill(DraftInput {
@@ -458,7 +501,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&format!("{key}.draft"),
 		action_scope::<DraftActionFromPrompt>()
 			.with_on_success(move |args| {
-				if !can_change() {
+				if is_gone() || !can_change() {
 					return;
 				}
 				if replacing.is_agreed(&written()) {
@@ -478,6 +521,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				notice.set(draft_error(args.error.message(), &l10n).to_owned());
 			}),
 	);
+	// A description that nothing was drafted from is only here.
+	let is_described = || {
+		let prompt = prompt_text.get();
+		let used = ai_draft.variables().filter(|_| ai_draft.is_success());
+		!prompt.trim().is_empty() && used.is_none_or(|used| used.prompt != prompt)
+	};
+	// The first save makes this another page, but nothing on it may move, so this
+	// is settled once a visit. And a question about an AI draft has to be seen,
+	// wherever the draft is opened.
+	let is_stored = saved_id.get().is_some();
+	let has_starters = remember_keyed(&key, || !(is_stored || is_copy) || is_described()).get();
+	let offers_starters = (has_starters || replacing.is_asking()) && status.get().is_draft();
 	let can_ask_for_draft = move || {
 		let too_short = move || prompt_text.get().trim().chars().count() < 20;
 		if too_short() {
@@ -551,12 +606,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&format!("{key}.publish"),
 		mutation_scope::<PublishAction>()
 			.with_on_error(move |args| {
+				if is_gone() {
+					return;
+				}
 				confirming.set(false);
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
 				show_error(&args.error, sent.as_ref());
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
+				if is_gone() {
+					return;
+				}
 				confirming.set(false);
 				if args.data.is_live() {
 					status.set(DraftStatus::Live);
@@ -567,36 +628,37 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				status::refresh(&args.client);
 			}),
 	);
-	// What the server has from here on, whatever has been typed since.
-	let keep = move |draft: DraftInput, saved: DraftSaved| {
-		revision.set(Some(saved.revision));
-		saved_form.set(Some(draft.clone()));
-		saved_venue.set(
-			draft
-				.proofs
-				.contains(&ProofKind::VenueCode)
-				.then_some(draft.title),
-		);
-		schedule
-			.saved
-			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
-		saved_id.set(Some(saved.id));
-	};
 	let save = crate::state::mutation(
 		&format!("{key}.save"),
-		MutationScope::new(move |save| first_save.send(save, keep))
-			.with_on_error(move |args| {
-				match args.error.message() {
-					"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
-					_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
-				}
-				status::refresh(&args.client);
-			})
-			.with_on_success(move |args| {
-				keep(args.variables.draft, args.data);
+		MutationScope::new(move |save: SaveAction| {
+			replaced.set(save.draft.revision.unwrap_or(1));
+			first_save.send(save, keep)
+		})
+		.with_on_error(move |args| {
+			if is_gone() {
+				return;
+			}
+			// By now the form can show what was in the way: a newer version, or that
+			// nobody can edit it any more.
+			let is_shown = revision.get() > Some(replaced.get())
+				|| !status.get().is_draft()
+				|| schedule.locked();
+			match args.error.message() {
+				"revisionConflict" | "rewardTermsLocked" if is_shown => {}
+				"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
+				_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
+			}
+			status::refresh(&args.client);
+		})
+		.with_on_success(move |args| {
+			if is_gone() {
+				return;
+			}
+			if keep(args.variables.draft, args.data) {
 				notice.set_while(l10n.editor_saved(), is_saved);
-				status::refresh(&args.client);
-			}),
+			}
+			status::refresh(&args.client);
+		}),
 	);
 	// Funding fixes the whole draft, so every edit has to be saved by then.
 	let can_fund = move || {
@@ -606,11 +668,17 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&format!("{key}.pause"),
 		mutation_scope::<PauseAction>()
 			.with_on_error(move |args| {
+				if is_gone() {
+					return;
+				}
 				confirming.set(false);
 				show_error(&args.error, None);
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
+				if is_gone() {
+					return;
+				}
 				confirming.set(false);
 				status.set(if args.data.paused {
 					DraftStatus::Paused

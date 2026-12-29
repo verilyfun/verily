@@ -74,17 +74,25 @@ pub(super) struct Pin {
 	/// What each field shows. Someone who types both coordinates into one field
 	/// keeps them there, so that every digit lands where it was typed.
 	text: RwSignal<(String, String)>,
-	// Screen-scoped so leaving the editor also invalidates a pending request.
+	/// The last request for where the phone is. An AI draft fills the form as the
+	/// first visit knew it, and has to cancel one from a later visit too.
 	request: RwSignal<(u64, Status)>,
+	// Screen-scoped so leaving the editor also invalidates a pending request.
+	visit: RwSignal<()>,
 	/// What the creator chose to look at on the map.
 	view: RwSignal<Option<Camera>>,
 }
 
 impl Pin {
 	pub(super) fn new(key: &str) -> Self {
+		let request = remember(&format!("{key}.location"), || (0, Status::Idle));
 		Self {
 			text: remember(&format!("{key}.coordinates"), Default::default),
-			request: remember_keyed(key, || (0, Status::Idle)),
+			request,
+			// How the last visit's request went is over with that visit.
+			visit: remember_keyed(key, || {
+				request.set((request.get_untracked().0, Status::Idle));
+			}),
 			view: remember(&format!("{key}.view"), || None),
 		}
 	}
@@ -217,7 +225,9 @@ impl Pin {
 			poll_fn(|cx| {
 				// A newer request, manual edit, template, or navigation wins even
 				// if the permission dialog or location provider replies later.
-				if self.request.try_get_untracked() != Some((id, Status::Locating)) {
+				if self.visit.try_get_untracked().is_none()
+					|| self.request.try_get_untracked() != Some((id, Status::Locating))
+				{
 					return Poll::Ready(());
 				}
 				let result = if now_ms() >= deadline || timeout.as_mut().poll(cx).is_ready() {
@@ -350,11 +360,12 @@ impl Pin {
 mod tests {
 	use std::future::{pending, ready};
 
-	use leptoskit::reactive::Owner;
+	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit::remember::ScreenState;
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
+	use crate::state::Store;
 	use crate::test_runtime;
 
 	fn found(latitude: f64, longitude: f64) -> Result<Fix, LocationFault> {
@@ -450,6 +461,40 @@ mod tests {
 			test_runtime::settle();
 			assert_eq!(pin.request.get().1, Status::Failed(LocationFault::NotFound));
 			assert_eq!(pin.text.get(), original);
+		});
+	}
+
+	/// What takes an AI draft keeps the pin of the first visit.
+	#[test]
+	fn a_pin_from_an_earlier_visit_cancels_the_request_of_this_one() {
+		test_runtime::install();
+		Owner::new().with(|| {
+			provide_context(Store::default());
+			let screen = ScreenState::new();
+			screen.provide();
+			let open = || screen.build(|| Pin::new("test"));
+			let leave = || screen.build(|| ());
+			let first = open();
+			first.locate(ready(Err(LocationFault::Denied)), pending::<()>());
+			test_runtime::settle();
+			let denied = Status::Failed(LocationFault::Denied);
+			assert_eq!(first.request.get().1, denied);
+			leave();
+
+			let second = open();
+			assert_eq!(second.request.get().1, Status::Idle);
+			second.locate(ready(found(1.0, 2.0)), pending::<()>());
+			first.load(Some(5.0), Some(6.0));
+			test_runtime::settle();
+			assert_eq!(second.request.get().1, Status::Idle);
+			assert_eq!(second.text.get(), ("5".into(), "6".into()));
+
+			second.locate(ready(found(7.0, 8.0)), pending::<()>());
+			leave();
+			test_runtime::settle();
+			let third = open();
+			assert_eq!(third.request.get().1, Status::Idle);
+			assert_eq!(third.text.get(), ("5".into(), "6".into()));
 		});
 	}
 

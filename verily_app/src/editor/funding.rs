@@ -173,7 +173,10 @@ impl Funding {
 		let funding = self.clone();
 		let id = action_id.to_owned();
 		wallet::begin_fund_escrow(action_id.to_owned(), revision, move |result| {
-			funding.schedule.pending.set(false);
+			// Signing out drops the form, and a write to it hands the value back.
+			if funding.schedule.pending.try_set(false).is_some() {
+				return;
+			}
 			if matches!(&result, Err(StepFault::Refused(error)) if error.message() == "revisionConflict")
 			{
 				// The server prepared nothing. The newer version may be on its way
@@ -287,16 +290,21 @@ impl Funding {
 	}
 
 	/// Whether the page is there and its draft waits for an escrow, while no
-	/// wallet is open and nothing looks for it.
+	/// wallet is open and nothing looks for it. The page can still be there when its
+	/// creator has signed out, but not what they typed.
 	fn is_left_waiting(&self) -> bool {
 		self.progress
 			.try_get_untracked()
 			.is_some_and(|progress| !progress.holds())
-			&& !self.schedule.pending.get_untracked()
-			&& self.schedule.funding.get_untracked() == DraftFunding::AwaitingFunding
+			&& self.schedule.pending.try_get_untracked() == Some(false)
+			&& self.schedule.funding.try_get_untracked() == Some(DraftFunding::AwaitingFunding)
 	}
 
 	fn settle(&self, seen: Seen) {
+		// Its creator has signed out.
+		if self.schedule.pending.try_get_untracked().is_none() {
+			return;
+		}
 		let l10n = &self.l10n;
 		match seen {
 			Seen::Funded => self.schedule.set_funding(DraftFunding::Locked),
@@ -661,6 +669,43 @@ mod tests {
 			}
 			assert!(FUNDING.take().is_none(), "{code}");
 		}
+	}
+
+	/// The wallet can come back after that, and so can what the server says.
+	#[test]
+	fn an_answer_about_the_reward_after_signing_out_changes_nothing() {
+		for result in [sent(), refused("escrowExists"), unsent(LinkFault::Failed)] {
+			server(&["funded"]);
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			let wallet = fund(&mut screen);
+			screen.sign_out();
+			wallet(result);
+			wait(&mut screen, 3_600);
+			assert!(asked().is_empty(), "nobody is left to ask for");
+		}
+		for code in [
+			"funded",
+			"draft",
+			"escrowMismatch",
+			"poolNotAwaitingFunding",
+		] {
+			server(&[code]);
+			SERVER.with_borrow_mut(|server| {
+				server.as_mut().unwrap().takes = Duration::from_secs(1);
+			});
+			let mut screen = Screen::editing(rewarded(DraftFunding::AwaitingFunding));
+			screen.settle();
+			screen.sign_out();
+			wait(&mut screen, 3_600);
+			assert_eq!(asked(), [0], "{code}");
+		}
+		// The page can stay open, and its later look is still to come.
+		server(&["draft"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(unsent(LinkFault::Cancelled));
+		screen.switch_account();
+		wait(&mut screen, 3_600);
+		assert!(asked().is_empty(), "nobody is left to ask for");
 	}
 
 	#[test]
