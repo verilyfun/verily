@@ -291,7 +291,7 @@ cmd_pr_gate() {
 	[ -z "$lines" ] || printf '%s\n' "$lines"
 	unknown="$(paths_of unknown "$lines")"
 	[ -z "$unknown" ] ||
-		die "cannot tell whether these reach the Android app: $unknown. Add a rule for them to tool/store/solana/route.jq"
+		die "cannot tell whether these reach the Android app: $unknown. The base decides, so add a rule for them to tool/store/solana/route.jq in a pull request of its own first"
 	if [ "$(route_of "$lines")" != native ]; then
 		echo 'No native Android changes.'
 		return

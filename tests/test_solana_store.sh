@@ -252,6 +252,10 @@ outside_the_app() {
 	edit .github/workflows/solana-dapp-store.yml '      - run: echo "another submit step"'
 	put .github/workflows/release.yml '"ndk;28.0.13004108" is the Play release'"'"'s own pin'
 	put brand/verily-mark.svg '<svg/>'
+	# What monochange is told, and what it writes for a release.
+	put monochange.toml '[package.verily_kit]'
+	put .monochange/releases/0123456789abcdef/release.json '{}'
+	put CHANGELOG.md '# Changelog'
 	subst leptoskit.toml 'port = 8184' 'port = 9000'
 }
 unplaceable() {
@@ -558,6 +562,9 @@ has $'unrelated\ttool/store/android/install-tools.sh' "a generic edit to the bui
 has $'unrelated\t.github/workflows/solana-dapp-store.yml' "a generic edit to the dApp Store workflow"
 has $'unrelated\t.github/workflows/release.yml' "the Play release's own NDK pin"
 has $'unrelated\tverily_capture/apple/Camera.swift' "a plugin's iOS half"
+for path in monochange.toml .monochange/releases/0123456789abcdef/release.json CHANGELOG.md; do
+	has "unrelated"$'\t'"$path" "monochange's $path"
+done
 expect_ok "classify an NDK pin" route "${SHA[ndk-pin]}" classify --base "$SHIPPED" --head "${SHA[ndk-pin]}"
 has $'native\ttool/store/android/install-tools.sh' "the NDK the APK is built with"
 expect_ok "classify a release bump" route "${SHA[release]}" classify --base "$SHIPPED" --head "${SHA[release]}"
