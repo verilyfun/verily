@@ -514,6 +514,22 @@ mod tests {
 	}
 
 	#[test]
+	fn an_ai_draft_that_is_ready_after_signing_out_changes_nothing() {
+		for answer in [
+			Ok(drafted("Walk around the park", None)),
+			Err(FnError::Network("offline".into())),
+		] {
+			let mut screen = blank();
+			describe(&mut screen);
+			server_answers::<DraftActionFromPrompt>(answer);
+			screen.press(DRAFT);
+			screen.sign_out();
+			screen.settle();
+			assert_eq!([READY, FAILED].map(|text| screen.shows(text)), [0, 0]);
+		}
+	}
+
+	#[test]
 	fn an_ai_draft_never_replaces_what_was_typed_while_it_was_being_written() {
 		for (yes, title) in [(false, "Film the river"), (true, "Walk around the park")] {
 			let before = drafts_sent();

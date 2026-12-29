@@ -33,6 +33,7 @@ use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::ScrollAlign;
 use leptoskit::prelude::Set;
@@ -188,15 +189,24 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		remember_keyed(&key, || status::is_known_saved(&store, &client, &key));
 	}
 	let saved_id = remember(&format!("{key}.saved"), move || own);
+	// The version that the save on its way is about. A first one makes version 1.
+	let replaced = remember(&format!("{key}.replaced"), || 1_i64);
+	// Signing out drops the form, and an answer can still come after that. Reading
+	// a signal that's gone would stop the whole app.
+	let is_gone = move || revision.try_get_untracked().is_none();
 	// What the server has from here on, whatever has been typed since. Says whether
 	// it's any news: when an answer comes late, the form can show a newer version by
 	// then, or be waiting for the one that somebody asked for.
 	let keep = move |draft: DraftInput, saved: DraftSaved| {
+		if is_gone() {
+			return false;
+		}
 		let is_awaited = saved_id.get().is_some() && revision.get().is_none();
 		if is_awaited || revision.get() > Some(saved.revision) {
 			return false;
 		}
 		revision.set(Some(saved.revision));
+		replaced.set(saved.revision);
 		saved_form.set(Some(draft.clone()));
 		saved_venue.set(
 			draft
@@ -491,7 +501,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&format!("{key}.draft"),
 		action_scope::<DraftActionFromPrompt>()
 			.with_on_success(move |args| {
-				if !can_change() {
+				if is_gone() || !can_change() {
 					return;
 				}
 				if replacing.is_agreed(&written()) {
@@ -596,12 +606,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&format!("{key}.publish"),
 		mutation_scope::<PublishAction>()
 			.with_on_error(move |args| {
+				if is_gone() {
+					return;
+				}
 				confirming.set(false);
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
 				show_error(&args.error, sent.as_ref());
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
+				if is_gone() {
+					return;
+				}
 				confirming.set(false);
 				if args.data.is_live() {
 					status.set(DraftStatus::Live);
@@ -614,24 +630,35 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	);
 	let save = crate::state::mutation(
 		&format!("{key}.save"),
-		MutationScope::new(move |save| first_save.send(save, keep))
-			.with_on_error(move |args| {
-				match args.error.message() {
-					// The form shows a newer version by now than this save was about. A
-					// first one is about version 1.
-					"revisionConflict"
-						if revision.get() > Some(args.variables.draft.revision.unwrap_or(1)) => {}
-					"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
-					_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
-				}
-				status::refresh(&args.client);
-			})
-			.with_on_success(move |args| {
-				if keep(args.variables.draft, args.data) {
-					notice.set_while(l10n.editor_saved(), is_saved);
-				}
-				status::refresh(&args.client);
-			}),
+		MutationScope::new(move |save: SaveAction| {
+			replaced.set(save.draft.revision.unwrap_or(1));
+			first_save.send(save, keep)
+		})
+		.with_on_error(move |args| {
+			if is_gone() {
+				return;
+			}
+			// By now the form can show what was in the way: a newer version, or that
+			// nobody can edit it any more.
+			let is_shown = revision.get() > Some(replaced.get())
+				|| !status.get().is_draft()
+				|| schedule.locked();
+			match args.error.message() {
+				"revisionConflict" | "rewardTermsLocked" if is_shown => {}
+				"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
+				_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
+			}
+			status::refresh(&args.client);
+		})
+		.with_on_success(move |args| {
+			if is_gone() {
+				return;
+			}
+			if keep(args.variables.draft, args.data) {
+				notice.set_while(l10n.editor_saved(), is_saved);
+			}
+			status::refresh(&args.client);
+		}),
 	);
 	// Funding fixes the whole draft, so every edit has to be saved by then.
 	let can_fund = move || {
@@ -641,11 +668,17 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&format!("{key}.pause"),
 		mutation_scope::<PauseAction>()
 			.with_on_error(move |args| {
+				if is_gone() {
+					return;
+				}
 				confirming.set(false);
 				show_error(&args.error, None);
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
+				if is_gone() {
+					return;
+				}
 				confirming.set(false);
 				status.set(if args.data.paused {
 					DraftStatus::Paused
