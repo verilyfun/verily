@@ -2849,7 +2849,7 @@ pub trait Messages: Send + Sync {
 	fn editor_app_mode_pull(&self) -> &'static str;
 	/// Explains pull verification in the editor.
 	///
-	/// `Once people have linked {appName}, they tap “I did it” and Verily asks {appName}'s webhook straight away. They can add a username or order number so {appName} can find them.`
+	/// `Once people have linked {appName} and pressed “Start”, they tap “I did it”, and Verily asks {appName}'s webhook straight away. They can add a username or order number so {appName} can find them.`
 	fn editor_app_mode_pull_body(&self, app_name: &str) -> String;
 	/// Warning when pull verification is chosen for an App without a webhook URL.
 	///
@@ -9213,7 +9213,7 @@ impl Messages for En {
 	}
 	fn editor_app_mode_pull_body(&self, app_name: &str) -> String {
 		format!(
-			"Once people have linked {app_name}, they tap “I did it” and Verily asks {app_name}'s webhook straight away. They can add a username or order number so {app_name} can find them."
+			"Once people have linked {app_name} and pressed “Start”, they tap “I did it”, and Verily asks {app_name}'s webhook straight away. They can add a username or order number so {app_name} can find them."
 		)
 	}
 	fn editor_app_mode_pull_needs_webhook(&self, app_name: &str) -> String {

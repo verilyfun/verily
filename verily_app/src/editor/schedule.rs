@@ -52,6 +52,14 @@ pub(super) struct Schedule {
 	pub saved: RwSignal<Option<(String, DraftSchedule)>>,
 }
 
+/// Everything typed about when it runs and what it pays, finished or not.
+#[derive(Clone, PartialEq)]
+pub(super) struct Typed {
+	recurrence: DraftRecurrence,
+	texts: [String; 5],
+	dates: [dates::Entry; 3],
+}
+
 impl Schedule {
 	pub fn new(key: &str) -> Self {
 		let defaults = DraftSchedule::default();
@@ -127,6 +135,21 @@ impl Schedule {
 	/// [`suggest`](Self::suggest) replaces.
 	pub fn daily(self) -> Option<String> {
 		(self.recurrence.get() == DraftRecurrence::Daily).then(|| self.zone.get())
+	}
+
+	pub fn typed(self) -> Typed {
+		let texts = [
+			self.zone,
+			self.capacity,
+			self.payouts,
+			self.wins,
+			self.delay,
+		];
+		Typed {
+			recurrence: self.recurrence.get(),
+			texts: texts.map(|text| text.get()),
+			dates: [self.opens, self.closes, self.expiry].map(Date::typed),
+		}
 	}
 
 	/// Discards an unfinished zone, because choosing once hides the field.

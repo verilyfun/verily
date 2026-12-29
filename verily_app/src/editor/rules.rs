@@ -432,10 +432,11 @@ impl Edit {
 					.on_press(move || {
 						self.problems.clear(spot);
 						self.update(|f| {
-							if titles.contains(&f.rule.title) {
+							let renamed = is_ready_made(&f.rule, &l);
+							if renamed || titles.contains(&f.rule.title) {
 								f.rule.title.clone_from(&title);
 							}
-							if instructions.contains(&f.rule.instructions) {
+							if renamed || instructions.contains(&f.rule.instructions) {
 								f.rule.instructions.clone_from(&todo);
 							}
 							if let ProofCheck::Partner { app_id, .. } = &mut f.rule.check {
@@ -636,6 +637,18 @@ impl Form {
 	}
 }
 
+/// Whether `rule` still says what a new App proof starts with, for whichever App.
+/// The App can have been renamed since, and then only these words know the name it
+/// had. Both have to name the same one, so that no words of the creator's count.
+fn is_ready_made(rule: &ProofRule, l10n: &L10n) -> bool {
+	const NAME: &str = "\u{0}";
+	let title = l10n.editor_kind_app_named_title(NAME);
+	title
+		.split_once(NAME)
+		.and_then(|(before, after)| rule.title.strip_prefix(before)?.strip_suffix(after))
+		.is_some_and(|name| rule.instructions == l10n.editor_kind_app_named_instructions(name))
+}
+
 #[cfg(test)]
 mod tests {
 	use leptoskit::query::use_query_client;
@@ -737,6 +750,45 @@ mod tests {
 		assert_eq!(todo(&screen), THE_LAKE);
 	}
 
+	/// The draft still names the App as it was called when it was saved, and people
+	/// would read that somebody else's App confirms it.
+	#[test]
+	fn the_name_of_a_renamed_app_goes_with_the_app() {
+		const OLD_NAME: &str = "Confirmed by Brook Club";
+		const OLD_TODO: &str = "Do it in Brook Club. It confirms with Verily for you.";
+		let new = ("Confirmed by Lake Club", THE_LAKE);
+		for (title, instructions, says) in [
+			(OLD_NAME, OLD_TODO, new),
+			// These are the creator's own words, or they can be.
+			(
+				OLD_NAME,
+				"Come on the walk.",
+				(OLD_NAME, "Come on the walk."),
+			),
+			("Join the walk", OLD_TODO, ("Join the walk", OLD_TODO)),
+			(
+				"Confirmed by the guide",
+				OLD_TODO,
+				("Confirmed by the guide", OLD_TODO),
+			),
+		] {
+			let mut rule = ProofRule::new(ProofKind::App, title, instructions);
+			rule.check = ProofCheck::Partner {
+				app_id: river_club().id,
+				mode: ConfirmationMode::Push,
+			};
+			let mut screen = with_apps(Screen::editing(DraftInput {
+				proofs: vec![ProofKind::App],
+				proof_rules: vec![rule],
+				..action(DraftStatus::Draft)
+			}));
+			assert_eq!(text(&screen, NAME), title);
+			screen.press(LAKE);
+			let now = (text(&screen, NAME), todo(&screen));
+			assert_eq!((now.0.as_str(), now.1.as_str()), says, "{title}");
+		}
+	}
+
 	/// The App can't confirm anything from before somebody linked it and
 	/// started.
 	#[test]
@@ -756,9 +808,9 @@ mod tests {
 		assert_eq!(screen.shows(&push(LAKE)), 0);
 		assert_eq!(
 			screen.shows(
-				"Once people have linked Lake Club, they tap “I did it” and Verily asks Lake Club's \
-				 webhook straight away. They can add a username or order number so Lake Club can \
-				 find them."
+				"Once people have linked Lake Club and pressed “Start”, they tap “I did it”, and \
+				 Verily asks Lake Club's webhook straight away. They can add a username or order \
+				 number so Lake Club can find them."
 			),
 			1
 		);

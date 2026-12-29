@@ -6,6 +6,7 @@ use leptoskit::prelude::{Element, FocusRequest, Fragment, Get, Reveal, RwSignal,
 
 use super::notice::answer;
 use super::rules::Form;
+use super::schedule;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::{PhoneMotion, ProofKind};
@@ -29,6 +30,15 @@ pub(super) struct Written {
 	pub daily: Option<String>,
 }
 
+/// What else can be typed while an AI draft is on its way. That never replaces
+/// any of it.
+#[derive(Clone, PartialEq)]
+pub(super) struct Beside {
+	pub reward: String,
+	pub description: String,
+	pub schedule: schedule::Typed,
+}
+
 /// What wants to fill the form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum By {
@@ -45,6 +55,8 @@ pub(super) struct Replacing {
 	filled: RwSignal<Written>,
 	/// What the form said when an AI draft was asked for. That may go.
 	agreed: RwSignal<Option<Written>>,
+	/// What stood beside it then.
+	beside: RwSignal<Option<Beside>>,
 	question: RwSignal<Option<Question>>,
 	/// The button that asked last, which gets the focus back.
 	asker: RwSignal<String>,
@@ -67,6 +79,7 @@ impl Replacing {
 		Self {
 			filled: remember(&format!("{key}.filled"), blank),
 			agreed: remember(&format!("{key}.agreed"), || None),
+			beside: remember(&format!("{key}.agreed_beside"), || None),
 			question: remember(&format!("{key}.question"), || None),
 			asker: remember(&format!("{key}.asker"), String::new),
 			reveal: remember(&format!("{key}.question.reveal"), Reveal::new).get(),
@@ -98,14 +111,22 @@ impl Replacing {
 		self.question.set(None);
 	}
 
-	/// An AI draft is on its way, for a form that says `now`.
-	pub fn agree(self, now: Written) {
+	/// An AI draft is on its way, for a form that says `now`, with that `beside`
+	/// it.
+	pub fn agree(self, now: Written, beside: Beside) {
 		self.agreed.set(Some(now));
+		self.beside.set(Some(beside));
 	}
 
 	/// Whether the AI draft that arrived replaces only what it was asked to.
 	pub fn is_agreed(self, now: &Written) -> bool {
 		self.agreed.get().as_ref() == Some(now)
+	}
+
+	/// Whether somebody has typed on since they asked for the AI draft. The page
+	/// stays where it is then.
+	pub fn is_typing(self, now: &Written, beside: &Beside) -> bool {
+		!self.is_agreed(now) || self.beside.get().as_ref() != Some(beside)
 	}
 
 	/// A press on `asker`, which fills a form that says `now`. It does that at
@@ -558,6 +579,24 @@ pub(super) mod tests {
 			// It's the draft that arrived, and not another one.
 			assert_eq!(drafts_sent(), before + 1);
 		}
+	}
+
+	/// "Draft ready" is about the template, and the draft isn't on the form yet.
+	#[test]
+	fn a_question_about_an_ai_draft_stands_alone() {
+		let mut screen = blank();
+		describe(&mut screen);
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+		screen.press(DRAFT);
+		choose(&mut screen, LAKE);
+		assert_eq!(screen.shows(READY), 1);
+		screen.settle();
+		assert_eq!((asks(&screen), screen.shows(READY)), ([0, 0, 1], 0));
+		let scrolls = screen.scrolls();
+		screen.press(REPLACE);
+		assert_eq!(screen.title(), "Walk around the park");
+		assert_eq!(screen.shows(READY), 1);
+		assert!(screen.scrolls() > scrolls);
 	}
 
 	/// Another question in its place would drop it, whatever the answer is.

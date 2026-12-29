@@ -82,7 +82,7 @@ enum Source {
 
 /// A day as `YYYY-MM-DD` and maybe a time, both in UTC and as they were typed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
+pub(super) struct Entry {
 	source: Source,
 	day: String,
 	time: String,
@@ -127,6 +127,10 @@ impl Date {
 			spot,
 			entry: remember(key, || Entry::new(Source::Choice, "", "")),
 		}
+	}
+
+	pub fn typed(self) -> Entry {
+		self.entry.get()
 	}
 
 	/// The closing date, or in a month while there is none.

@@ -11,9 +11,10 @@ use leptoskit::rpc::client::call;
 
 #[cfg(test)]
 use self::tests::call;
+use super::budget;
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
-use crate::model::{DraftFunding, DraftInput, DraftSaved, DraftStatus};
+use crate::model::{DraftFunding, DraftInput, DraftSaved, DraftStatus, ProofCheck};
 use crate::ops::{GetAction, GetDraft, ListMyActions, SaveAction};
 use crate::state::{Store, is_final, query_scope, remember};
 use crate::theme;
@@ -112,44 +113,65 @@ async fn random_id() -> Option<String> {
 	Some(id.ok()?.to_string())
 }
 
-/// What a new form sent first, for as long as nobody knows what became of it. The
-/// server may have stored it, or it's still on its way, and other words under the
-/// same id would be refused as soon as it's there. So the form sends exactly that
-/// again until it's answered, and then what it says by now.
+/// What a form sent last, for as long as nobody knows what became of it. The
+/// server may have stored it, or it's still on its way, and other words for the
+/// same version would be refused as soon as it's there. So the form sends exactly
+/// that again until it's answered, and then what it says by now.
 #[derive(Clone, Copy)]
-pub(super) struct FirstSave(RwSignal<Option<SaveAction>>);
+pub(super) struct Unanswered(RwSignal<Option<SaveAction>>);
 
-impl FirstSave {
+impl Unanswered {
 	pub fn new(key: &str) -> Self {
-		Self(remember(&format!("{key}.first_save"), || None))
+		Self(remember(&format!("{key}.unanswered"), || None))
 	}
 
 	/// What was sent first, once the app has found the draft it made. No answer is
 	/// needed from then on.
-	pub fn take(self) -> Option<DraftInput> {
-		let first = self.0.get_untracked()?;
-		self.0.set(None);
-		Some(first.draft)
+	pub fn take_first(self) -> Option<DraftInput> {
+		self.take_if(|sent| sent.id.is_none())
 	}
 
-	/// Sends `save`, after the first one if that has no answer yet. What the
-	/// server says about the first goes to `keep` at once, so the form has its
-	/// draft even if the second then fails.
+	/// What was sent for a stored draft, once `loaded` is the version it made. That
+	/// answers it as well.
+	pub fn take_stored(self, loaded: &DraftInput) -> Option<DraftInput> {
+		self.take_if(|sent| {
+			sent.id.is_some()
+				&& sent.revision.map(|replaced| replaced + 1) == loaded.revision
+				&& as_stored(sent.clone()) == as_stored(loaded.clone())
+		})
+	}
+
+	fn take_if(self, is_known: impl FnOnce(&DraftInput) -> bool) -> Option<DraftInput> {
+		let sent = self
+			.0
+			.get_untracked()
+			.filter(|sent| is_known(&sent.draft))?;
+		self.0.set(None);
+		Some(sent.draft)
+	}
+
+	/// Sends `save`, after the last one if that has no answer yet. What the server
+	/// says about that one goes to `keep` at once, so the form knows its version
+	/// even if the second then fails.
 	pub async fn send(
 		self,
 		save: SaveAction,
 		keep: impl Fn(DraftInput, DraftSaved) -> bool + Send,
 	) -> Result<DraftSaved, FnError> {
 		// It can have waited for the network, and its creator signed out meanwhile.
-		let Some(first) = self.0.try_get_untracked() else {
+		let Some(last) = self.0.try_get_untracked() else {
 			return Err(signed_out());
 		};
 		// Without an id of its own, the server can't know a first save again.
-		if save.draft.id.is_some() || save.new_id.is_none() {
+		if save.draft.id.is_none() && save.new_id.is_none() {
 			return call(save).await;
 		}
-		if let Some(first) = first.filter(|first| first.draft != save.draft) {
-			let answer = self.send_first(first.clone()).await;
+		// The form can have moved on to a version from elsewhere since.
+		let is_open = |last: &SaveAction| {
+			last.draft.revision == save.draft.revision && last.draft != save.draft
+		};
+		if let Some(last) = last.filter(is_open) {
+			let answer = self.send_known(last.clone()).await;
 			if self.0.try_get_untracked().is_none() {
 				return Err(signed_out());
 			}
@@ -160,25 +182,25 @@ impl FirstSave {
 						revision: Some(saved.revision),
 						..save.draft
 					};
-					keep(first.draft, saved);
+					keep(last.draft, saved);
 					let new_id = None;
-					return call(SaveAction { draft, new_id }).await;
+					return self.send_known(SaveAction { draft, new_id }).await;
 				}
 				// It was stored, and changed on another device since. So what the form
-				// says now is no first save any more.
+				// says now replaces another version than its creator knows.
 				Err(error) if error.message() == "revisionConflict" => return Err(error),
 				Err(error) if is_unanswered(&error) => return Err(error),
 				// Nothing was stored. What was wrong with it can be put right by now.
 				Err(_) => {}
 			}
 		}
-		self.send_first(save).await
+		self.send_known(save).await
 	}
 
-	/// Sends `first`, and remembers it until it's answered.
-	async fn send_first(self, first: SaveAction) -> Result<DraftSaved, FnError> {
-		self.0.set(Some(first.clone()));
-		let answer = call(first).await;
+	/// Sends `save`, and remembers it until it's answered.
+	async fn send_known(self, save: SaveAction) -> Result<DraftSaved, FnError> {
+		self.0.set(Some(save.clone()));
+		let answer = call(save).await;
 		// A refusal is an answer, too: the same words would be refused again,
 		// however often they're sent.
 		if !answer.as_ref().is_err_and(is_unanswered) {
@@ -186,6 +208,27 @@ impl FirstSave {
 		}
 		answer
 	}
+}
+
+/// What the server makes of a form when it stores it: no room around the words,
+/// and an amount without zeros that say nothing.
+fn as_stored(form: DraftInput) -> DraftInput {
+	let trim = |text: &mut String| *text = text.trim().to_owned();
+	let mut form = written(form);
+	for text in [&mut form.title, &mut form.summary, &mut form.place_name] {
+		trim(text);
+	}
+	for rule in &mut form.proof_rules {
+		trim(&mut rule.title);
+		trim(&mut rule.instructions);
+		if let ProofCheck::Media { prompt, .. } = &mut rule.check {
+			trim(prompt);
+		}
+	}
+	if let Ok(atoms) = budget::payout(&form.reward_amount) {
+		form.reward_amount = atoms.to_string();
+	}
+	form
 }
 
 /// What a save comes to that isn't sent, because its creator has signed out. A new
@@ -1123,6 +1166,115 @@ pub(super) mod tests {
 		save(&mut screen, 3);
 		screen.settle();
 		assert_eq!(saves(), [edit(FILM, 1), edit(PHOTO, 2)]);
+	}
+
+	/// The draft as the server has it, once it stored `title` without the room that
+	/// was typed around it.
+	fn stored(title: &str) -> DraftInput {
+		DraftInput {
+			title: title.trim().into(),
+			..elsewhere(DraftStatus::Draft)
+		}
+	}
+
+	/// The server stored it, and nobody else changed anything.
+	#[test]
+	fn a_save_whose_answer_got_lost_is_found_by_the_next_read() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		for sent in [FILM, "Film the river "] {
+			// What was there before can be what they want after all.
+			for typed in [None, Some(PHOTO), Some("Film the river twice")] {
+				let mut screen = Screen::editing(action(DraftStatus::Draft));
+				screen.settle();
+				screen.type_title(sent);
+				lose_the_answer(&mut screen);
+				assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [0, 1]);
+				if let Some(typed) = typed {
+					screen.type_title(typed);
+				}
+				screen.later(stored(sent));
+				assert_eq!(screen.title(), typed.unwrap_or(sent));
+				assert_eq!([screen.shows(NEWER), screen.shows(FAILED)], [0, 0]);
+				assert_eq!(screen.shows(SAVED), usize::from(typed.is_none()));
+
+				let before = saves().len();
+				screen.type_title("Film the lake");
+				save(&mut screen, 3);
+				screen.settle();
+				assert_eq!(saves()[before..], [edit("Film the lake", 2)]);
+				assert_eq!(screen.shows(SAVED), 1);
+			}
+		}
+	}
+
+	/// A read can come back before the save itself does.
+	#[test]
+	fn a_save_that_was_read_before_its_answer_got_lost_is_known_too() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title(FILM);
+		server_answers_late::<SaveAction>(Err(FnError::Network("offline".into())));
+		screen.press(SAVE);
+		advance(Duration::from_millis(500));
+		screen.answer(stored(FILM));
+		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [0, 0]);
+		advance(Duration::from_millis(500));
+		screen.settle();
+		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [1, 0]);
+		screen.type_title(PHOTO);
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1), edit(PHOTO, 2)]);
+	}
+
+	/// The server would refuse the new words, because it has another version by
+	/// now: their own.
+	#[test]
+	fn a_save_whose_answer_got_lost_goes_out_again_before_the_next_one() {
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title(FILM);
+		lose_the_answer(&mut screen);
+		screen.type_title(PHOTO);
+		save(&mut screen, 2);
+		save_answered(3);
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1), edit(FILM, 1), edit(PHOTO, 2)]);
+		assert_eq!([screen.shows(SAVED), screen.shows(CHANGED)], [1, 0]);
+
+		// Somebody else changed it after that, so that's what they hear.
+		screen.type_title(FILM);
+		lose_the_answer(&mut screen);
+		screen.type_title(PHOTO);
+		server_answers::<SaveAction>(Err(refused("revisionConflict")));
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(saves()[3..], [edit(FILM, 3), edit(FILM, 3)]);
+		assert_eq!([screen.shows(SAVED), screen.shows(CHANGED)], [0, 1]);
+		assert_eq!(screen.title(), PHOTO);
+	}
+
+	/// Other words, or a version further on, are somebody else's.
+	#[test]
+	fn a_newer_version_from_elsewhere_is_no_lost_answer() {
+		for newer in [
+			elsewhere(DraftStatus::Draft),
+			DraftInput {
+				revision: Some(3),
+				..stored(FILM)
+			},
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			screen.type_title(FILM);
+			lose_the_answer(&mut screen);
+			screen.type_title(PHOTO);
+			let title = newer.title.clone();
+			screen.later(newer);
+			assert_eq!(screen.title(), title);
+			assert_eq!(screen.shows(NEWER), 1);
+		}
 	}
 
 	/// Whether the second save failed or only its answer got lost: the server

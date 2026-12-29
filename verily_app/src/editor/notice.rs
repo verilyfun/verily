@@ -132,6 +132,7 @@ mod tests {
 		DESCRIBE, DRAFT, FAILED, LAKE, READY, TEMPLATES, TOO_SHORT, blank, describe, drafted, enter,
 	};
 	use crate::editor::status::tests::{NEWER, SAVE, Screen, elsewhere, server_answers};
+	use crate::l10n::L10n;
 	use crate::model::{DraftSaved, DraftStatus};
 	use crate::ops::{DraftActionFromPrompt, SaveAction};
 	use crate::partner_test::button;
@@ -212,6 +213,42 @@ mod tests {
 		screen.settle();
 		answers_under(&screen, DRAFT, FAILED);
 		assert!(screen.scrolls().is_empty());
+	}
+
+	/// A draft that arrives fills the form at once then, because it replaces none
+	/// of these.
+	#[test]
+	fn a_draft_does_not_move_the_page_under_somebody_who_types_beside_it() {
+		type Write = fn(&mut Screen, &L10n);
+		let writes: [(&str, Write); 4] = [
+			("reward", |screen, l10n| {
+				enter(screen, l10n.editor_reward_amount_label(), "5");
+			}),
+			("places", |screen, l10n| {
+				enter(screen, l10n.editor_max_completions_label(), "20");
+			}),
+			("date", |screen, l10n| screen.press(l10n.editor_date_week())),
+			("description", |screen, _| {
+				enter(screen, DESCRIBE, "Walk around a park near you twice");
+			}),
+		];
+		let l10n = L10n::new(&[]);
+		for (what, write) in writes {
+			for (answer, says) in [
+				(Ok(drafted("Walk around the park", None)), READY),
+				(Err(FnError::Server("offline".into())), FAILED),
+			] {
+				let mut screen = blank();
+				describe(&mut screen);
+				server_answers::<DraftActionFromPrompt>(answer);
+				screen.press(DRAFT);
+				write(&mut screen, &l10n);
+				let scrolls = screen.scrolls();
+				screen.settle();
+				answers_under(&screen, DRAFT, says);
+				assert_eq!(screen.scrolls(), scrolls, "{what}");
+			}
+		}
 	}
 
 	/// Its creator can close the field, leave the page, and even save the action

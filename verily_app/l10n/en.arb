@@ -7822,7 +7822,7 @@
       }
     }
   },
-  "editorAppModePullBody": "Once people have linked {appName}, they tap “I did it” and Verily asks {appName}'s webhook straight away. They can add a username or order number so {appName} can find them.",
+  "editorAppModePullBody": "Once people have linked {appName} and pressed “Start”, they tap “I did it”, and Verily asks {appName}'s webhook straight away. They can add a username or order number so {appName} can find them.",
   "@editorAppModePullBody": {
     "description": "Explains pull verification in the editor.",
     "placeholders": {

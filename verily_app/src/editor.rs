@@ -57,7 +57,7 @@ use verily_ink::sketches;
 use self::notice::Way;
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
 use self::proofs::Proofs;
-use self::replace::{By, Replacing, Written};
+use self::replace::{Beside, By, Replacing, Written};
 #[cfg(test)]
 use self::status::tests::mutation_scope as action_scope;
 use crate::chrome;
@@ -189,7 +189,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let is_new = own.is_none();
 	let is_copy = copy_of.is_some();
 	let new_id = is_new.then(|| status::new_draft_id(&key));
-	let first_save = status::FirstSave::new(&key);
+	let unanswered = status::Unanswered::new(&key);
 	// The answer to a first save can get lost. The list may know the draft by the
 	// time its creator comes back to this address.
 	if is_new && let Some(store) = use_context::<Store>() {
@@ -231,7 +231,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// The app found the draft without that answer. Its first version says what was
 	// sent, so a newer one can replace that, but not what was typed since.
 	if let Some((id, revision)) = saved_id.get().zip(revision.get())
-		&& let Some(first) = first_save.take()
+		&& let Some(first) = unanswered.take_first()
 	{
 		keep(first, DraftSaved { id, revision });
 	}
@@ -320,6 +320,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 
 	// Whether the form is what was last saved.
 	let is_saved = move || compose(false).is_ok_and(|form| saved_form.matches(&form));
+
+	// The answer to a save got lost, and a read shows that it was stored. So that's
+	// what the form is based on now, whatever has been typed since.
+	if !outdated.get()
+		&& !status::is_saving(&key)
+		&& let Some(stored) = &saved
+		&& let Some((id, revision)) = stored.id.clone().zip(stored.revision)
+		&& let Some(sent) = unanswered.take_stored(stored)
+		&& keep(sent, DraftSaved { id, revision })
+	{
+		notice.set_while(l10n.editor_saved(), is_saved);
+	}
 
 	// Every answer says where the action stands. It fills the form the first
 	// time, and again with anything new, but never replaces unsaved edits.
@@ -471,13 +483,17 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		motion: motion.get(),
 		daily: schedule.daily(),
 	};
+	let beside = move || Beside {
+		reward: reward.get(),
+		description: prompt_text.get(),
+		schedule: schedule.typed(),
+	};
 	let replacing = Replacing::new(&key, written);
 	let notes = notes::Notes::new(&key);
 	let filled = move |by| {
 		replacing.fill(by, written());
 		problems.clear_refused_proofs();
 		started.set(l10n.editor_draft_ready().to_owned());
-		started.reveal.request();
 	};
 	let use_template = move |template: ActionTemplateItem| {
 		fill(DraftInput {
@@ -491,6 +507,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			..DraftInput::blank()
 		});
 		filled(By::Template);
+		started.reveal.request();
 		notes.clear();
 		// The button that was pressed goes with the list.
 		starter.set(None);
@@ -522,14 +539,21 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					return;
 				}
 				if replacing.is_agreed(&written()) {
+					let is_typing = replacing.is_typing(&written(), &beside());
 					use_draft(args.data);
+					if !is_typing {
+						started.reveal.request();
+					}
 				} else {
+					// What a template said here is about what it filled in.
+					started.set(String::new());
 					starter.set(Some(Starter::Prompt));
 					replacing.ask(
 						PROMPT,
 						l10n.editor_replace_changed().to_owned(),
 						move || {
 							use_draft(args.data.clone());
+							started.reveal.request();
 						},
 					);
 				}
@@ -539,8 +563,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					return;
 				}
 				started.set(draft_error(args.error.message(), &l10n).to_owned());
-				// Somebody who types on meanwhile stays where they are.
-				if replacing.is_agreed(&written()) {
+				if !replacing.is_typing(&written(), &beside()) {
 					started.reveal.request();
 				}
 			}),
@@ -570,7 +593,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	};
 	let ask_for_draft = move || {
 		if can_ask_for_draft() {
-			replacing.agree(written());
+			replacing.agree(written(), beside());
 			ai_draft.mutate(DraftActionFromPrompt {
 				prompt: prompt_text.get(),
 			});
@@ -661,7 +684,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&format!("{key}.save"),
 		MutationScope::new(move |save: SaveAction| {
 			replaced.set(save.draft.revision.unwrap_or(1));
-			first_save.send(save, keep)
+			unanswered.send(save, keep)
 		})
 		.with_on_error(move |args| {
 			if is_gone() {
