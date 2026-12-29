@@ -2988,7 +2988,7 @@
   "@actionCreatorLive": {
     "description": "Creator panel: live status."
   },
-  "actionCreatorAppUnavailable": "Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.",
+  "actionCreatorAppUnavailable": "Nobody can start it, because its App can't confirm it. Check the App under Your Apps, or make a copy with another App or proof.",
   "@actionCreatorAppUnavailable": {
     "description": "Creator panel: why nobody can start a published action whose App can't confirm it, and what to do. An App that was revoked can't be turned on again. The button hubCopy is right below."
   },

@@ -1598,7 +1598,7 @@ mod tests {
 
 	#[test]
 	fn only_the_creator_reads_that_their_app_cannot_confirm_and_can_copy_it() {
-		const WHY: &str = "Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.";
+		const WHY: &str = "Nobody can start it, because its App can't confirm it. Check the App under Your Apps, or make a copy with another App or proof.";
 		let copy = || button("Make a copy");
 		for state in [
 			ActionAvailability::Draft,

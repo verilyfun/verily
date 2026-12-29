@@ -145,7 +145,7 @@ pub trait Messages: Send + Sync {
 	fn action_closing_date_passed(&self, date: &str) -> String;
 	/// Creator panel: why nobody can start a published action whose App can't confirm it, and what to do. An App that was revoked can't be turned on again. The button hubCopy is right below.
 	///
-	/// `Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.`
+	/// `Nobody can start it, because its App can't confirm it. Check the App under Your Apps, or make a copy with another App or proof.`
 	fn action_creator_app_unavailable(&self) -> &'static str;
 	/// Why nobody can start a finished action, shown to everyone beside Start.
 	///
@@ -7044,7 +7044,7 @@ impl Messages for En {
 		format!("The closing date has passed: {date}")
 	}
 	fn action_creator_app_unavailable(&self) -> &'static str {
-		"Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof."
+		"Nobody can start it, because its App can't confirm it. Check the App under Your Apps, or make a copy with another App or proof."
 	}
 	fn action_creator_completed(&self) -> &'static str {
 		"It's finished."
