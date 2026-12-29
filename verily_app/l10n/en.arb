@@ -1935,9 +1935,9 @@
       }
     }
   },
-  "appsRevokeAppBody": "Its keys stop working and people can no longer link their accounts to it. This can't be undone.",
+  "appsRevokeAppBody": "Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone.",
   "@appsRevokeAppBody": {
-    "description": "Explains revoking an App."
+    "description": "Explains revoking an App. It counts for its live actions, too, and for people who have started one."
   },
   "appsActionsHeading": "Actions this App confirms",
   "@appsActionsHeading": {
@@ -8059,7 +8059,7 @@
       }
     }
   },
-  "appsLinkBody": "People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.",
+  "appsLinkBody": "People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return.",
   "@appsLinkBody": {
     "description": "Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is."
   },

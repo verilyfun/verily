@@ -1573,7 +1573,7 @@ pub trait Messages: Send + Sync {
 	fn apps_keys_saved(&self) -> &'static str;
 	/// Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is.
 	///
-	/// `People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.`
+	/// `People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return.`
 	fn apps_link_body(&self) -> &'static str;
 	/// Button that copies the finished address that people open to link the App.
 	///
@@ -1771,9 +1771,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Revoke this App`
 	fn apps_revoke_app(&self) -> &'static str;
-	/// Explains revoking an App.
+	/// Explains revoking an App. It counts for its live actions, too, and for people who have started one.
 	///
-	/// `Its keys stop working and people can no longer link their accounts to it. This can't be undone.`
+	/// `Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone.`
 	fn apps_revoke_app_body(&self) -> &'static str;
 	/// Title of the dialog that confirms revoking an App.
 	///
@@ -8189,7 +8189,7 @@ impl Messages for En {
 		"I've saved both"
 	}
 	fn apps_link_body(&self) -> &'static str {
-		"People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return."
+		"People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return."
 	}
 	fn apps_link_copy(&self) -> &'static str {
 		"Copy link address"
@@ -8341,7 +8341,7 @@ impl Messages for En {
 		"Revoke this App"
 	}
 	fn apps_revoke_app_body(&self) -> &'static str {
-		"Its keys stop working and people can no longer link their accounts to it. This can't be undone."
+		"Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone."
 	}
 	fn apps_revoke_app_title(&self, app_name: &str) -> String {
 		format!("Revoke {app_name}?")
