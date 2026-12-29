@@ -116,10 +116,10 @@ change "leptoskit.toml may only change its version" "a cut with a second version
 change "leptoskit.toml may only change its version" "a cut with other settings" edit leptoskit.toml 's/8184/9999/'
 change "[app].version must change" "a cut without a new version" git checkout --quiet "$BASE" -- leptoskit.toml
 change "the build number must grow" "a cut with the old build number" write build.json '{"build": 4}\n'
-change "build.json must hold one build number" "a cut with a build number that isn't one" write build.json '{"build": "5"}\n'
-change "build.json must hold one build number" "a cut with more in build.json" write build.json '{"build": 5, "x": 1}\n'
-change "build.json must hold one build number" "a cut with two build numbers" write build.json '{"build": 5}\n{"build": 5, "x": 1}\n'
-change "build.json must hold one build number" "a cut with two build numbers, the good one last" write build.json '{"build": 5, "x": 1}\n{"build": 5}\n'
+change "build.json must contain a single positive integer build field" "a cut with a build number that isn't one" write build.json '{"build": "5"}\n'
+change "build.json must contain a single positive integer build field" "a cut with more in build.json" write build.json '{"build": 5, "x": 1}\n'
+change "build.json must contain a single positive integer build field" "a cut with two build numbers" write build.json '{"build": 5}\n{"build": 5, "x": 1}\n'
+change "build.json must contain a single positive integer build field" "a cut with two build numbers, the good one last" write build.json '{"build": 5, "x": 1}\n{"build": 5}\n'
 change "doesn't describe a cut" "a cut with two records in one file" append .monochange/releases/abc/release.json "{\"version\":\"1.0.1\",\"cut_base_commit\":\"$BASE\"}\\n"
 change "doesn't describe a cut" "a cut that names another commit" record "$MAIN"
 change "doesn't describe a cut" "a release that was brought back to main" \
