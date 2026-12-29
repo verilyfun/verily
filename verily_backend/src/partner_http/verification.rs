@@ -2,7 +2,6 @@
 //! collects a signed receipt. `docs/platform.md` is the contract.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use chrono::DateTime;
 use chrono::Duration;
@@ -26,6 +25,7 @@ use leptoskit_rpc as rpc;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
+use tokio::time::Instant;
 use uuid::Uuid;
 use verily_api::VerificationRequestKind;
 use verily_verification::model_input::validate_description;

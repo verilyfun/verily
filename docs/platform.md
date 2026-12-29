@@ -84,6 +84,7 @@ These codes mean the same on every route:
 | 401    | `invalid_timestamp`      | Send one `Verily-Timestamp` with the current time. Check your server's clock.                                                            |
 | 404    | `unknown_path`           | Check the address. The API has no such path, and none ends in a slash.                                                                   |
 | 405    | `method_not_allowed`     | Use a method from the `Allow` header.                                                                                                    |
+| 408    | `timed_out`              | Send the whole request again. For 30 seconds nothing more of its body arrived.                                                           |
 | 413    | `payload_too_large`      | Send a body of at most 16 KiB.                                                                                                           |
 | 415    | `unsupported_media_type` | Send the body as `Content-Type: application/json`.                                                                                       |
 | 422    | `invalid_json`           | Send one whole JSON object.                                                                                                              |
