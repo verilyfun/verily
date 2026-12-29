@@ -103,6 +103,9 @@ jobs:
       - name: run release version synchronization tests
         run: bash tests/test_release_versioning.sh
 
+      - name: run release source and notes tests
+        run: bash tests/test_graduate.sh
+
       - name: run signing readiness contract tests
         run: bash tests/test_signing_readiness.sh
 
@@ -387,9 +390,6 @@ jobs:
             [[ $build_number =~ ^[1-9][0-9]*$ ]] || return 1
             printf '%s %s\n' "$version" "$build_number"
           }
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            [[ ${PR_BASE_REF:-} == main ]] || die 'release/version changes must target main'
-          fi
           head_meta="$(parse_snapshot "$tmp/head")" || die 'pull request release metadata is invalid'
           read -r head_version head_build <<<"$head_meta"
           [ -n "$head_version" ] || die 'release version metadata is invalid'
@@ -413,6 +413,28 @@ jobs:
           if [[ $base_version == "$head_version" && $base_build == "$head_build" ]]; then
             skip 'No app version or build counter change. Nothing to check.'
           fi
+
+          # Graduate opens a release against release/vX.Y.Z, a branch that stays
+          # at the main commit it froze. Main moves on while that is reviewed.
+          frozen=false
+          if [[ $GITHUB_EVENT_NAME == pull_request && $PR_BASE_REF == "release/v$head_version" ]]; then
+            frozen=true
+          elif [[ $GITHUB_EVENT_NAME == pull_request && $PR_BASE_REF != main ]]; then
+            die "release/version changes must target main, or release/v$head_version for a release cut there"
+          fi
+          require_base_on_main() {
+            local main merge_base
+            if [[ $frozen == true ]]; then
+              merge_base="$(gh api "repos/$repo/compare/main...$base" 2>/dev/null |
+                jq -er '.merge_base_commit.sha')" || die 'could not compare the release base with main'
+              [[ $merge_base == "$base" ]] || die "release base $base is not a commit of main"
+              return
+            fi
+            main="$(gh api "repos/$repo/git/ref/heads/main" 2>/dev/null | jq -er '.object.sha')" ||
+              die 'could not read main'
+            [[ $main == "$base" ]] ||
+              die "release base $base is not current main $main; update the pull request before merging"
+          }
           if [[ $head_version != "$base_version" ]]; then
             ((head_build > base_build)) ||
               die "app version $base_version -> $head_version must increase build.json from $base_build to a higher number (got $head_build)"
@@ -421,12 +443,13 @@ jobs:
               die "build.json must increase monotonically (base $base_build, head $head_build)"
           fi
 
+          # A run by hand checks the tip of main, which a frozen commit rarely is.
+          retry='dispatch a new run on main, then re-run this job'
+          [[ $frozen == false ]] || retry='graduate a newer commit whose signing-readiness run passed'
+
           # Sixty ten-second waits cover a readiness run started by the same push.
           for attempt in {1..61}; do
-            main="$(gh api "repos/$repo/git/ref/heads/main" 2>/dev/null | jq -er '.object.sha')" ||
-              die 'could not read main'
-            [[ $main == "$base" ]] ||
-              die "release base $base is not current main $main; update the pull request before merging"
+            require_base_on_main
             runs="$(gh api "repos/$repo/actions/workflows/signing-readiness.yml/runs?head_sha=$base&per_page=100" 2>/dev/null)" ||
               die 'could not list readiness runs'
             # A re-run moves run_started_at, so the newest evidence wins.
@@ -441,16 +464,16 @@ jobs:
               break
             fi
             ((attempt <= 60)) ||
-              die "no completed signing-readiness run for $base; dispatch it on main, then re-run this job"
+              die "no completed signing-readiness run for $base; $retry"
             sleep 10
           done
 
           id="$(jq -er '.id' <<<"$run")" || die 'invalid readiness run'
           jq -e '.conclusion == "success"' <<<"$run" >/dev/null ||
-            die "signing-readiness run $id did not succeed; fix the environment, dispatch a new run on main, then re-run this job"
+            die "signing-readiness run $id did not succeed; fix the environment, $retry"
           # A partial re-run keeps results from an earlier attempt.
           jq -e '.run_attempt == 1' <<<"$run" >/dev/null ||
-            die "signing-readiness run $id was re-run; dispatch a new run on main, then re-run this job"
+            die "signing-readiness run $id was re-run; $retry"
 
           jobs="$(gh api "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" 2>/dev/null)" ||
             die "could not list the jobs of run $id"

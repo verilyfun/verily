@@ -82,18 +82,19 @@ if [ "$expect_head" = true ]; then
 		fail "checkout $(git rev-parse HEAD) is not the verified release commit $commit."
 fi
 
-git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null || fail "origin/main was not fetched."
-git merge-base --is-ancestor "$commit" origin/main || fail "commit $commit is not on origin/main."
+git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null || fail "origin/main was not fetched."
+# The commit on main whose code this release ships: the release commit itself,
+# or the one a release cut froze.
+source_of() { bash "$(dirname "${BASH_SOURCE[0]}")/release_source.sh" "$@"; }
+source_commit="$(source_of "$commit")" || fail "release commit $commit doesn't ship the code of a commit on origin/main."
 
-latest="$(
-	git tag --list 'v*' --merged origin/main |
-		grep -E "$stable_regex" |
-		sort -V |
-		tail -n 1 || true
-)"
-[ -n "$latest" ] || fail "no stable release tag was found on origin/main."
-[ "$latest" = "$release_tag" ] ||
-	fail "stale tag $release_tag: newer stable release $latest exists on origin/main."
+# A newer tag counts only if it is a release too, so a stray one blocks nothing.
+while read -r tag; do
+	[ "$tag" != "$release_tag" ] || break
+	if source_of "$(git rev-parse "refs/tags/$tag^{commit}")" "$tag" >/dev/null 2>&1; then
+		fail "stale tag $release_tag: newer stable release $tag exists."
+	fi
+done < <(git tag --list 'v*' | grep -E "$stable_regex" | sort -rV)
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -161,7 +162,7 @@ grep -Eq '^/?\.env\.example/?$' "$tmp/.leptoskitignore" ||
 	fail ".leptoskitignore at $commit must exclude .env.example (see docs/deploying.md)."
 grep -Eq '^/?verily_verification/tests/key_attestation/vectors/?$' "$tmp/.leptoskitignore" ||
 	fail ".leptoskitignore at $commit must exclude verily_verification/tests/key_attestation/vectors/ (see docs/deploying.md)."
-echo "Release $release_tag at $commit is on origin/main with valid pack and Cloud configuration."
+echo "Release $release_tag at $commit ships main's $source_commit with valid pack and Cloud configuration."
 
 release_json="$(gh api "repos/$repository/releases/tags/$release_tag")" ||
 	fail "no published GitHub release exists for $release_tag."
@@ -184,9 +185,13 @@ latest_release_tag="$(printf '%s' "$latest_release_json" | jq -r '.tag_name // e
 echo "Release $release_tag matches the latest published stable GitHub release."
 
 if [ "$event_name" = "workflow_dispatch" ]; then
+	# A run says "v1.2.3", not whether that is a tag or a branch.
+	! git show-ref --verify --quiet "refs/remotes/origin/$release_tag" ||
+		fail "a branch is named $release_tag too, so its run can't be told from the tag's. Delete the branch."
+	# The graduate workflow tags with the workflow token, which starts no push
+	# run, so it starts the release workflow on the tag itself.
 	release_runs="$(
 		gh api --method GET "repos/$repository/actions/workflows/release.yml/runs" \
-			-f event=push \
 			-f head_sha="$commit" \
 			-f per_page=100
 	)"
@@ -196,7 +201,7 @@ if [ "$event_name" = "workflow_dispatch" ]; then
 				.workflow_runs[]
 				| select(
 					.head_sha == $commit
-					and .event == "push"
+					and (.event == "push" or .event == "workflow_dispatch")
 					and .path == ".github/workflows/release.yml"
 					and .status == "completed"
 					and .conclusion == "success"
@@ -207,18 +212,18 @@ if [ "$event_name" = "workflow_dispatch" ]; then
 		'
 	)"
 	[ "$release_workflow_ok" = "true" ] ||
-		fail "no successful tag-push release.yml run exists for $release_tag at $commit."
+		fail "no successful release.yml run exists for the tag $release_tag at $commit."
 fi
 
 ci_runs="$(
 	gh api --method GET "repos/$repository/actions/workflows/ci.yml/runs" \
 		-f branch=main \
 		-f event=push \
-		-f head_sha="$commit" \
+		-f head_sha="$source_commit" \
 		-f per_page=100
 )"
 verdict="$(
-	printf '%s' "$ci_runs" | jq -r --arg commit "$commit" '
+	printf '%s' "$ci_runs" | jq -r --arg commit "$source_commit" '
 		[
 			.workflow_runs[]
 			| select(.head_sha == $commit and .head_branch == "main" and .event == "push")
@@ -233,10 +238,18 @@ verdict="$(
 	'
 )"
 case "$verdict" in
-	passed) echo "CI passed on $commit." ;;
-	missing) fail "ci.yml has no push run on main for $commit." ;;
-	*) fail "the latest ci.yml run for $commit is $verdict, not a passing run." ;;
+	passed) echo "CI passed on $source_commit." ;;
+	missing) fail "ci.yml has no push run on main for $source_commit." ;;
+	*) fail "the latest ci.yml run for $source_commit is $verdict, not a passing run." ;;
 esac
+
+# deploy-staging.yml marks each commit that staging ran.
+staging="$(
+	gh api --method GET "repos/$repository/commits/$source_commit/statuses" -f per_page=100 |
+		jq -r '[.[] | select(.context == "staging")][0].state // "missing"'
+)"
+[ "$staging" = "success" ] || fail "staging never ran $source_commit, the code of $release_tag (status: $staging)."
+echo "Staging ran $source_commit."
 
 if [ "$dedupe" = true ]; then
 	[ -n "$github_output" ] || fail "GITHUB_OUTPUT is required for --dedupe."
@@ -267,7 +280,7 @@ if [ "$dedupe" = true ]; then
 	while read -r run_id run_sha; do
 		[ -n "$run_id" ] || continue
 		# A tag can also be named main; its workflow is not main's.
-		git merge-base --is-ancestor "$run_sha" origin/main 2>/dev/null || continue
+		git merge-base --is-ancestor "$run_sha" refs/remotes/origin/main 2>/dev/null || continue
 		jobs="$(
 			gh api --paginate --method GET "repos/$repository/actions/runs/$run_id/jobs" \
 				-f filter=all -f per_page=100

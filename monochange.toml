@@ -1,0 +1,75 @@
+# How Verily makes a release. See docs/deploying.md.
+#
+# Every merge goes to staging. A release takes a commit that staging ran, sets
+# its version and build number on a `release/` branch of its own, and goes to
+# production once it's published. `main` moves on in the meantime.
+
+[defaults]
+package_type = "cargo"
+
+[defaults.changelog]
+path = "CHANGELOG.md"
+format = "keep_a_changelog"
+
+# The root Cargo package, whose version is the app's. Changesets name it, also the
+# ones that docs/solana-dapp-store.md asks for.
+[package.verily_kit]
+path = "."
+tag = true
+release = true
+version_format = "primary"
+# Verily is an app. Nothing of it goes to crates.io.
+publish = { enabled = false }
+versioned_files = [{ path = "leptoskit.toml", format = "toml", fields = ["app.version"] }]
+
+# The build number of the phone apps. The stores refuse one they already have.
+[package.verily_kit.values.build]
+file = "build.json"
+field = "build"
+on_release = "increment"
+reset = "never"
+
+[source]
+provider = "github"
+owner = "verilyfun"
+repo = "verily"
+
+[source.releases]
+enabled = true
+source = "monochange"
+branches = ["release/*"]
+enforce_for_tags = true
+enforce_for_publish = true
+
+[source.pull_requests]
+enabled = true
+strategy = "cut"
+base = "main"
+branch_prefix = "monochange/release"
+title = "chore(release): release {{ cut_id }}"
+labels = ["release"]
+
+[source.pull_requests.cut]
+branch_template = "release/{{ cut_id }}"
+# Only the graduate workflow starts a release.
+trigger = "manual"
+source_commit = "head"
+retention = "delete"
+
+[source.pull_requests.sync]
+# A squash, like every merge here.
+mode = "semantic_pr"
+branch = "monochange/sync-release"
+auto_merge = false
+
+[cli.graduate]
+help_text = "Release a commit that staging ran, in a pull request of its own"
+inputs = [
+  { name = "from", type = "string" },
+  { name = "refresh", type = "boolean", default = false },
+]
+steps = [
+  { type = "PrepareRelease", inputs = ["from", "refresh"] },
+  { type = "CommitRelease", inputs = ["from", "refresh"] },
+  { type = "OpenReleaseRequest", inputs = ["from", "refresh"] },
+]

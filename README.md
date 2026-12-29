@@ -166,7 +166,9 @@ devenv shell docs:check
 ## Production container
 
 The tip of `main` deploys to LeptosKit Cloud staging once its checks have
-passed. Publishing a stable `vX.Y.Z` release deploys it to production. See
+passed. The [graduate workflow](docs/deploying.md#graduate-a-commit-to-production)
+turns a commit that staging ran into a release, and publishing that release
+deploys it to production. See
 [Deploying to LeptosKit Cloud](docs/deploying.md) for the release guards,
 environment credentials, and prerequisites.
 

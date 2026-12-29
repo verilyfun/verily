@@ -1,7 +1,10 @@
 # Deploys a stable release to LeptosKit Cloud production from main.
 #
-# Two trusted signals must both arrive: the release workflow completes for a
-# tag push, and the stable GitHub release is published. Either order works: a
+# The release ships a commit of main that staging ran, through the graduate
+# workflow (graduate.yml) or a tag on main.
+#
+# Two trusted signals must both arrive: the release workflow completes for the
+# tag, and the stable GitHub release is published. Either order works: a
 # workflow_run attempt that arrives before publication fails closed, and the
 # published release dispatches the same main-only validated path. A successful
 # deployment is not repeated for the same tag and commit.
@@ -35,10 +38,12 @@ permissions: {}
 
 # Serialize whole main deployment runs so a concurrent duplicate sees the
 # previous run's completed result. The release.published dispatcher uses its
-# own group and never waits for production.
+# own group and never waits for production. `queue: max` keeps every run that
+# waits. Without it, a run that deploys nothing would cancel a waiting release.
 concurrency:
   group: ${{ github.event_name == 'release' && format('release-dispatch-{0}', github.run_id) || 'deploy-production' }}
   cancel-in-progress: false
+  queue: max
 
 env:
   EVENT_NAME: ${{ github.event_name }}
@@ -88,12 +93,18 @@ jobs:
           echo "Dispatched deploy.yml on main for $tag at $sha."
 
   preflight:
-    if: github.event_name != 'release' && github.ref == 'refs/heads/main' && github.ref_type == 'branch'
+    # A release workflow started by hand or by the graduate workflow finishes
+    # before its release is published, and publishing dispatches the deploy.
+    if: >-
+      github.event_name != 'release' && github.ref == 'refs/heads/main' && github.ref_type == 'branch' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       actions: read
+      # Reads whether staging ran the released code.
+      statuses: read
     steps:
       - name: Check out trusted main validation script
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -122,6 +133,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      # Reads whether staging ran the released code.
+      statuses: read
     steps:
       - name: Check out trusted main validation script
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -137,7 +150,7 @@ jobs:
         run: cargo install leptoskit_cli --version 0.5.2 --locked
 
       - name: Keep trusted main validation script for final recheck
-        run: install -m 0755 tool/check_release.sh "$RUNNER_TEMP/check_release.sh"
+        run: install -m 0755 tool/check_release.sh tool/release_source.sh "$RUNNER_TEMP/"
 
       - name: Validate release provenance before checking out released source
         id: validate

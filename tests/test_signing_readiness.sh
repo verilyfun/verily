@@ -432,6 +432,47 @@ set_ready_release_change
 PR_BASE_REF=release
 rejects "release PR against another base" "must target main"
 
+# A pull request stacked on another one may touch the files without releasing.
+reset
+event_pr
+PR_BASE_REF=feat/below
+passes "stacked PR without a version change"
+
+# A release cut stays at the main commit it froze while main moves on.
+set_frozen_cut() {
+	reset
+	event_pr
+	set_ready_release_change
+	PR_BASE_REF=release/v0.2.0
+	jq -n --arg sha "$OTHER_COMMIT" '{object: {sha: $sha}}' >"$FIXTURE/main"
+}
+set_frozen_cut
+passes "release cut behind main"
+grep -Fq "compare/main...$BASE_COMMIT" "$FIXTURE/calls" ||
+	fail "a cut's base must be looked up on main"
+grep -Fq "signing-readiness.yml/runs?head_sha=$BASE_COMMIT" "$FIXTURE/calls" ||
+	fail "a cut needs the readiness of the commit it froze"
+
+set_frozen_cut
+jq -n --arg sha "$OTHER_COMMIT" '{merge_base_commit: {sha: $sha}}' >"$FIXTURE/compare"
+rejects "release cut from a commit off main" "is not a commit of main"
+
+set_frozen_cut
+printf '{}' >"$FIXTURE/compare"
+rejects "malformed comparison of a cut" "could not compare the release base with main"
+
+set_frozen_cut
+PR_BASE_REF=release/v0.3.0
+rejects "release cut on another version's branch" "must target main, or release/v0.2.0"
+
+set_frozen_cut
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.2.0 9
+rejects "release cut that repeats a build number" "must increase build.json"
+
+set_frozen_cut
+run 1 completed failure | runs
+rejects "release cut from a commit that wasn't ready" "did not succeed"
+
 reset
 event_pr
 set_ready_release_change
