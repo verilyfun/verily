@@ -11,7 +11,9 @@ package_type = "cargo"
 path = "CHANGELOG.md"
 format = "keep_a_changelog"
 
-[package.verily]
+# The root Cargo package, whose version is the app's. Changesets name it, also the
+# ones that docs/solana-dapp-store.md asks for.
+[package.verily_kit]
 path = "."
 tag = true
 release = true
@@ -21,7 +23,7 @@ publish = { enabled = false }
 versioned_files = [{ path = "leptoskit.toml", format = "toml", fields = ["app.version"] }]
 
 # The build number of the phone apps. The stores refuse one they already have.
-[package.verily.values.build]
+[package.verily_kit.values.build]
 file = "build.json"
 field = "build"
 on_release = "increment"

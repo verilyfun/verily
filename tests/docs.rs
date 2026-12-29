@@ -1939,3 +1939,51 @@ fn graduating_releases_only_what_main_and_staging_have_seen() {
 		"only a person starts a release"
 	);
 }
+
+/// monochange refuses a changeset for a package it doesn't know, and then no
+/// release can be made until `main` has a fix that staging ran.
+#[test]
+fn every_changeset_is_for_the_app() {
+	let root = repo_root();
+	let read = |path: &Path| {
+		fs::read_to_string(path).unwrap_or_else(|_| panic!("failed to read {}", path.display()))
+	};
+	let app = extract_toml_string(&read(&root.join("Cargo.toml")), "package", "name")
+		.expect("the root Cargo.toml must name the app's package");
+	assert!(
+		read(&root.join("monochange.toml")).contains(&format!("\n[package.{app}]\n")),
+		"monochange.toml must release {app}"
+	);
+	assert!(
+		read(&root.join("tool/write_release_notes.sh"))
+			.contains(&format!("'---\\n{app}: %s\\n---")),
+		"the notes from titles must be for {app}"
+	);
+
+	let Ok(changesets) = fs::read_dir(root.join(".changeset")) else {
+		return;
+	};
+	for changeset in changesets {
+		let path = changeset.expect("readable .changeset").path();
+		if path.extension().is_none_or(|kind| kind != "md") || path.ends_with("README.md") {
+			continue;
+		}
+		let text = read(&path);
+		let packages: Vec<&str> = text
+			.strip_prefix("---\n")
+			.and_then(|rest| rest.split_once("\n---\n"))
+			.map(|(front, _)| front)
+			.unwrap_or_default()
+			.lines()
+			.filter(|line| !line.starts_with([' ', '\t', '#']))
+			.filter_map(|line| line.split_once(':'))
+			.map(|(package, _)| package.trim_matches(['"', '\'']))
+			.collect();
+		assert_eq!(
+			packages,
+			[app.as_str()],
+			"{} is for another package",
+			path.display()
+		);
+	}
+}
