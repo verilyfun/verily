@@ -2,6 +2,7 @@
 
 use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -18,8 +19,10 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Update;
 use leptoskit::prelude::View;
+use leptoskit::query::QueryClient;
 use leptoskit::query::QueryHandle;
 use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::Refetches;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_with;
@@ -48,9 +51,13 @@ use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKey;
 use crate::model::VerilyAppRow;
 use crate::ops::AddAppRedirectUri;
+use crate::ops::GetAction;
+use crate::ops::ListActionMap;
 use crate::ops::ListAppActions;
 use crate::ops::ListAppConfirmations;
 use crate::ops::ListAppDeliveries;
+use crate::ops::ListAvailableActions;
+use crate::ops::ListMyActions;
 use crate::ops::ListMyApps;
 use crate::ops::RemoveAppRedirectUri;
 use crate::ops::RevokeAppKey;
@@ -308,7 +315,7 @@ where
 		Executor::spawn_local(async move {
 			let result = result.await;
 			// Whoever leaves and comes back sees what this changed, too.
-			let listed = client.invalidate_scope(&query_scope::<ListMyApps>());
+			let listed = refresh(&client);
 			// A new credential doesn't wait for the list. Settle destructive edits
 			// before enabling controls.
 			if !matches!(result, Ok(Panel::Key(_) | Panel::Secret(_))) {
@@ -337,6 +344,18 @@ where
 		.child(deliveries(app.id.clone()))
 }
 
+/// Reads the creator's Apps again, which is what the answer waits for. Whether
+/// people can start an action depends on its App, so every page that offers one or
+/// says where it stands is read again, too.
+fn refresh(client: &QueryClient) -> Refetches {
+	drop(client.invalidate_scope(&query_scope::<ListAppActions>()));
+	drop(client.invalidate_scope(&query_scope::<ListMyActions>()));
+	drop(client.invalidate_scope(&query_scope::<GetAction>()));
+	drop(client.invalidate_scope(&query_scope::<ListAvailableActions>()));
+	drop(client.invalidate_scope(&query_scope::<ListActionMap>()));
+	client.invalidate_scope(&query_scope::<ListMyApps>())
+}
+
 fn controls(
 	app: &VerilyAppRow,
 	panel: RwSignal<Panel>,
@@ -344,6 +363,8 @@ fn controls(
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
+	// Every button keeps it, and each address has one.
+	let app = &Arc::new(app.clone());
 	let revoked = FocusRequest::new();
 	if !app.active {
 		return View()
@@ -420,7 +441,7 @@ impl ChangeButton {
 	/// this one's is answered.
 	fn show(
 		self,
-		app: &VerilyAppRow,
+		app: &Arc<VerilyAppRow>,
 		panel: RwSignal<Panel>,
 		submit: impl Fn(Change) + Send + Sync + 'static,
 		press: impl Fn() + Send + Sync + 'static,
@@ -437,7 +458,7 @@ impl ChangeButton {
 			chrome::Waiting(l10n.saving(), self.primary)
 		} else {
 			let off = self.disabled || now.busy(app);
-			let app = app.clone();
+			let app = Arc::clone(app);
 			let press = move || {
 				// Another press can come before the page shows the first.
 				if panel.get_untracked().busy(&app) {
@@ -594,7 +615,7 @@ fn confirmation(
 }
 
 fn webhook(
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
@@ -709,7 +730,7 @@ fn secret_state(app: &VerilyAppRow) -> Option<SigningSecretState> {
 
 /// Which secret signs the App's calls, and the button for the next one.
 fn secret(
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
@@ -772,7 +793,7 @@ fn secret(
 }
 
 fn keys(
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
@@ -828,7 +849,7 @@ fn keys(
 /// that revokes it.
 fn key_entry(
 	key: &VerilyAppKey,
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Send + Sync + 'static,
 ) -> Element {
@@ -889,7 +910,7 @@ fn key_last_use(key: &VerilyAppKey, l10n: L10n) -> Option<String> {
 }
 
 fn redirects(
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	redirect: RwSignal<String>,
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
@@ -1075,13 +1096,13 @@ fn example(rows: QueryHandle<Vec<VerilyAppAction>, FnError>) -> Option<Element> 
 /// The newest action that the App itself can confirm someone for. One that
 /// nobody can do now is only better than none, and one that is over comes last.
 fn example_key(rows: &[VerilyAppAction]) -> Option<&str> {
-	use ActionAvailability::{Draft, NotYetOpen, Open, Paused};
+	use ActionAvailability::{AppUnavailable, Draft, NotYetOpen, Open, Paused};
 
 	rows.iter()
 		.filter(|row| row.mode == ConfirmationMode::Push)
 		.min_by_key(|row| match row.availability {
 			Open => 0,
-			Draft | NotYetOpen | Paused => 1,
+			Draft | NotYetOpen | Paused | AppUnavailable => 1,
 			_ => 2,
 		})
 		.map(|row| row.action_key.as_str())
@@ -1285,7 +1306,7 @@ where
 					Err(error) => {
 						if error.message() == "appInactive" {
 							// The rest of the page doesn't know yet that it's revoked.
-							drop(client.invalidate_scope(&query_scope::<ListMyApps>()));
+							drop(refresh(&client));
 						}
 						Test::Refused(refusal(l10n, &error, l10n.error_generic()))
 					}
@@ -1489,19 +1510,19 @@ fn moment(unix: i64, l10n: L10n) -> Option<String> {
 #[cfg(test)]
 mod tests {
 	use std::cell::RefCell;
-	use std::sync::Arc;
 	use std::sync::Mutex;
 
 	use leptoskit::native::NativeKind;
-	use leptoskit::query::QueryClient;
 	use leptoskit::query::QueryFilter;
 	use leptoskit::reactive::Owner;
+	use leptoskit::rpc::Operation;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::Widget;
 
 	use super::*;
+	use crate::model::ActionFilter;
 	use crate::partner_test::{
-		ButtonState, Visit, button, copied, credential_count, serve_from, tester,
+		ButtonState, Visit, any_action, button, copied, credential_count, serve_from, tester,
 	};
 
 	/// A working key, from a server that doesn't say when anything happened.
@@ -2612,6 +2633,81 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn revoking_an_app_reads_again_where_its_actions_stand() {
+		let mut page = Managed::open(app(true), || Ok(Panel::Saved));
+		know_actions(&page.client);
+		page.ui.pump();
+		// What a page reads by itself may be from before the App was revoked.
+		page.press("Revoke this App");
+		assert_eq!(page.shows("Live"), 1);
+		assert_eq!(outdated(&page.client), [false; 5]);
+		page.press("Revoke");
+		assert_eq!(outdated(&page.client), [true; 5]);
+	}
+
+	fn everything() -> (ListAvailableActions, ListActionMap) {
+		(
+			ListAvailableActions {
+				filter: ActionFilter::All,
+				latitude: None,
+				longitude: None,
+			},
+			ListActionMap {
+				filter: ActionFilter::All,
+				latitude: None,
+				longitude: None,
+			},
+		)
+	}
+
+	fn walk() -> GetAction {
+		GetAction {
+			action_id: "walk".into(),
+		}
+	}
+
+	/// Every page that offers an action of the App, or says where it stands, was
+	/// open before.
+	fn know_actions(client: &QueryClient) {
+		let live = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
+		list_actions(client, vec![live]);
+		let (list, map) = everything();
+		client.set_query_data(
+			&query_scope::<ListMyActions>(),
+			ListMyActions {}.into(),
+			Vec::new(),
+		);
+		client.set_query_data(&query_scope::<GetAction>(), walk().into(), any_action());
+		client.set_query_data(
+			&query_scope::<ListAvailableActions>(),
+			list.into(),
+			Vec::new(),
+		);
+		client.set_query_data(&query_scope::<ListActionMap>(), map.into(), Vec::new());
+	}
+
+	/// Which of those are read again when somebody comes back to them.
+	fn outdated(client: &QueryClient) -> [bool; 5] {
+		fn is<M>(client: &QueryClient, op: M) -> bool
+		where
+			M: Operation,
+			M::Output: Clone,
+		{
+			let known = client.get_query_state(&query_scope::<M>(), &op.into());
+			known.unwrap().meta.is_invalidated
+		}
+		let (list, map) = everything();
+		let app_id = "first".into();
+		[
+			is(client, ListAppActions { app_id }),
+			is(client, ListMyActions {}),
+			is(client, walk()),
+			is(client, list),
+			is(client, map),
+		]
+	}
+
 	/// The old list doesn't have the new key, so they could make another.
 	#[test]
 	fn whoever_leaves_a_new_credential_does_not_come_back_to_the_old_list() {
@@ -3084,11 +3180,13 @@ mod tests {
 			let mut ui = server.open(false);
 			let client = server.client.lock().unwrap().clone().unwrap();
 			list_apps(&client);
+			know_actions(&client);
 			ui.tap(&button(SEND)).unwrap();
 			wait(&mut ui, 0);
 			assert!(says(&ui, AriaRole::Alert, text), "{:?}", lines(&ui));
 			let apps = client.get_query_state(&query_scope::<ListMyApps>(), &ListMyApps {}.into());
 			assert_eq!(apps.unwrap().meta.is_invalidated, again, "{code}");
+			assert_eq!(outdated(&client), [again; 5], "{code}");
 		}
 	}
 
@@ -3506,7 +3604,7 @@ mod tests {
 			),
 			(
 				action("Lost walk", AppUnavailable, Push),
-				"This action can't be started right now.",
+				"Its App can't confirm it",
 			),
 		];
 		let mut page = page_with(rows.iter().map(|(row, _)| row.clone()).collect(), true);
@@ -3556,10 +3654,11 @@ mod tests {
 
 	#[test]
 	fn the_actions_of_a_revoked_app_are_there_to_be_paused() {
-		let live = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
-		let page = page_with(vec![live], false);
-		let pause = "Nobody can start an action that a revoked App confirms. Pause the live ones in Create.";
-		for text in [ACTIONS, pause, "Walk", "Live"] {
+		let lost = ActionAvailability::AppUnavailable;
+		let walk = action("Walk", lost, ConfirmationMode::Push);
+		let page = page_with(vec![walk], false);
+		let pause = "Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live.";
+		for text in [ACTIONS, pause, "Walk", "Its App can't confirm it"] {
 			assert_eq!(page.shows(text), 1, "{text}");
 		}
 		for text in [EXAMPLE, SHOW] {
@@ -3604,7 +3703,7 @@ EOF"#
 
 	#[test]
 	fn the_example_names_the_newest_action_that_its_server_can_confirm() {
-		use ActionAvailability::{Closed, Draft, Full, Held, Open, Paused};
+		use ActionAvailability::{AppUnavailable, Closed, Draft, Full, Held, Open, Paused};
 		use ConfirmationMode::{Pull, Push};
 
 		for (rows, named) in [
@@ -3627,6 +3726,13 @@ EOF"#
 					action("Draft", Draft, Push),
 				],
 				"paused",
+			),
+			(
+				vec![
+					action("Full", Full, Push),
+					action("Lost", AppUnavailable, Push),
+				],
+				"lost",
 			),
 			(
 				vec![action("Full", Full, Push), action("Closed", Closed, Push)],

@@ -599,6 +599,15 @@ mod tests {
 	}
 
 	#[test]
+	fn closing_says_what_becomes_of_the_name() {
+		let l10n = L10n::new(&[]);
+		let body = l10n.settings_close_account_dialog_body();
+		// The name that the server writes on them.
+		let words = "All your actions then show “Closed account” instead of your name.";
+		assert!(body.contains(words), "{body}");
+	}
+
+	#[test]
 	fn an_account_that_stays_open_for_a_reward_says_what_to_do_first() {
 		let l10n = L10n::new(&[]);
 		let in_escrow = close_refusal("rewardInEscrow", &l10n);

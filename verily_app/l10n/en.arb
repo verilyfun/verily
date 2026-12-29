@@ -1525,7 +1525,7 @@
   },
   "hubStatusAppUnavailable": "Its App can't confirm it",
   "@hubStatusAppUnavailable": {
-    "description": "Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do."
+    "description": "Action status: published, but nobody can start it because its App can't confirm it. The action's page says what to do."
   },
   "hubStatusHeld": "We've hidden this action for safety. Its page says why.",
   "@hubStatusHeld": {
@@ -1955,9 +1955,9 @@
   "@appsActionsBody": {
     "description": "Explains the list of actions that an App confirms. The list is limited, so it never claims to be complete."
   },
-  "appsActionsRevoked": "Nobody can start an action that a revoked App confirms. Pause the live ones in Create.",
+  "appsActionsRevoked": "Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live.",
   "@appsActionsRevoked": {
-    "description": "Explains the list of actions that a revoked App confirmed."
+    "description": "Explains the list of actions that a revoked App confirmed. Each says where it stands, and those that were live say hubStatusAppUnavailable."
   },
   "appsActionsEmpty": "None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App.",
   "@appsActionsEmpty": {
@@ -4919,9 +4919,9 @@
   "@settingsCloseAccountDialogTitle": {
     "description": "Title of the close-account confirmation."
   },
-  "settingsCloseAccountDialogBody": "Your sign-in details are removed, every session ends, and your live actions are paused. Rewards already sent stay in the wallets they went to.",
+  "settingsCloseAccountDialogBody": "Your sign-in details are removed, every session ends, and your live actions are paused. All your actions then show “Closed account” instead of your name. Rewards already sent stay in the wallets they went to.",
   "@settingsCloseAccountDialogBody": {
-    "description": "Says plainly what closing the account does."
+    "description": "Says plainly what closing the account does. “Closed account” is the name that the server writes, so it stays as it is."
   },
   "settingsCloseAccountConfirmationLabel": "Type DELETE to confirm",
   "@settingsCloseAccountConfirmationLabel": {

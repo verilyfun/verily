@@ -68,7 +68,6 @@ use super::db;
 use super::external::unconfirmable;
 use super::me;
 use super::moderation::held_targets;
-use super::moderation::is_action_safety_held;
 use super::moderation::require_not_held;
 use super::name;
 use super::parse_id;
@@ -92,7 +91,7 @@ const MAX_PROOFS: usize = 5;
 /// The widest circle an action's place may draw.
 const MAX_RADIUS_METERS: i64 = 50_000;
 
-/// Live, open actions, newest first; nearby search nearest first.
+/// Live actions that people can start, newest first; nearby search nearest first.
 ///
 /// A card carries a place name and a radius, never a point.
 pub async fn list_available_actions(
@@ -162,32 +161,43 @@ async fn available(
 		_ => newest(cx.db()).await?,
 	};
 	let now = Utc::now();
+	let mut candidates = candidates.into_iter();
 	let mut found = Vec::new();
-	for (action, place, distance) in candidates {
-		if !is_open(&action, now) {
-			continue;
+	while found.len() < CATALOGUE_PAGE {
+		// Asked about in batches as long as a page, because whatever a hold or an App
+		// keeps out makes room for the next ones. The last batch can say more than
+		// the page still needs.
+		let mut batch = Vec::new();
+		for (action, place, distance) in candidates.by_ref() {
+			if !is_open(&action, now) {
+				continue;
+			}
+			let requirements = requirements(&action)?;
+			if !matches_filter(&filter, &requirements) {
+				continue;
+			}
+			let cell = place
+				.as_ref()
+				.and_then(|p| MapCell::rounded(p.latitude?, p.longitude?));
+			batch.push(Available {
+				action,
+				place,
+				requirements,
+				cell,
+				distance,
+			});
+			if batch.len() == CATALOGUE_PAGE {
+				break;
+			}
 		}
-		let requirements = requirements(&action)?;
-		if !matches_filter(&filter, &requirements) {
-			continue;
-		}
-		if is_action_safety_held(cx.db(), &action.id.to_string()).await? {
-			continue;
-		}
-		let cell = place
-			.as_ref()
-			.and_then(|p| MapCell::rounded(p.latitude?, p.longitude?));
-		found.push(Available {
-			action,
-			place,
-			requirements,
-			cell,
-			distance,
-		});
-		if found.len() == CATALOGUE_PAGE {
+		if batch.is_empty() {
 			break;
 		}
+		let standings = standings(cx.db(), batch.iter().map(|row| &row.action), now).await?;
+		batch.retain(|row| standings[&row.action.id] == ActionAvailability::Open);
+		found.append(&mut batch);
 	}
+	found.truncate(CATALOGUE_PAGE);
 	Ok(found)
 }
 
@@ -1222,14 +1232,15 @@ pub(super) fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> Ac
 	}
 }
 
-/// Where each of these actions stands for its page and its creator's list. A hold
+/// Where each of these actions stands, for its page and for every list. A hold
 /// for safety comes first, then what [`availability`] says, and only what would
 /// be open waits for its App.
-async fn standings(
+pub(super) async fn standings<'a>(
 	connection: &impl Read,
-	actions: &[ActionRow],
+	actions: impl IntoIterator<Item = &'a ActionRow>,
 	now: chrono::DateTime<Utc>,
 ) -> rpc::Result<HashMap<Id<ActionRow>, ActionAvailability>> {
+	let actions: Vec<_> = actions.into_iter().collect();
 	let ids = actions.iter().map(|action| action.id.to_string());
 	let held = held_targets(connection, "action", ids).await.map_err(db)?;
 	let stands = |action: &ActionRow| {
@@ -1244,7 +1255,7 @@ async fn standings(
 		.map(|action| (action.id, stands(action)))
 		.collect();
 	let open = actions
-		.iter()
+		.into_iter()
 		.filter(|action| standings[&action.id] == ActionAvailability::Open);
 	for action in unconfirmable(connection, open).await? {
 		standings.insert(action, ActionAvailability::AppUnavailable);

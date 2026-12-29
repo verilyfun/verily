@@ -118,7 +118,7 @@ pub(crate) fn standing(
 				None => l10n.action_start_unavailable().to_owned(),
 			};
 		}
-		ActionAvailability::AppUnavailable => l10n.action_start_unavailable(),
+		ActionAvailability::AppUnavailable => l10n.hub_status_app_unavailable(),
 	}
 	.to_owned()
 }

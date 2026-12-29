@@ -566,11 +566,15 @@ fn Uptake(uptake: ActionUptake, state: ActionAvailability) -> Element {
 			lines.push(l10n.action_uptake_not_accepted(uptake.not_accepted));
 		}
 	} else {
-		let ended = matches!(
+		// While nobody can start it, there's no news to wait for.
+		let no_news = matches!(
 			state,
-			ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed
+			ActionAvailability::Closed
+				| ActionAvailability::Full
+				| ActionAvailability::Completed
+				| ActionAvailability::AppUnavailable
 		);
-		let nobody = if ended {
+		let nobody = if no_news {
 			l10n.hub_uptake_nobody()
 		} else {
 			l10n.action_uptake_nobody()
@@ -1799,7 +1803,7 @@ mod tests {
 	}
 
 	#[test]
-	fn an_action_nobody_can_start_any_more_promises_no_news() {
+	fn an_action_nobody_can_start_promises_no_news() {
 		for (state, words) in [
 			(ActionAvailability::NotYetOpen, NOBODY),
 			(ActionAvailability::Paused, NOBODY),
@@ -1809,8 +1813,14 @@ mod tests {
 				ActionAvailability::Completed,
 				"Nobody else has started this.",
 			),
+			(
+				ActionAvailability::AppUnavailable,
+				"Nobody else has started this.",
+			),
 		] {
-			let (ui, _) = screen(creators(state, Some(ActionUptake::default())));
+			let (mut ui, _) = screen(creators(state, Some(ActionUptake::default())));
+			// What to do about an App comes first and can fill a small screen.
+			ui.resize(390.0, 2000.0).unwrap();
 			ui.find(&Finder::text(words)).unwrap();
 		}
 	}

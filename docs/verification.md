@@ -30,7 +30,8 @@ unique. Two creators can use the same key; one creator cannot reuse theirs.
   characters and can't pass as Verily's own. It starts as "Verily member", or as
   the name Google sent if that follows the same rules. `set_creator_name` changes
   it, also on the drafts and actions the creator already has, without raising
-  their revision. A private action carries its App's name instead.
+  their revision. Closing the account changes it to "Closed account" in the same
+  places. A private action carries its App's name instead.
 - **Templates.** `list_templates` returns twelve starting points
   (`visit-a-place`, `ten-squats`, `ten-push-ups`, `event-check-in`,
   `clean-up-a-park`, `spoken-pledge`, `football-kick-ups`, `phone-spin`,
@@ -928,8 +929,9 @@ new window with a new challenge.
 
 The Do list and map share the same signed-in catalogue. Both look at 500
 active actions, apply the same opening, capacity, safety and proof filters,
-and take up to 50 results. Those are the 500 closest for Nearby and the 500
-newest otherwise, so a busy catalogue never hides an action next door.
+leave out what its App can't confirm, and take up to 50 results. Those are the
+500 closest for Nearby and the 500 newest otherwise, so a busy catalogue never
+hides an action next door.
 `list_action_map` returns only the action
 ID, a 0.005° grid cell and an optional distance for each placed result.
 Actions without coordinates stay in the list. Switching views needs no

@@ -1271,9 +1271,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `None of your recent actions uses this App.`
 	fn apps_actions_none(&self) -> &'static str;
-	/// Explains the list of actions that a revoked App confirmed.
+	/// Explains the list of actions that a revoked App confirmed. Each says where it stands, and those that were live say hubStatusAppUnavailable.
 	///
-	/// `Nobody can start an action that a revoked App confirms. Pause the live ones in Create.`
+	/// `Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live.`
 	fn apps_actions_revoked(&self) -> &'static str;
 	/// How many of an App's keys still work.
 	///
@@ -4371,7 +4371,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your reward is ready. Publish the action so that people can start.`
 	fn hub_reward_ready(&self) -> &'static str;
-	/// Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do.
+	/// Action status: published, but nobody can start it because its App can't confirm it. The action's page says what to do.
 	///
 	/// `Its App can't confirm it`
 	fn hub_status_app_unavailable(&self) -> &'static str;
@@ -6143,9 +6143,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Type DELETE to confirm`
 	fn settings_close_account_confirmation_label(&self) -> &'static str;
-	/// Says plainly what closing the account does.
+	/// Says plainly what closing the account does. “Closed account” is the name that the server writes, so it stays as it is.
 	///
-	/// `Your sign-in details are removed, every session ends, and your live actions are paused. Rewards already sent stay in the wallets they went to.`
+	/// `Your sign-in details are removed, every session ends, and your live actions are paused. All your actions then show “Closed account” instead of your name. Rewards already sent stay in the wallets they went to.`
 	fn settings_close_account_dialog_body(&self) -> &'static str;
 	/// Title of the close-account confirmation.
 	///
@@ -7962,7 +7962,7 @@ impl Messages for En {
 		"None of your recent actions uses this App."
 	}
 	fn apps_actions_revoked(&self) -> &'static str {
-		"Nobody can start an action that a revoked App confirms. Pause the live ones in Create."
+		"Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live."
 	}
 	fn apps_active_keys(&self, count: i64) -> String {
 		if count == 0 {
@@ -11897,7 +11897,7 @@ impl Messages for En {
 		"Type DELETE to confirm"
 	}
 	fn settings_close_account_dialog_body(&self) -> &'static str {
-		"Your sign-in details are removed, every session ends, and your live actions are paused. Rewards already sent stay in the wallets they went to."
+		"Your sign-in details are removed, every session ends, and your live actions are paused. All your actions then show “Closed account” instead of your name. Rewards already sent stay in the wallets they went to."
 	}
 	fn settings_close_account_dialog_title(&self) -> &'static str {
 		"Close your account?"

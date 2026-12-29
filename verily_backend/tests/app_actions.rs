@@ -1,7 +1,11 @@
-//! The actions an App confirms, as their owner finds them on the App's page.
+//! The actions an App confirms, as their owner finds them on the App's page and
+//! other people under Do.
 
 mod support;
 
+use std::collections::BTreeSet;
+
+use chrono::DateTime;
 use chrono::Duration;
 use chrono::SecondsFormat;
 use chrono::Utc;
@@ -9,7 +13,10 @@ use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::http::Request;
 use leptoskit_axum::axum::http::StatusCode;
+use leptoskit_db::Connection as _;
 use leptoskit_db::Id;
+use leptoskit_db::Statement;
+use leptoskit_rpc as rpc;
 use serde_json::Value;
 use serde_json::json;
 use support::Person;
@@ -20,6 +27,8 @@ use support::save_draft;
 use support::world;
 use tower::ServiceExt as _;
 use verily_api::ActionAvailability;
+use verily_api::ActionFilter;
+use verily_api::CATALOGUE_PAGE;
 use verily_api::ConfirmationMode;
 use verily_api::DraftInput;
 use verily_api::ProofCheck;
@@ -30,13 +39,20 @@ use verily_api::VerilyAppCreated;
 use verily_app::ops::AppLinkCode;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::CreateApp;
+use verily_app::ops::GetAction;
+use verily_app::ops::ListActionMap;
 use verily_app::ops::ListAppActions;
+use verily_app::ops::ListAvailableActions;
 use verily_app::ops::PauseAction;
 use verily_app::ops::PublishAction;
 use verily_app::ops::UpdateApp;
 use verily_backend::partner_http::router;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::NewModerationCaseRow;
+use verily_rewards::schema::NewActionRow;
+
+/// Where every action here is, so that a search nearby finds them all.
+const PIN: (f64, f64) = (51.5074, -0.1278);
 
 async fn register(world: &World, owner: &Person, name: &str) -> VerilyAppCreated {
 	let app = CreateApp {
@@ -58,6 +74,9 @@ async fn save(
 		title: title.into(),
 		summary: "Come on one of our walks.".into(),
 		place_name: "The old oak".into(),
+		radius_meters: 50,
+		latitude: Some(PIN.0),
+		longitude: Some(PIN.1),
 		proofs: vec![ProofKind::Photo],
 		..DraftInput::blank()
 	};
@@ -100,6 +119,21 @@ async fn revoke(world: &World, owner: &Person, app: &VerilyAppCreated) {
 		active: false,
 	};
 	world.call(&owner.identity, revoked).await.unwrap();
+}
+
+async fn hold(world: &World, reporter: &Person, kind: &str, id: &str) {
+	let held = NewModerationCaseRow {
+		reporter_id: reporter.account(),
+		owner_id: None,
+		target_kind: kind.into(),
+		target_id: id.into(),
+		reason: "unsafe_location".into(),
+		status: "held".into(),
+		holds_on_report: false,
+		notes: None,
+		assigned_moderator_id: None,
+	};
+	held.insert(&world.db).await.unwrap();
 }
 
 fn listing(app: &VerilyAppCreated) -> ListAppActions {
@@ -237,7 +271,7 @@ async fn only_the_owners_own_actions_that_name_the_app_are_listed() {
 
 #[tokio::test]
 async fn each_action_says_where_it_stands_and_who_asks_whom() {
-	use ActionAvailability::{Closed, Draft, Full, Held, NotYetOpen, Open, Paused};
+	use ActionAvailability::{AppUnavailable, Closed, Draft, Full, Held, NotYetOpen, Open, Paused};
 	use ConfirmationMode::{Pull, Push};
 
 	let world = world().await;
@@ -283,20 +317,7 @@ async fn each_action_says_where_it_stands_and_who_asks_whom() {
 				})
 				.await;
 			}
-			Held => {
-				let held = NewModerationCaseRow {
-					reporter_id: reporter.account(),
-					owner_id: None,
-					target_kind: "action".into(),
-					target_id: id,
-					reason: "unsafe_location".into(),
-					status: "held".into(),
-					holds_on_report: false,
-					notes: None,
-					assigned_moderator_id: None,
-				};
-				held.insert(&world.db).await.unwrap();
-			}
+			Held => hold(&world, &reporter, "action", &id).await,
 			_ => {}
 		}
 	}
@@ -315,9 +336,186 @@ async fn each_action_says_where_it_stands_and_who_asks_whom() {
 			.is_some_and(|opens| opens > Utc::now().timestamp());
 		assert_eq!(opens_later, action.availability == NotYetOpen, "{action:?}");
 	}
-	// Nobody can do them now, but the live ones still have to be paused.
+	// Nobody can do them now, and only for the live ones that's because of the App.
 	revoke(&world, &owner, &app).await;
+	for (_, state, _) in &mut wanted {
+		if *state == Open {
+			*state = AppUnavailable;
+		}
+	}
 	assert_eq!(stands(&list(&world, &owner, &app).await), wanted);
+}
+
+fn everywhere() -> ListAvailableActions {
+	ListAvailableActions {
+		filter: ActionFilter::All,
+		latitude: None,
+		longitude: None,
+	}
+}
+
+/// The ids of what `person` finds under Do. Nearby and both maps have to offer
+/// the same.
+async fn offered(world: &World, person: &Person) -> BTreeSet<String> {
+	let nearby = ListAvailableActions {
+		filter: ActionFilter::Nearby,
+		latitude: Some(PIN.0),
+		longitude: Some(PIN.1),
+	};
+	let mut found = Vec::new();
+	for list in [everywhere(), nearby] {
+		let map = ListActionMap {
+			filter: list.filter.clone(),
+			latitude: list.latitude,
+			longitude: list.longitude,
+		};
+		let cards = world.call(&person.identity, list).await.unwrap();
+		let pins = world.call(&person.identity, map).await.unwrap();
+		found.push(cards.into_iter().map(|card| card.id).collect());
+		found.push(pins.into_iter().map(|pin| pin.action_id).collect());
+	}
+	let offered: BTreeSet<_> = found.pop().unwrap();
+	assert!(found.iter().all(|other| *other == offered), "{found:?}");
+	offered
+}
+
+#[tokio::test]
+async fn nobody_is_sent_to_an_action_that_its_app_cannot_confirm() {
+	use ConfirmationMode::{Pull, Push};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "club").await;
+	let other = register(&world, &owner, "track").await;
+	let mut actions = Vec::new();
+	for (title, confirms) in [
+		("Photo", None),
+		("Push", Some((&app, Push))),
+		("Pull", Some((&app, Pull))),
+		("Run", Some((&other, Push))),
+	] {
+		let id = save(&world, &owner, title, confirms).await;
+		publish(&world, &owner, &id).await;
+		actions.push((title, id));
+	}
+	// The list offers what its page says is open, and nothing else.
+	let finds = async |wanted: &[&str]| {
+		let offered = offered(&world, &walker).await;
+		for (title, id) in &actions {
+			let page = GetAction {
+				action_id: id.clone(),
+			};
+			let page = world.call(&walker.identity, page).await.unwrap();
+			let open = page.availability == Some(ActionAvailability::Open);
+			assert_eq!(open, wanted.contains(title), "{title}");
+			assert_eq!(offered.contains(id), open, "{title}");
+		}
+	};
+	finds(&["Photo", "Push", "Pull", "Run"]).await;
+	// Verily only calls the App for a pull. A push comes from the App itself.
+	let without_address = UpdateApp {
+		app_id: app.app.id.clone(),
+		name: app.app.name.clone(),
+		webhook_url: None,
+		active: true,
+	};
+	world.call(&owner.identity, without_address).await.unwrap();
+	finds(&["Photo", "Push", "Run"]).await;
+	revoke(&world, &owner, &app).await;
+	finds(&["Photo", "Run"]).await;
+	hold(&world, &walker, "app", &other.app.id).await;
+	finds(&["Photo"]).await;
+}
+
+/// Posts an action like `action` at `created_at`.
+async fn repost(world: &World, action: &ActionRow, title: String, created_at: DateTime<Utc>) {
+	let copy = NewActionRow {
+		creator_id: action.creator_id,
+		action_key: title.to_lowercase().replace(' ', "-"),
+		revision: 1,
+		status: "active".into(),
+		title,
+		description: action.description.clone(),
+		recurrence: action.recurrence.clone(),
+		time_zone: action.time_zone.clone(),
+		max_verified_completions: None,
+		verified_completions: 0,
+		opens_at: None,
+		closes_at: None,
+		published_at: None,
+		creator_display_name: action.creator_display_name.clone(),
+		requirements_json: action.requirements_json.clone(),
+		created_at,
+		updated_at: created_at,
+	};
+	let sys = world.db.system("fill the catalogue for a test");
+	copy.insert(&sys).await.unwrap();
+}
+
+/// A draft with this proof, for [`repost`].
+async fn pattern(
+	world: &World,
+	owner: &Person,
+	app: Option<(&VerilyAppCreated, ConfirmationMode)>,
+) -> ActionRow {
+	let id = save(world, owner, "Pattern", app).await;
+	let sys = world.db.system("read an action for a test");
+	let row = ActionRow::get(&sys, Id::from_uuid(id.parse().unwrap()));
+	row.await.unwrap()
+}
+
+#[tokio::test]
+async fn what_an_app_keeps_out_makes_room_for_the_next_actions() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "club").await;
+	let photo = pattern(&world, &owner, None).await;
+	let walk = pattern(&world, &owner, Some((&app, ConfirmationMode::Push))).await;
+	revoke(&world, &owner, &app).await;
+	let now = Utc::now();
+	for number in 0..100 {
+		let like = if number % 3 == 0 { &walk } else { &photo };
+		let title = format!("Action {number}");
+		repost(&world, like, title, now - Duration::minutes(number)).await;
+	}
+	// The newest fifty that people can start, in the order they always had.
+	let cards = world.call(&owner.identity, everywhere()).await.unwrap();
+	let titles: Vec<_> = cards.into_iter().map(|card| card.title).collect();
+	let newest: Vec<_> = (0..100)
+		.filter(|number| number % 3 != 0)
+		.take(CATALOGUE_PAGE)
+		.map(|number| format!("Action {number}"))
+		.collect();
+	assert_eq!(titles, newest);
+}
+
+/// Without an answer about the App, nobody may be sent there. Nobody asks about
+/// an App whose action comes after a full page.
+#[tokio::test]
+async fn only_apps_that_can_still_be_on_the_page_are_read() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "club").await;
+	let photo = pattern(&world, &owner, None).await;
+	let walk = pattern(&world, &owner, Some((&app, ConfirmationMode::Push))).await;
+	let now = Utc::now();
+	repost(&world, &walk, "Walk".into(), now - Duration::hours(2)).await;
+	for number in 1..=49 {
+		repost(&world, &photo, format!("Photo {number}"), now).await;
+	}
+	let sys = world.db.system("break the Apps table in a test");
+	let broken = "ALTER TABLE verily_apps RENAME TO broken_apps";
+	sys.execute(Statement::new(broken, Vec::new()))
+		.await
+		.unwrap();
+
+	let failed = world.call(&owner.identity, everywhere()).await;
+	assert!(matches!(failed, Err(rpc::Error::Server(_))), "{failed:?}");
+	repost(&world, &photo, "Photo 50".into(), now - Duration::hours(1)).await;
+	let cards = world.call(&owner.identity, everywhere()).await.unwrap();
+	assert_eq!(cards.len(), CATALOGUE_PAGE);
+	assert!(cards.iter().all(|card| card.title.starts_with("Photo")));
 }
 
 #[tokio::test]

@@ -19,7 +19,6 @@ use sha2::Digest;
 use sha2::Sha256;
 use unicode_properties::GeneralCategoryGroup as Group;
 use unicode_properties::UnicodeGeneralCategory;
-use verily_api::ActionAvailability;
 use verily_api::AppLinkRedirect;
 use verily_api::AppLinkView;
 use verily_api::ConfirmationMode;
@@ -38,7 +37,7 @@ use verily_shared::AppVerificationMode;
 use verily_verification::asn1::hex_lower;
 
 use super::backend;
-use super::catalogue::availability;
+use super::catalogue::standings;
 use super::db;
 use super::external::requirement;
 use super::me;
@@ -561,26 +560,17 @@ pub async fn list_app_actions(
 			break;
 		}
 	}
-	let ids = bound.iter().map(|(action, _)| action.id.to_string());
-	let held = held_targets(cx.db(), "action", ids).await.map_err(db)?;
-	let now = Utc::now();
+	let actions = bound.iter().map(|(action, _)| action);
+	let standings = standings(cx.db(), actions, Utc::now()).await?;
 	Ok(bound
 		.into_iter()
-		.map(|(action, mode)| {
-			let id = action.id.to_string();
-			let availability = if held.contains(&id) {
-				ActionAvailability::Held
-			} else {
-				availability(&action, now)
-			};
-			VerilyAppAction {
-				id,
-				action_key: action.action_key,
-				title: action.title,
-				availability,
-				opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
-				mode,
-			}
+		.map(|(action, mode)| VerilyAppAction {
+			id: action.id.to_string(),
+			action_key: action.action_key,
+			title: action.title,
+			availability: standings[&action.id],
+			opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
+			mode,
 		})
 		.collect())
 }
