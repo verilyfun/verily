@@ -70,6 +70,11 @@ this a frozen release cut.
 - **A second pull request**, "sync", brings the version, the build number and the
   changelog back to `main`. Merge it like any other. The next release works
   without it too, but `main` shows the old version until then.
+- **Update monochange before the second release**, better before the first.
+  Version 0.27.1 leaves the build number behind: the checks refuse its sync pull
+  request, and the next release repeats the number and is refused too. Set
+  `MONOCHANGE_VERSION` in the graduate workflow to the first version with
+  [this fix](https://github.com/monochange/monochange/pull/1053).
 - **The monochange app writes** the commits of both pull requests. They are signed
   by GitHub as `monochange[bot]`, the one exception to the rule that Ifiok alone
   authors commits.

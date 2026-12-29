@@ -126,6 +126,46 @@ cut
 printf 'Other notes\n' >>CHANGELOG.md
 refuses "$(commit_all 'again')" "v1.0.1 already has the build number 5" "a second release with the same build number"
 
+# --- Which commit is released --------------------------------------------
+# Runs the workflow's own step, with a GitHub that knows only STAGED.
+awk '/name: Find the commit that staging ran/ { step = 1 }
+	step && /^      - name: Write the notes/ { exit }
+	body { sub(/^          /, ""); print }
+	step && /^        run: \|/ { body = 1 }' "$ROOT/.github/workflows/graduate.yml" >"$TMP/find.sh"
+grep -Fq 'git rev-list --first-parent' "$TMP/find.sh" || fail "graduate.yml lost the step that finds the commit"
+mkdir "$TMP/bin"
+cat >"$TMP/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+sha="${2#repos/verilyfun/verily/commits/}"
+sha="${sha%%/*}"
+[ "$sha" != "${UNREACHABLE:-}" ] || { echo "gh: HTTP 502" >&2; exit 1; }
+[ "$sha" != "${STAGED:-}" ] || echo success
+EOF
+chmod +x "$TMP/bin/gh"
+find_commit() {
+	git checkout --quiet --force --detach "$MAIN"
+	PATH="$TMP/bin:$PATH" GITHUB_REPOSITORY=verilyfun/verily GITHUB_STEP_SUMMARY=/dev/null COMMIT="$1" \
+		bash -eo pipefail "$TMP/find.sh" 2>&1
+}
+finds() {
+	local output
+	output="$(find_commit "$1")" || fail "$3 is refused: $output"
+	[ "$(git rev-parse HEAD)" = "$2" ] || fail "$3 releases another commit: $output"
+}
+finds_none() {
+	local output
+	! output="$(find_commit "$1")" || fail "$3 is released"
+	grep -Fq -- "$2" <<<"$output" || fail "$3 is refused for another reason: $output"
+}
+STAGED="$MAIN" finds "" "$MAIN" "the newest commit, which staging ran"
+STAGED="$BASE" finds "" "$BASE" "the newest commit that staging ran"
+STAGED="$BASE" finds "$BASE" "$BASE" "a commit asked for"
+STAGED="$BASE" finds_none "$MAIN" "staging never ran" "a commit that staging didn't run"
+STAGED="$CUT" finds_none "$CUT" "is not a commit of main" "a commit beside main"
+finds_none "" "none of the last 50" "a commit when staging ran none"
+STAGED="$BASE" UNREACHABLE="$MAIN" finds_none "" "didn't say whether staging ran $MAIN" "an older commit while GitHub fails"
+STAGED="$BASE" UNREACHABLE="$BASE" finds_none "$BASE" "didn't say whether staging ran" "a commit asked for while GitHub fails"
+
 # --- The notes of a release ----------------------------------------------
 REPO="$TMP/notes"
 git init --quiet --initial-branch=main "$REPO"
