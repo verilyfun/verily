@@ -36,7 +36,8 @@ default-members = ["."]
 exclude = ["programs"]
 
 [workspace.package]
-version = "0.1.0"
+# No version here: a release sets the version of the root package alone, and a
+# crate that inherited one would leave Cargo.lock out of date.
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.95.0"
