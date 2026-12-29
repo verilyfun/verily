@@ -699,9 +699,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			// Something else may be stored by now than what the form was based on. So
 			// nothing counts as saved until an answer or a read says what is, not even
 			// the words from before when somebody types them again. A save that changed
-			// nothing leaves no doubt about the words.
-			let in_doubt = code == "revisionConflict" || unanswered.is_lost();
-			if in_doubt && !is_shown && !saved_form.matches(&args.variables.draft) {
+			// nothing leaves no doubt about the words. What got lost can be the save
+			// before this one, which goes out first.
+			let sent = match code {
+				"revisionConflict" => Some(args.variables.draft.clone()),
+				_ => unanswered.lost(),
+			};
+			if !is_shown && sent.is_some_and(|sent| !saved_form.matches(&sent)) {
 				saved_form.set(None);
 			}
 			match code {

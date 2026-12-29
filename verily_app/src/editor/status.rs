@@ -126,10 +126,10 @@ impl Unanswered {
 		Self(remember(&format!("{key}.unanswered"), || None))
 	}
 
-	/// Whether the last save ended without an answer, and nothing that was read has
-	/// said yet what became of it.
-	pub fn is_lost(self) -> bool {
-		self.0.get_untracked().is_some()
+	/// What was sent, once that ended without an answer and as long as nothing that
+	/// was read says what became of it.
+	pub fn lost(self) -> Option<DraftInput> {
+		self.0.get_untracked().map(|sent| sent.draft)
 	}
 
 	/// What was sent first, once the app has found the draft it made. No answer is
@@ -1328,6 +1328,32 @@ pub(super) mod tests {
 		assert_eq!(saves(), [edit(FILM, 1), edit(PHOTO, 2)]);
 		screen.publish();
 		assert_eq!(sent::<PublishAction>().revision, 3);
+	}
+
+	/// Both times the draft went out as it was already stored. What was typed in
+	/// between never left the form.
+	#[test]
+	fn what_was_there_before_is_still_saved_when_only_that_was_sent() {
+		let l10n = L10n::new(&[]);
+		for draft in [action(DraftStatus::Draft), payable()] {
+			let rewarded = !draft.reward_amount.is_empty();
+			let before = saves().len();
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			lose_the_answer(&mut screen);
+			screen.type_title(FILM);
+			lose_the_answer(&mut screen);
+			assert_eq!(saves()[before..], [edit(PHOTO, 1), edit(PHOTO, 1)]);
+			screen.type_title(PHOTO);
+			if rewarded {
+				screen.press(l10n.hub_fund());
+				let (_, revision, _) = FUNDING.take().expect("a wallet to open");
+				assert_eq!(revision, 1);
+			} else {
+				screen.press(PUBLISH);
+				assert_eq!(screen.shows(CONFIRM), 1);
+			}
+		}
 	}
 
 	/// Funding fixes the draft that's stored, whatever the page shows.
