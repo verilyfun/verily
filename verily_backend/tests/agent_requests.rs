@@ -683,6 +683,13 @@ async fn the_phone_reads_which_app_confirms_the_proof() {
 	let refusal = world.refusal(&bob, "propose_new_action", arguments).await;
 	assert!(refusal.contains("isn't one of this person's"), "{refusal}");
 	assert!(!refusal.contains("StepClub"));
+
+	// Her own can, but it has no address where Verily could ask it.
+	draft["proof_rules"][0]["check"]["mode"] = json!("pull");
+	let arguments = json!({"draft":draft, "publish":false});
+	let refusal = world.refusal(&ada, "propose_new_action", arguments).await;
+	assert!(refusal.contains("can't confirm this action"), "{refusal}");
+	assert!(refusal.contains("under Your Apps"), "{refusal}");
 }
 
 #[tokio::test]

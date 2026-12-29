@@ -215,7 +215,7 @@ impl From<rpc::Error> for Failure {
 			"accountClosed" | "accountUnavailable" => StatusCode::UNAUTHORIZED.into(),
 			"appUnavailable" => unprocessable(
 				"app_unavailable",
-				"This app can't confirm the action as it is. Pull verification needs an https webhook URL and a webhook secret: add them in the Verily app, or use push. An app whose name has a line break or an invisible character in it needs another name.",
+				"This app can't confirm the action as it is. Pull verification needs an https webhook URL and a webhook secret: add them in the Verily app, or use push while the action is a draft. An app whose name has a character that isn't allowed needs another name.",
 			),
 			"rewardNotFunded" => unprocessable(
 				"reward_not_funded",
