@@ -2,6 +2,7 @@
 
 use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -346,6 +347,8 @@ fn controls(
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
+	// Every button keeps it, and each address has one.
+	let app = &Arc::new(app.clone());
 	let revoked = FocusRequest::new();
 	if !app.active {
 		return View()
@@ -422,7 +425,7 @@ impl ChangeButton {
 	/// this one's is answered.
 	fn show(
 		self,
-		app: &VerilyAppRow,
+		app: &Arc<VerilyAppRow>,
 		panel: RwSignal<Panel>,
 		submit: impl Fn(Change) + Send + Sync + 'static,
 		press: impl Fn() + Send + Sync + 'static,
@@ -439,7 +442,7 @@ impl ChangeButton {
 			chrome::Waiting(l10n.saving(), self.primary)
 		} else {
 			let off = self.disabled || now.busy(app);
-			let app = app.clone();
+			let app = Arc::clone(app);
 			let press = move || {
 				// Another press can come before the page shows the first.
 				if panel.get_untracked().busy(&app) {
@@ -596,7 +599,7 @@ fn confirmation(
 }
 
 fn webhook(
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
@@ -711,7 +714,7 @@ fn secret_state(app: &VerilyAppRow) -> Option<SigningSecretState> {
 
 /// Which secret signs the App's calls, and the button for the next one.
 fn secret(
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
@@ -774,7 +777,7 @@ fn secret(
 }
 
 fn keys(
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
@@ -830,7 +833,7 @@ fn keys(
 /// that revokes it.
 fn key_entry(
 	key: &VerilyAppKey,
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Send + Sync + 'static,
 ) -> Element {
@@ -891,7 +894,7 @@ fn key_last_use(key: &VerilyAppKey, l10n: L10n) -> Option<String> {
 }
 
 fn redirects(
-	app: &VerilyAppRow,
+	app: &Arc<VerilyAppRow>,
 	panel: RwSignal<Panel>,
 	redirect: RwSignal<String>,
 	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
@@ -1491,7 +1494,6 @@ fn moment(unix: i64, l10n: L10n) -> Option<String> {
 #[cfg(test)]
 mod tests {
 	use std::cell::RefCell;
-	use std::sync::Arc;
 	use std::sync::Mutex;
 
 	use leptoskit::native::NativeKind;
