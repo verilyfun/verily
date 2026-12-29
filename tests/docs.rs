@@ -1829,6 +1829,60 @@ fn a_release_cut_ships_the_commit_it_froze() {
 	);
 }
 
+/// The git commands of a workflow or script that name a remote branch the short
+/// way. What `die`, `fail` and `echo` print doesn't count.
+fn short_remote_refs(text: &str) -> Vec<&str> {
+	text.lines()
+		.filter(|line| !line.trim_start().starts_with('#'))
+		.filter(|line| {
+			let command = ["die \"", "fail \"", "echo \""]
+				.iter()
+				.filter_map(|message| line.find(message))
+				.min()
+				.map_or(*line, |end| &line[..end]);
+			command.contains("git ")
+				&& command
+					.match_indices("origin/")
+					.any(|(at, _)| !command[..at].ends_with("refs/remotes/"))
+		})
+		.collect()
+}
+
+#[test]
+fn a_tag_cannot_stand_in_for_main() {
+	assert_eq!(
+		short_remote_refs(
+			"# git show origin/main:a\ngit show refs/remotes/origin/main:a || die \"not on origin/main\"\n"
+		),
+		Vec::<&str>::new()
+	);
+	assert_eq!(
+		short_remote_refs("git show \"origin/$BRANCH:a\" || fail \"no a\"\n").len(),
+		1
+	);
+
+	let root = repo_root();
+	let tracked = Command::new("git")
+		.args(["ls-files", "--", ".github", "tool"])
+		.current_dir(&root)
+		.output()
+		.expect("failed to list the workflows and tools");
+	assert!(tracked.status.success(), "git ls-files failed");
+	let mut read = 0;
+	for path in String::from_utf8_lossy(&tracked.stdout).lines() {
+		let Ok(text) = fs::read_to_string(root.join(path)) else {
+			continue;
+		};
+		read += 1;
+		assert_eq!(
+			short_remote_refs(&text),
+			Vec::<&str>::new(),
+			"{path}: git takes a tag named origin/main before the branch, so write refs/remotes/origin/main"
+		);
+	}
+	assert!(read > 10, "the workflows and tools were not read");
+}
+
 #[test]
 fn graduating_releases_only_what_main_and_staging_have_seen() {
 	let root = repo_root();
@@ -1841,9 +1895,9 @@ fn graduating_releases_only_what_main_and_staging_have_seen() {
 
 	for guard in [
 		"github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
-		"git merge-base --is-ancestor \"$commit\" origin/main",
+		"git merge-base --is-ancestor \"$commit\" refs/remotes/origin/main",
 		"select(.context == \"staging\")",
-		"git show origin/main:tool/release_source.sh",
+		"git show refs/remotes/origin/main:tool/release_source.sh",
 		"needs: check",
 		"step publish-release --from-ref HEAD --draft",
 		"cancel-in-progress: false\n      queue: max\n",

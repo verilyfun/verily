@@ -82,7 +82,7 @@ if [ "$expect_head" = true ]; then
 		fail "checkout $(git rev-parse HEAD) is not the verified release commit $commit."
 fi
 
-git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null || fail "origin/main was not fetched."
+git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null || fail "origin/main was not fetched."
 # The commit on main whose code this release ships: the release commit itself,
 # or the one a release cut froze.
 source_of() { bash "$(dirname "${BASH_SOURCE[0]}")/release_source.sh" "$@"; }
@@ -280,7 +280,7 @@ if [ "$dedupe" = true ]; then
 	while read -r run_id run_sha; do
 		[ -n "$run_id" ] || continue
 		# A tag can also be named main; its workflow is not main's.
-		git merge-base --is-ancestor "$run_sha" origin/main 2>/dev/null || continue
+		git merge-base --is-ancestor "$run_sha" refs/remotes/origin/main 2>/dev/null || continue
 		jobs="$(
 			gh api --paginate --method GET "repos/$repository/actions/runs/$run_id/jobs" \
 				-f filter=all -f per_page=100
