@@ -1058,14 +1058,23 @@ pub(super) mod tests {
 	/// The form can be edited again once a read has closed the question.
 	#[test]
 	fn a_late_answer_leaves_the_focus_to_somebody_who_is_typing() {
-		for answer in [
-			Err(FnError::Invalid("invalidProofRule".into())),
-			Err(FnError::Server("down".into())),
-			Ok(PublishOutcome {
-				published: false,
-				rewarded: true,
-				funded: false,
-			}),
+		let unfunded = PublishOutcome {
+			published: false,
+			rewarded: true,
+			funded: false,
+		};
+		for (answer, typed) in [
+			(
+				Err(FnError::Invalid("invalidProofRule".into())),
+				"Film the river",
+			),
+			(Err(FnError::Server("down".into())), "Film the river"),
+			(Ok(unfunded), "Film the river"),
+			// It wouldn't be stored, but it's typed.
+			(
+				Err(FnError::Invalid("invalidProofRule".into())),
+				"Photograph the river at noon ",
+			),
 		] {
 			let mut screen = Screen::editing(action(DraftStatus::Draft));
 			screen.settle();
@@ -1074,12 +1083,12 @@ pub(super) mod tests {
 			screen.press("Publish now");
 			screen.later(elsewhere(DraftStatus::Draft));
 			assert_eq!(screen.shows(NEWER), 1);
-			screen.type_title("Film the river");
+			screen.type_title(typed);
 			let typing = screen.focus();
 			screen.settle();
-			assert_eq!(screen.shows(NEWER), 0, "{answer:?}");
-			assert_eq!(screen.focus(), typing, "{answer:?}");
-			assert_eq!(screen.title(), "Film the river");
+			assert_eq!(screen.shows(NEWER), 0, "{answer:?} {typed}");
+			assert_eq!(screen.focus(), typing, "{answer:?} {typed}");
+			assert_eq!(screen.title(), typed);
 		}
 	}
 

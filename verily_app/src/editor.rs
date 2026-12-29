@@ -175,10 +175,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		button: FocusRequest::new(),
 	})
 	.get();
-	// Whether the focus is on a button that can still go: an answer that's on its
-	// way takes it, or the read after a failure, which can say that it went through
-	// after all.
-	let at_button = remember(&format!("{key}.at_button"), || false);
+	// What the form held when the focus went to a button that can still go: an answer
+	// that's on its way takes it, or the read after a failure, which can say that it
+	// went through after all. Once the form holds something else, somebody is typing.
+	let at_button = remember(&format!("{key}.at_button"), || None);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let reread = remember(&format!("{key}.reread"), || None::<i64>);
@@ -187,7 +187,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	remember_keyed(&key, || {
 		notice.set(String::new());
 		proofs.settle();
-		at_button.set(false);
+		at_button.set(None);
 	});
 	// What a template or an AI draft answers, up there where it was asked for. A
 	// draft can take its time, so that waits for a later visit.
@@ -355,9 +355,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		synced.set(answered);
 		let shown = revision.get();
 		let is_old = loaded.revision < shown;
-		let was_at_button = at_button.get();
+		let was_at_button = at_button.get().is_some();
 		let on_its_way = status::is_publishing(&key);
-		at_button.set(was_at_button && (is_old || on_its_way));
+		if !is_old && !on_its_way {
+			at_button.set(None);
+		}
 		// A save on its way changes what's stored, not what was typed since.
 		let unsaved = shown.is_some()
 			&& status.get().is_draft()
@@ -411,11 +413,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			confirming.set(false);
 			if (asked || was_at_button) && status.get() != loaded.status {
 				steps_focus.news.request();
-				at_button.set(false);
 			} else if asked {
 				steps_focus.button.request();
-				at_button.set(on_its_way);
 			}
+			let stays_at_button = (asked || was_at_button) && status.get() == loaded.status;
 			status.set(loaded.status);
 			title.set(loaded.title);
 			summary.set(loaded.summary);
@@ -438,6 +439,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			motion.set(loaded.motion);
 			proofs.load(loaded.proofs);
 			saved_form.set(compose(false).ok());
+			at_button.set((stays_at_button && on_its_way).then(|| compose(false)));
 			problems.show(Vec::new());
 			started.set(String::new());
 		}
@@ -689,10 +691,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// question before that. Its creator may be typing by now, and then the focus
 	// stays where it is.
 	let moves_focus = move || {
-		let asked = close_question();
-		let was_at_button = at_button.get();
-		at_button.set(false);
-		asked || was_at_button && (!can_change() || is_saved())
+		let form = at_button.get();
+		at_button.set(None);
+		close_question() || form.is_some_and(|form| form == compose(false))
+	};
+	let go_to_button = move || {
+		steps_focus.button.request();
+		at_button.set(Some(compose(false)));
 	};
 	let cancel = move || {
 		if close_question() {
@@ -710,8 +715,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
 				show_error(&args.error, sent.as_ref());
 				if moves && !problems.focus() {
-					steps_focus.button.request();
-					at_button.set(true);
+					go_to_button();
 				}
 				status::refresh(&args.client);
 			})
@@ -791,8 +795,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					return;
 				}
 				if moves_focus() {
-					steps_focus.button.request();
-					at_button.set(true);
+					go_to_button();
 				}
 				show_error(&args.error, None);
 				status::refresh(&args.client);
@@ -815,12 +818,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	);
 	// Asked again at every press: two can come before the page redraws.
 	let publishing = move || publish.is_pending() || pause.is_pending();
-	let set_paused = move |paused| {
+	let set_paused = move |paused: bool| {
 		if !publishing()
 			&& let Some(action_id) = saved_id.get()
 		{
 			// Pause itself was pressed. Publish asks first.
-			at_button.set(paused);
+			at_button.set(paused.then(|| compose(false)));
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
