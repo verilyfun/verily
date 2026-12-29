@@ -51,6 +51,7 @@ use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKey;
 use crate::model::VerilyAppRow;
 use crate::ops::AddAppRedirectUri;
+use crate::ops::AppProofStatus;
 use crate::ops::GetAction;
 use crate::ops::ListActionMap;
 use crate::ops::ListAppActions;
@@ -59,6 +60,7 @@ use crate::ops::ListAppDeliveries;
 use crate::ops::ListAvailableActions;
 use crate::ops::ListMyActions;
 use crate::ops::ListMyApps;
+use crate::ops::ListMyAttempts;
 use crate::ops::RemoveAppRedirectUri;
 use crate::ops::RevokeAppKey;
 use crate::ops::RotateAppKey;
@@ -345,14 +347,16 @@ where
 }
 
 /// Reads the creator's Apps again, which is what the answer waits for. Whether
-/// people can start an action depends on its App, so every page that offers one or
-/// says where it stands is read again, too.
+/// people can start an action, or go on with one, depends on its App. So every page
+/// that offers one, says where it stands or waits for the App is read again, too.
 fn refresh(client: &QueryClient) -> Refetches {
 	drop(client.invalidate_scope(&query_scope::<ListAppActions>()));
 	drop(client.invalidate_scope(&query_scope::<ListMyActions>()));
 	drop(client.invalidate_scope(&query_scope::<GetAction>()));
 	drop(client.invalidate_scope(&query_scope::<ListAvailableActions>()));
 	drop(client.invalidate_scope(&query_scope::<ListActionMap>()));
+	drop(client.invalidate_scope(&query_scope::<ListMyAttempts>()));
+	drop(client.invalidate_scope(&query_scope::<AppProofStatus>()));
 	client.invalidate_scope(&query_scope::<ListMyApps>())
 }
 
@@ -2641,9 +2645,9 @@ mod tests {
 		// What a page reads by itself may be from before the App was revoked.
 		page.press("Revoke this App");
 		assert_eq!(page.shows("Live"), 1);
-		assert_eq!(outdated(&page.client), [false; 5]);
+		assert_eq!(outdated(&page.client), [false; 7]);
 		page.press("Revoke");
-		assert_eq!(outdated(&page.client), [true; 5]);
+		assert_eq!(outdated(&page.client), [true; 7]);
 	}
 
 	fn everything() -> (ListAvailableActions, ListActionMap) {
@@ -2667,8 +2671,15 @@ mod tests {
 		}
 	}
 
-	/// Every page that offers an action of the App, or says where it stands, was
-	/// open before.
+	fn proof() -> AppProofStatus {
+		AppProofStatus {
+			attempt_id: "walking".into(),
+			requirement_id: "confirmed".into(),
+		}
+	}
+
+	/// Every page that offers an action of the App, says where it stands or waits
+	/// for the App was open before.
 	fn know_actions(client: &QueryClient) {
 		let live = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
 		list_actions(client, vec![live]);
@@ -2685,10 +2696,16 @@ mod tests {
 			Vec::new(),
 		);
 		client.set_query_data(&query_scope::<ListActionMap>(), map.into(), Vec::new());
+		client.set_query_data(
+			&query_scope::<ListMyAttempts>(),
+			ListMyAttempts {}.into(),
+			Vec::new(),
+		);
+		client.set_query_data(&query_scope::<AppProofStatus>(), proof().into(), None);
 	}
 
 	/// Which of those are read again when somebody comes back to them.
-	fn outdated(client: &QueryClient) -> [bool; 5] {
+	fn outdated(client: &QueryClient) -> [bool; 7] {
 		fn is<M>(client: &QueryClient, op: M) -> bool
 		where
 			M: Operation,
@@ -2705,6 +2722,8 @@ mod tests {
 			is(client, walk()),
 			is(client, list),
 			is(client, map),
+			is(client, ListMyAttempts {}),
+			is(client, proof()),
 		]
 	}
 
@@ -3186,7 +3205,7 @@ mod tests {
 			assert!(says(&ui, AriaRole::Alert, text), "{:?}", lines(&ui));
 			let apps = client.get_query_state(&query_scope::<ListMyApps>(), &ListMyApps {}.into());
 			assert_eq!(apps.unwrap().meta.is_invalidated, again, "{code}");
-			assert_eq!(outdated(&client), [again; 5], "{code}");
+			assert_eq!(outdated(&client), [again; 7], "{code}");
 		}
 	}
 
