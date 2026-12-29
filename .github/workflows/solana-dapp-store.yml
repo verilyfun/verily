@@ -1,0 +1,275 @@
+name: solana-dapp-store
+run-name: solana-dapp-store ${{ github.event.workflow_run.head_sha || github.sha }}
+
+# Submits a new native Android release to the Solana dApp Store. Disabled until
+# tool/store/solana/listing.json on main says the first listing exists. A manual
+# run only prints the plan. See docs/solana-dapp-store.md.
+#
+# Run history is the submission ledger: keep the run name, the "Submit release
+# to Solana dApp Store" job name and the "Submit to Solana dApp Store" step
+# name, which route.sh reads, and never delete this workflow's runs.
+on:
+  workflow_run:
+    workflows: [release, store-release-published]
+    types: [completed]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: solana-dapp-store
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan the dApp Store release
+    if: >-
+      github.repository == 'verilyfun/verily' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == 'verilyfun/verily' &&
+        ((github.event.workflow_run.path == '.github/workflows/release.yml' &&
+          github.event.workflow_run.event == 'push') ||
+         (github.event.workflow_run.path == '.github/workflows/store-release-published.yml' &&
+          github.event.workflow_run.event == 'release'))))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      sha: ${{ steps.plan.outputs.sha }}
+      version: ${{ steps.plan.outputs.version }}
+      build_number: ${{ steps.plan.outputs.build_number }}
+      baseline: ${{ steps.plan.outputs.baseline }}
+      package: ${{ steps.plan.outputs.package }}
+      certificate_sha256: ${{ steps.plan.outputs.certificate_sha256 }}
+      app_mint: ${{ steps.plan.outputs.app_mint }}
+      publisher: ${{ steps.plan.outputs.publisher }}
+    steps:
+      # Trusted main decides. The release commit is only read as git data.
+      - name: Checkout trusted main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install pinned taplo
+        shell: bash
+        run: bash tool/store/solana/install-taplo.sh "$RUNNER_TEMP/taplo"
+
+      - name: Route the release
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CANDIDATE: ${{ github.event.workflow_run.head_sha || github.sha }}
+          TAG_HINT: ${{ github.event.workflow_run.path == '.github/workflows/release.yml' && github.event.workflow_run.head_branch || '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(plan --candidate "$CANDIDATE" --tag-hint "$TAG_HINT")
+          if [[ $EVENT_NAME != workflow_run ]]; then args+=(--dry-run); fi
+          bash tool/store/solana/route.sh "${args[@]}"
+
+  build-apk:
+    name: Build and verify signed dApp Store APK
+    needs: plan
+    if: github.event_name == 'workflow_run' && needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment:
+      name: solana-dapp-apk
+    permissions:
+      contents: read
+    outputs:
+      apk_sha256: ${{ steps.build.outputs.apk_sha256 }}
+    env:
+      EXPECTED_SHA: ${{ needs.plan.outputs.sha }}
+      EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+      BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}
+      DAPP_PACKAGE: ${{ needs.plan.outputs.package }}
+      DAPP_CERTIFICATE_SHA256: ${{ needs.plan.outputs.certificate_sha256 }}
+    steps:
+      - name: Checkout the verified release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and Android targets
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned
+        with:
+          toolchain: nightly-2026-10-21
+          targets: wasm32-unknown-unknown,aarch64-linux-android
+
+      - name: Install pinned Android release tools
+        shell: bash
+        run: bash tool/store/android/install-tools.sh
+
+      # This environment's token reads only verily's android-dapp-apk item.
+      - name: Build and verify the signed APK
+        id: build
+        shell: bash
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ]; then
+            echo "::error::solana-dapp-apk environment must provide OP_SERVICE_ACCOUNT_TOKEN"
+            exit 1
+          fi
+          monosecret --file tool/store/solana/monosecret.toml \
+            --reason "Verily dApp Store APK $EXPECTED_VERSION build $BUILD_NUMBER from main commit $EXPECTED_SHA" \
+            run --profile dapp_apk \
+            --include DAPP_KEYSTORE_BASE64 \
+            --include DAPP_KEYSTORE_PASSWORD \
+            --include DAPP_KEY_ALIAS \
+            --include DAPP_KEY_PASSWORD \
+            -- bash tool/store/solana/release.sh build \
+              --sha "$EXPECTED_SHA" \
+              --version "$EXPECTED_VERSION" \
+              --build-number "$BUILD_NUMBER"
+
+      - name: Retain the verified APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verily-dapp-apk-${{ needs.plan.outputs.sha }}
+          path: .leptoskit/dapp-apk/verily.apk
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: false
+          compression-level: 0
+          include-hidden-files: true
+
+  submit:
+    name: Submit release to Solana dApp Store
+    needs: [plan, build-apk]
+    if: github.event_name == 'workflow_run' && needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment:
+      name: solana-dapp-store
+    permissions:
+      contents: read
+      actions: read
+    env:
+      EXPECTED_SHA: ${{ needs.plan.outputs.sha }}
+      EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+      BUILD_NUMBER: ${{ needs.plan.outputs.build_number }}
+      APK_SHA256: ${{ needs.build-apk.outputs.apk_sha256 }}
+      BASELINE: ${{ needs.plan.outputs.baseline }}
+      DAPP_PACKAGE: ${{ needs.plan.outputs.package }}
+      DAPP_CERTIFICATE_SHA256: ${{ needs.plan.outputs.certificate_sha256 }}
+      DAPP_APP_MINT: ${{ needs.plan.outputs.app_mint }}
+      DAPP_PUBLISHER: ${{ needs.plan.outputs.publisher }}
+    steps:
+      # Current main, so a reviewed ledger correction applies to a re-run.
+      - name: Checkout trusted main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install pinned taplo
+        shell: bash
+        run: bash tool/store/solana/install-taplo.sh "$RUNNER_TEMP/taplo"
+
+      - name: Install pinned Rust toolchain and Android targets
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned
+        with:
+          toolchain: nightly-2026-10-21
+          targets: wasm32-unknown-unknown,aarch64-linux-android
+
+      - name: Install pinned Android release tools
+        shell: bash
+        run: bash tool/store/android/install-tools.sh
+
+      # solana_kit_dapp_publisher_cli 0.1.5 from merged main: a local
+      # --apk-file of up to 256 MiB.
+      - name: Install the pinned publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.1 --profile minimal
+          cargo +1.99.1 install --git https://github.com/pina-rs/solana_kit \
+            --rev d96d82f28a328bc8f2689a87f8bd0a57297608d6 --locked \
+            --root "$RUNNER_TEMP/publisher" solana_kit_dapp_publisher_cli
+          publisher="$RUNNER_TEMP/publisher/bin/solana-kit-publisher"
+          test "$("$publisher" --version)" = "solana-kit-publisher 0.1.5"
+          echo "PUBLISHER_BIN=$publisher" >> "$GITHUB_ENV"
+
+      - name: Download the verified APK
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: verily-dapp-apk-${{ needs.plan.outputs.sha }}
+          path: ${{ runner.temp }}/apk
+
+      - name: Verify the APK again
+        shell: bash
+        run: |
+          bash tool/store/solana/release.sh verify --sha "$EXPECTED_SHA" --version "$EXPECTED_VERSION" \
+            --build-number "$BUILD_NUMBER" --apk "$RUNNER_TEMP/apk/verily.apk" --apk-sha256 "$APK_SHA256"
+
+      # Trusted main decides again with what the plan decided: the listing,
+      # package, baseline, certificate, mint and publisher must be unchanged,
+      # the release still a declared native one, and the ledger must allow
+      # it. Every earlier run and attempt counts; this job's own submit step
+      # has not started yet, so it does not.
+      - name: Check the submission ledger
+        id: ledger
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash tool/store/solana/route.sh authorize --candidate "$EXPECTED_SHA" \
+            --version "$EXPECTED_VERSION" --build-number "$BUILD_NUMBER" --baseline "$BASELINE" \
+            --package "$DAPP_PACKAGE" --certificate "$DAPP_CERTIFICATE_SHA256" \
+            --mint "$DAPP_APP_MINT" --publisher "$DAPP_PUBLISHER"
+
+      # This environment's token reads only the dedicated publisher vault.
+      - name: Submit to Solana dApp Store
+        if: steps.ledger.outputs.proceed == 'true'
+        shell: bash
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ]; then
+            echo "::error::solana-dapp-store environment must provide OP_SERVICE_ACCOUNT_TOKEN"
+            exit 1
+          fi
+          monosecret --file tool/store/solana/monosecret.toml \
+            --reason "Verily dApp Store submission $EXPECTED_VERSION build $BUILD_NUMBER from main commit $EXPECTED_SHA" \
+            run --profile dapp_publish \
+            --include DAPP_STORE_API_KEY \
+            --include DAPP_PUBLISHER_KEYPAIR \
+            -- bash tool/store/solana/release.sh submit \
+              --sha "$EXPECTED_SHA" \
+              --version "$EXPECTED_VERSION" \
+              --build-number "$BUILD_NUMBER" \
+              --apk "$RUNNER_TEMP/apk/verily.apk" \
+              --apk-sha256 "$APK_SHA256"
+
+      # Session, mint and signature identifiers only; the publisher writes no keys.
+      - name: Keep the publisher checkpoints
+        if: always() && steps.ledger.outputs.proceed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verily-dapp-checkpoints-${{ needs.plan.outputs.sha }}-${{ github.run_attempt }}
+          path: |
+            .leptoskit/dapp-publish/release.json
+            .leptoskit/dapp-publish/.solana-kit-publisher/checkpoint.json
+            .leptoskit/dapp-publish/.solana-kit-publisher/strict.json
+          if-no-files-found: ignore
+          retention-days: 90
+          include-hidden-files: true

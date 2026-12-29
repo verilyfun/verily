@@ -1,0 +1,10 @@
+{
+  "enabled": false,
+  "package": "fun.verily.app",
+  "shipped_sha": "",
+  "certificate_sha256": "",
+  "app_mint": "",
+  "publisher": "",
+  "ledger_from_run": 1,
+  "reconciled": []
+}
