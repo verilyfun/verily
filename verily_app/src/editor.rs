@@ -717,7 +717,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				"revisionConflict" => Some(args.variables.draft.clone()),
 				_ => unanswered.lost(),
 			};
-			if !is_shown && sent.is_some_and(|sent| !saved_form.is_stored_as(sent)) {
+			if !is_shown && sent.is_some_and(|sent| !saved_form.matches(&sent)) {
 				saved_form.set(None);
 			}
 			match code {
@@ -851,6 +851,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		let checking = funding.is_checking();
 		let mismatched = funding.is_mismatched();
 		let off = funding.is_off();
+		let still_off = funding.still_refuses_all();
 		let save_off = schedule.locked() || pin.locating();
 		let on_save = move || {
 			if save.is_pending() {
@@ -899,7 +900,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					});
 				}
 				_ if off && unfunded() => {
-					notice.set_while(l10n.editor_reward_unavailable(), unfunded);
+					let still_off = still_off.clone();
+					notice.set_while(l10n.editor_reward_unavailable(), move || {
+						unfunded() && still_off()
+					});
 				}
 				_ if ended_unfunded() => {
 					notice.set_while(l10n.editor_reward_end_passed(), ended_unfunded);

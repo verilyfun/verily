@@ -818,6 +818,9 @@ Before mainnet:
   operator flow.
 - Priority fees and compute-budget limits for congested slots, RPC redundancy,
   and fee-payer balance monitoring.
+- The Android app asks the wallet for the server's cluster. For now its wallet
+  session always names `solana:devnet` (`PAYOUT_CHAIN` in
+  `verily_app/src/wallet.rs`), also when it funds or closes an escrow.
 - Setting `VERILY_REWARD_MAINNET_ENABLED=true` only after that review.
 
 ## Trust and limits

@@ -31,19 +31,13 @@ impl Saved {
 	}
 
 	pub fn set(self, form: Option<DraftInput>) {
-		self.0.set(form.map(written));
+		self.0.set(form.map(as_stored));
 	}
 
+	/// Whether saving `form` would change anything. A space at the end of a title
+	/// wouldn't.
 	pub fn matches(self, form: &DraftInput) -> bool {
-		self.0.get() == Some(written(form.clone()))
-	}
-
-	/// Whether the server would store `form` as it was last saved, so that it makes
-	/// no difference whether it did.
-	pub fn is_stored_as(self, form: DraftInput) -> bool {
-		self.0
-			.get_untracked()
-			.is_some_and(|saved| as_stored(saved) == as_stored(form))
+		self.0.get() == Some(as_stored(form.clone()))
 	}
 }
 
@@ -1452,6 +1446,13 @@ pub(super) mod tests {
 		screen.type_title(PHOTO);
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(CONFIRM), 1);
+		screen.press("Cancel");
+
+		// The next read finds that save, which is no reason to save once more.
+		screen.later(stored(PHOTO));
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(CONFIRM), 1);
+		assert_eq!(saves().len(), 1);
 	}
 
 	/// Funding fixes the draft that's stored, whatever the page shows.

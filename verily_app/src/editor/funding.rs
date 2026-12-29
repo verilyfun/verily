@@ -166,6 +166,17 @@ impl Funding {
 		self.support == Some(RewardSupport::Off)
 	}
 
+	/// Tells whether that's still so, also after this visit.
+	pub fn still_refuses_all(&self) -> impl Fn() -> bool + Clone + Send + Sync + use<> {
+		let client = self.client.clone();
+		move || {
+			client.get_query_data(
+				&query_scope::<GetRewardSupport>(),
+				&GetRewardSupport {}.into(),
+			) == Some(RewardSupport::Off)
+		}
+	}
+
 	/// Whether nobody can fund the reward, because this server has none. An escrow
 	/// that was asked for can still turn up.
 	pub fn is_off(&self) -> bool {
@@ -1858,6 +1869,12 @@ mod tests {
 		assert_eq!(screen.shows(OFF_WITH_A_REWARD), 2);
 		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
 		assert_eq!(screen.shows("Publish now"), 0);
+		// Once the server has rewards again, there's nothing to take out.
+		learn(&mut screen, RewardSupport::TestMoney);
+		assert_eq!(screen.shows(OFF_WITH_A_REWARD), 0);
+		assert_eq!(parts(&screen), [1, 1]);
+		learn(&mut screen, RewardSupport::Off);
+		assert_eq!(screen.shows(OFF_WITH_A_REWARD), 1);
 		// Another amount can't be funded either, saved or not.
 		screen.ui.enter_text(&amount, "3").unwrap();
 		screen.ui.pump();
