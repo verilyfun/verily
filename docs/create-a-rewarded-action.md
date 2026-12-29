@@ -305,8 +305,9 @@ If you change a field after you save, save again before you fund or publish. An
 action without a reward skips step 3.
 
 If you come back to the draft later, look for **Locked in escrow** on it in
-**Create**. That means it's funded. The form says "Your reward is in escrow."
-too, and **Publish** has taken the place of **Fund reward**.
+**Create**. That means it's funded, and the line under it reminds you to publish.
+The form says "Your reward is in escrow." too, and **Publish** has taken the
+place of **Fund reward**.
 
 **Publish before the payouts end.** After that, the question says "Its reward
 has ended, so it goes live without one." A published action can't get a new
@@ -707,9 +708,11 @@ curl "$VERILY_URL/api/v1/actions/$ACTION_ID/publish" \
   --json '{"expectedRevision": 1}'
 
 # 4. The participant opens this address and agrees to link. Copy the link address
-# from your App's page. "state" is a random value that you add and check.
+# from your App's page. "state" is a random value of letters and digits that you
+# add, keep and check when they return.
 LINK_ADDRESS='https://app.example.com/link?app=the-id-of-your-app&redirect_uri=https://club.example.com/verily'
-echo "$LINK_ADDRESS&state=a-random-value"
+STATE=$(openssl rand -hex 16)
+echo "$LINK_ADDRESS&state=$STATE"
 
 # They come back to your return address with a code. Swap it for their subject.
 curl "$VERILY_URL/api/v1/links/exchange" \

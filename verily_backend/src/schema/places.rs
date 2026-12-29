@@ -39,6 +39,19 @@ pub struct ActionPlace {
 	pub updated_at: Timestamp,
 }
 
+impl ActionPlace {
+	/// How near to its pin people have to be, in metres. Zero without a pin,
+	/// even though the creator's form keeps the number.
+	#[must_use]
+	pub fn pin_radius(&self) -> i64 {
+		if self.latitude.is_some() && self.longitude.is_some() {
+			self.radius_meters
+		} else {
+			0
+		}
+	}
+}
+
 /// Where discovery may say a place is: the centre of its public grid cell.
 #[must_use]
 pub fn search_point(cell: MapCell) -> Geography<Point> {

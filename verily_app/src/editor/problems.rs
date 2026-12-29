@@ -400,6 +400,8 @@ impl Problems {
 			.map(|problem| chrome::FieldError {
 				id: spot.id(),
 				text: problem.issue.text(&l10n),
+				// The line by the buttons is announced.
+				alert: false,
 			})
 	}
 

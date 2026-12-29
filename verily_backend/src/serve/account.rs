@@ -17,6 +17,9 @@ use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
+use unicode_normalization::UnicodeNormalization;
+use unicode_properties::GeneralCategory;
+use unicode_properties::UnicodeGeneralCategory;
 use verily_api::CreatorName;
 use verily_api::PayoutRow;
 use verily_api::PayoutStatus;
@@ -96,22 +99,71 @@ pub(crate) fn check_creator_name(name: &str) -> Result<String, &'static str> {
 	Ok(name)
 }
 
-/// Whether `name` says "Verily" at the start of one of its words. The case
-/// doesn't matter, and neither does what stands between the letters, seen or
-/// not, so "V.E.R.I.L.Y support" counts and "Beverily" doesn't. White space only
-/// joins letters that stand alone: "V e r i l y" counts, and "Veri Lynn" doesn't.
+/// Whether `name` says "Verily" at the start of one of its words. The case, the
+/// accents and the style of the letters don't matter, and neither does what
+/// stands between them, seen or not, so "V.E.R.I.L.Y support" and "Ｖｅｒíｌｙ"
+/// count, and "Beverily" doesn't. A space only joins two letters that stand
+/// alone on either side of it: "V e r i l y-support" counts, and "Veri Lynn"
+/// doesn't.
 fn reads_as_verily(name: &str) -> bool {
-	let name = name.to_lowercase();
+	// NFKD leaves white on black letters and those of flags as they are, so they
+	// get a style that it knows. Like "⒱", each letter of a flag stands apart.
+	let name = restyled(&restyled(name, '🅐', 'Ⓐ'), '🅰', 'Ⓐ');
+	let flags_as_letters = restyled(&name, '🇦', '🄐');
+	let sign = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !is_accent(c);
+	// "⒱" is "(v)" in NFKD and can be the word's "V". "™" is "TM" and only stands
+	// between its letters.
+	let no_letter = |c: char| sign(c) && plain(&c.to_string()).trim_matches(['(', ')']).len() != 1;
+	// "⒳" and "🇬🇧" can stand between them, too.
+	says_verily(&name.replace(sign, "-"))
+		|| says_verily(&name.replace(no_letter, "-"))
+		|| says_verily(&flags_as_letters.replace(no_letter, "-"))
+}
+
+/// `name` with the alphabet that begins at `from` replaced by the one at `to`.
+fn restyled(name: &str, from: char, to: char) -> String {
+	let restyle = |c| {
+		let mut letters = (from..).zip(to..).take(26);
+		letters.find(|(old, _)| *old == c).map_or(c, |(_, new)| new)
+	};
+	name.chars().map(restyle).collect()
+}
+
+fn says_verily(name: &str) -> bool {
 	// Rust takes some characters that show nothing for letters.
 	let between = |c: char| !c.is_alphanumeric() || apps::shows_nothing(c);
-	let spelled_out = |word: &str| word.split(between).all(|part| part.chars().count() < 2);
-	let words: Vec<_> = name.split_whitespace().collect();
+	// Any other white space can be too thin to tell two words apart. `plain`
+	// makes ordinary spaces of it, so the name is split before that.
+	let words: Vec<_> = name.split([' ', '\u{a0}', '\u{3000}']).map(plain).collect();
+	let words: Vec<Vec<_>> = words
+		.iter()
+		.map(|word| {
+			word.split(between)
+				.filter(|part| !part.is_empty())
+				.collect()
+		})
+		.collect();
+	let alone = |part: Option<&&str>| part.is_none_or(|part| part.chars().count() < 2);
 	words
-		.chunk_by(|left, right| spelled_out(left) && spelled_out(right))
+		.chunk_by(|left, right| alone(left.last()) && alone(right.first()))
 		.any(|joined| {
-			let parts: Vec<_> = joined.iter().flat_map(|word| word.split(between)).collect();
+			let parts = joined.concat();
 			(0..parts.len()).any(|start| parts[start..].concat().starts_with("verily"))
 		})
+}
+
+/// `word` in ordinary small letters, without their accents.
+fn plain(word: &str) -> String {
+	word.nfkd()
+		// Left in, an accent would part the letters around it: "Béverily".
+		.filter(|c| !is_accent(*c))
+		.collect::<String>()
+		// Only now, because "𝐕" has no small letter before it's a "V".
+		.to_lowercase()
+}
+
+fn is_accent(c: char) -> bool {
+	c.general_category() == GeneralCategory::NonspacingMark
 }
 
 /// The signed-in person's payouts, newest first. A payout is only ever

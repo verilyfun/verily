@@ -668,8 +668,8 @@ evidence, in its own process, and that replay is what decides.
   proof or the prompt itself (`media_security_review_required`) is never
   replaced.
 - **No replay, no acceptance.** Without a replay nothing is accepted
-  automatically, so a file that is too large or cannot be decoded is not a way
-  around the check. A rule with nothing but a local check goes to a person with
+  automatically, so a file that is over 112 MiB or cannot be decoded is not a
+  way around the check. A rule with nothing but a local check goes to a person with
   the reason `mp_replay_unavailable`, and no AI model is asked. The replay's
   vote is kept either way, with the exact cause: `mp_runtime_unavailable`,
   `mp_model_download_failed`, `mp_model_digest_mismatch`,
@@ -831,11 +831,18 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - Reviewers see the report and its audit trail; the owner sees the decision
     but never who reported it. Nobody opens the staff view of a case they
     reported or one about themselves, and nobody decides one.
+  - The trail keeps the name that people saw when the report came in: the
+    account's, the App's, or that of the action's creator. Its owner can change
+    the name before a reviewer looks. An attempt shows nobody the name of
+    whoever makes it, so for one the trail keeps none. Only reviewers read the
+    trail.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
     A decision only counts for the state the reviewer had on screen, so a late
     one about the report never answers the appeal.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
+  - Closing an account changes nothing about its cases. The report, what its
+    owner wrote in an appeal, and the trail with the name in it all stay.
 - **Abuse gate** (`verily-abuse-v2`) compares a proof with what came in within
   a day of it, and with every recording ever handed in.
   - Media and motion are checked as they arrive, before a model is paid or a

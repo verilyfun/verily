@@ -33,6 +33,7 @@ use verily_shared::Timestamp;
 use crate::attempt;
 use crate::availability;
 use crate::chrome;
+use crate::editor::make_copy;
 use crate::escrow;
 use crate::handoff;
 use crate::l10n::L10n;
@@ -460,7 +461,7 @@ fn Start(status: Option<String>, button: Option<Element>) -> Element {
 }
 
 /// Tells the creator what they are looking at and how it's going, with the way
-/// to change it.
+/// to change it, or to read all of it once that's over.
 #[component]
 fn CreatorPanel(
 	id: String,
@@ -475,6 +476,33 @@ fn CreatorPanel(
 		ActionAvailability::Draft => Some(l10n.action_creator_draft()),
 		ActionAvailability::Open => Some(l10n.action_creator_live()),
 		_ => None,
+	};
+	// The line beside Start is for everybody, so it doesn't mention the App.
+	let without_app = (state == ActionAvailability::AppUnavailable).then(|| {
+		View()
+			.class("gap-2")
+			.child(chrome::Body(l10n.action_creator_app_unavailable()))
+			.child(
+				View().class(theme::ROW).child(
+					chrome::Quiet::builder()
+						.label(l10n.hub_copy())
+						.on_press(make_copy(navigation.clone(), id.clone()))
+						.seed(seed + 3)
+						.build(),
+				),
+			)
+	});
+	// A draft that's held back can still be changed, too. Only what was published
+	// has an uptake.
+	let is_draft = match state {
+		ActionAvailability::Draft => true,
+		ActionAvailability::Held => uptake.is_none(),
+		_ => false,
+	};
+	let details = if is_draft {
+		l10n.hub_edit()
+	} else {
+		l10n.hub_details()
 	};
 	// Nobody else can open a draft, or an action that is under review.
 	let link = match state {
@@ -495,7 +523,7 @@ fn CreatorPanel(
 					)
 					.child(
 						chrome::Quiet::builder()
-							.label(l10n.action_creator_edit())
+							.label(details)
 							.on_press(move || {
 								navigation.navigate(EditAction { action: id.clone() })
 							})
@@ -503,6 +531,7 @@ fn CreatorPanel(
 							.build(),
 					),
 			)
+			.with(without_app)
 			.with(uptake.map(|uptake| Uptake(uptake, state)))
 			.with(
 				link.map(|link| chrome::CopyLink(link, l10n.action_creator_copy_link(), seed + 2)),
@@ -1387,6 +1416,12 @@ mod tests {
 				"This action can't be started right now.",
 			),
 			(
+				ActionAvailability::AppUnavailable,
+				true,
+				Some(own_app.clone()),
+				"This action can't be started right now.",
+			),
+			(
 				ActionAvailability::Open,
 				true,
 				Some(own_app),
@@ -1448,15 +1483,17 @@ mod tests {
 	}
 
 	#[test]
-	fn the_creator_sees_whose_it_is_and_can_edit_it() {
-		for (availability, status) in [
+	fn the_creator_sees_whose_it_is_and_can_edit_a_draft_or_read_its_details() {
+		for (availability, status, opens) in [
 			(
 				ActionAvailability::Draft,
 				"It's a draft, so nobody can see it yet.",
+				"Edit",
 			),
 			(
 				ActionAvailability::Open,
 				"It's live. This is what people see.",
+				"Details",
 			),
 		] {
 			let (mut ui, navigation) = screen(ActionDetail {
@@ -1468,8 +1505,7 @@ mod tests {
 			ui.find(&Finder::text(status)).unwrap();
 			// The server lets a creator try their own live action.
 			assert_eq!(enabled(&ui), availability == ActionAvailability::Open);
-			ui.tap(&Finder::aria_role(AriaRole::Button, "Edit"))
-				.unwrap();
+			ui.tap(&button(opens)).unwrap();
 			assert_eq!(
 				navigation.current(),
 				crate::Route::EditAction(EditAction {
@@ -1479,10 +1515,37 @@ mod tests {
 		}
 		let (ui, _) = screen(action());
 		assert!(!ui.tree().contains("This is your action"));
-		assert!(
-			ui.find_all(&Finder::aria_role(AriaRole::Button, "Edit"))
-				.is_empty()
-		);
+		assert_eq!(edits_or_details(&ui), [0, 0]);
+	}
+
+	/// How often the page has "Edit" and "Details".
+	fn edits_or_details(ui: &WidgetTester) -> [usize; 2] {
+		["Edit", "Details"].map(|name| ui.find_all(&button(name)).len())
+	}
+
+	/// Under Create, the same action has the same button.
+	#[test]
+	fn nothing_that_was_published_offers_to_be_edited() {
+		use ActionAvailability::{
+			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
+		};
+		let published = Some(ActionUptake::default());
+		for (state, uptake, offers) in [
+			(Draft, None, [1, 0]),
+			// Its creator can still change it while it's under review.
+			(Held, None, [1, 0]),
+			(Held, published, [0, 1]),
+			(NotYetOpen, published, [0, 1]),
+			(Open, published, [0, 1]),
+			(Paused, published, [0, 1]),
+			(AppUnavailable, published, [0, 1]),
+			(Closed, published, [0, 1]),
+			(Full, published, [0, 1]),
+			(Completed, published, [0, 1]),
+		] {
+			let (ui, _) = screen(creators(state, uptake));
+			assert_eq!(edits_or_details(&ui), offers, "{state:?}, {uptake:?}");
+		}
 	}
 
 	/// Every way to copy the page's address.
@@ -1534,6 +1597,66 @@ mod tests {
 	}
 
 	#[test]
+	fn only_the_creator_reads_that_their_app_cannot_confirm_and_can_copy_it() {
+		const WHY: &str = "Nobody can start it, because its App can't confirm it. Check the App under Your Apps, or make a copy with another App or proof.";
+		let copy = || button("Make a copy");
+		for state in [
+			ActionAvailability::Draft,
+			ActionAvailability::NotYetOpen,
+			ActionAvailability::Open,
+			ActionAvailability::Paused,
+			ActionAvailability::Closed,
+			ActionAvailability::Held,
+			ActionAvailability::AppUnavailable,
+		] {
+			let (ui, _) = screen(creators(state, None));
+			let shown = usize::from(state == ActionAvailability::AppUnavailable);
+			assert_eq!(ui.find_all(&Finder::text(WHY)).len(), shown, "{state:?}");
+			assert_eq!(ui.find_all(&copy()).len(), shown, "{state:?}");
+		}
+
+		let (mut ui, navigation) = screen(creators(ActionAvailability::AppUnavailable, None));
+		for width in [320.0, 390.0, 1200.0] {
+			ui.resize(width, 1400.0).unwrap();
+			ui.pump();
+			let why = ui.find(&Finder::text(WHY)).unwrap().frame;
+			let press = ui.find(&copy()).unwrap().frame;
+			assert!(why.y + why.height <= press.y && press.height >= 44.0);
+			assert!(why.x >= 28.0 && why.x + why.width <= width - 28.0);
+		}
+		ui.tap(&copy()).unwrap();
+		let copied = crate::CopyAction {
+			action: "river".into(),
+		};
+		assert_eq!(navigation.current(), copied.into());
+
+		let (ui, _) = screen(ActionDetail {
+			availability: Some(ActionAvailability::AppUnavailable),
+			..action()
+		});
+		assert_eq!(status(&ui), "This action can't be started right now.");
+		assert!(!ui.tree().contains("App"), "{}", ui.tree());
+		assert!(ui.find_all(&copy()).is_empty());
+	}
+
+	#[test]
+	fn a_place_without_a_pin_shows_its_name_and_no_distance() {
+		for (radius_meters, near) in [(150, true), (0, false)] {
+			let (ui, _) = screen(ActionDetail {
+				radius_meters,
+				..action()
+			});
+			let tree = ui.tree();
+			assert!(tree.contains("\"Westminster Bridge\""), "{tree}");
+			let line = Finder::text("Be within 150 m of the pin");
+			assert_eq!(ui.find_all(&line).len(), usize::from(near));
+			for word in ["Be within", "Map of"] {
+				assert_eq!(tree.contains(word), near, "{word} in {tree}");
+			}
+		}
+	}
+
+	#[test]
 	fn only_the_creator_gets_the_link() {
 		crate::partner_test::serve_from("https://app.example.com");
 		for (viewer_is_creator, links) in [(true, 1), (false, 0)] {
@@ -1559,7 +1682,10 @@ mod tests {
 			(ActionAvailability::Full, 1),
 			(ActionAvailability::Completed, 1),
 		] {
-			let (ui, _) = screen(creators(state, None));
+			let (mut ui, _) = screen(creators(state, None));
+			// The panel can say more than a small phone shows at once.
+			ui.resize(320.0, 1400.0).unwrap();
+			ui.pump();
 			assert_eq!(copy_links(&ui), links, "{state:?}");
 		}
 	}

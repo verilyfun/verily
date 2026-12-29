@@ -20,6 +20,7 @@
 mod auth;
 pub mod budget;
 pub mod events;
+mod hosting;
 pub mod jobs;
 pub mod mail;
 pub mod map_land;
@@ -59,6 +60,8 @@ pub use auth::AuthSetup;
 pub use auth::build_auth;
 pub use auth::build_idp;
 pub use auth::configure_auth_origin;
+pub use hosting::Hosting;
+pub use hosting::HostingError;
 pub use map_land::MapLand;
 pub use mounts::DomainMount;
 pub use mounts::HostIdentify;

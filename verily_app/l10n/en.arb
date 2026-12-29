@@ -1523,6 +1523,10 @@
   "@hubStatusPaused": {
     "description": "Action status: no new attempts until published again."
   },
+  "hubStatusAppUnavailable": "Its App can't confirm it",
+  "@hubStatusAppUnavailable": {
+    "description": "Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do."
+  },
   "hubStatusHeld": "We've hidden this action for safety. Its page says why.",
   "@hubStatusHeld": {
     "description": "Action status: hidden for safety, during a review or for good. safetyState on the action's page says which."
@@ -1555,6 +1559,10 @@
   "hubRewardNeedsFunding": "The reward needs funding before this action can go live.",
   "@hubRewardNeedsFunding": {
     "description": "Shown on an action whose escrowed reward has not been funded."
+  },
+  "hubRewardReady": "Your reward is ready. Publish the action so that people can start.",
+  "@hubRewardReady": {
+    "description": "Creator's list: on a draft whose reward is in escrow. It isn't live until its creator publishes it."
   },
   "hubRewardEnded": "This reward has ended, so new proof doesn't earn it.",
   "@hubRewardEnded": {
@@ -1935,9 +1943,9 @@
       }
     }
   },
-  "appsRevokeAppBody": "Its keys stop working and people can no longer link their accounts to it. This can't be undone.",
+  "appsRevokeAppBody": "Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone.",
   "@appsRevokeAppBody": {
-    "description": "Explains revoking an App."
+    "description": "Explains revoking an App. It counts for its live actions, too, and for people who have started one."
   },
   "appsActionsHeading": "Actions this App confirms",
   "@appsActionsHeading": {
@@ -2980,6 +2988,10 @@
   "@actionCreatorLive": {
     "description": "Creator panel: live status."
   },
+  "actionCreatorAppUnavailable": "Nobody can start it, because its App can't confirm it. Check the App under Your Apps, or make a copy with another App or proof.",
+  "@actionCreatorAppUnavailable": {
+    "description": "Creator panel: why nobody can start a published action whose App can't confirm it, and what to do. An App that was revoked can't be turned on again. The button hubCopy is right below."
+  },
   "actionCreatorPaused": "It's paused, so nobody can start it.",
   "@actionCreatorPaused": {
     "description": "Why nobody can start a paused action, shown to everyone beside Start."
@@ -3284,10 +3296,6 @@
   "escrowMismatchEndConfirm": "End the escrow",
   "@escrowMismatchEndConfirm": {
     "description": "Question before an escrow that doesn't match ends early: button that opens the wallet. escrowEndKeep is next to it."
-  },
-  "actionCreatorEdit": "Edit",
-  "@actionCreatorEdit": {
-    "description": "Opens the action editor."
   },
   "actionCreatorCopyLink": "Copy link",
   "@actionCreatorCopyLink": {
@@ -5281,9 +5289,9 @@
   "@moderationGone": {
     "description": "Shown when the reported item was deleted."
   },
-  "moderationStep": "{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} other{Changed}}",
+  "moderationStep": "{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} named{Name people saw when it was reported} other{Changed}}",
   "@moderationStep": {
-    "description": "Heading of one step in a report, above the note written with it.",
+    "description": "Heading of one step in a report, above the note written with it. For named, that's the name of the account, the App or the action's creator, which may have changed since.",
     "placeholders": {
       "action": {
         "type": "String"
@@ -8059,7 +8067,7 @@
       }
     }
   },
-  "appsLinkBody": "People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.",
+  "appsLinkBody": "People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return.",
   "@appsLinkBody": {
     "description": "Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is."
   },

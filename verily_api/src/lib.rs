@@ -580,8 +580,8 @@ pub struct DraftRow {
 	pub live: bool,
 	#[serde(default)]
 	pub paused: bool,
-	/// Where the action stands by itself, whatever became of an App that
-	/// confirms it. Older answers don't have it.
+	/// Where the action stands, as its page says it. An App that can't confirm it
+	/// counts, too. Older answers don't have it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub availability: Option<ActionAvailability>,
 	/// A draft that has closed and can't get a later date, because its reward was

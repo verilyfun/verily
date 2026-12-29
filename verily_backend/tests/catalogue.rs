@@ -1234,8 +1234,54 @@ async fn a_draft_is_its_creators_alone() {
 		.unwrap();
 	assert_eq!(detail.title, "Find the old oak");
 	assert_eq!(detail.place_name, "The old oak");
-	assert_eq!(detail.radius_meters, 80);
+	assert_eq!(detail.radius_meters, 0, "it has no pin to be near");
 	assert_eq!(detail.payouts_remaining, None);
+}
+
+/// "Be within 80 m of the pin" is only true with a pin. The creator's own form
+/// keeps the number for when they add one.
+#[tokio::test]
+async fn a_distance_is_named_only_when_there_is_a_pin() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	for (title, latitude, longitude, radius) in [
+		("Find the oak by name", None, None, 0),
+		("Find the oak on the map", Some(51.5074), Some(-0.1278), 80),
+	] {
+		let draft = DraftInput {
+			latitude,
+			longitude,
+			..draft(title)
+		};
+		let saved = world.call(&ada.identity, save_draft(draft)).await.unwrap();
+		let action_id = saved.id;
+		let publish = PublishAction {
+			action_id: action_id.clone(),
+			revision: saved.revision,
+			with_reward: false,
+		};
+		world.call(&ada.identity, publish).await.unwrap();
+
+		for reader in [&ada, &bea] {
+			let read = GetAction {
+				action_id: action_id.clone(),
+			};
+			let page = world.call(&reader.identity, read).await.unwrap();
+			assert_eq!(page.place_name, "The old oak");
+			assert_eq!(page.radius_meters, radius, "{title}");
+			assert_no_point(&page);
+		}
+		let cards = world.call(&bea.identity, list(ActionFilter::All)).await;
+		let card = cards.unwrap().into_iter().find(|card| card.id == action_id);
+		let card = card.unwrap();
+		assert_eq!(card.place_name, "The old oak");
+		assert_eq!(card.radius_meters, radius, "{title}");
+		assert_no_point(&card);
+
+		let form = world.call(&ada.identity, GetDraft { action_id }).await;
+		assert_eq!(form.unwrap().radius_meters, 80);
+	}
 }
 
 #[tokio::test]

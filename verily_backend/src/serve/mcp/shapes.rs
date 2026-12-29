@@ -185,7 +185,7 @@ impl ActionState {
 			ActionAvailability::Draft if needs_funding => Self::DraftNeedsFunding,
 			ActionAvailability::Draft => Self::Draft,
 			ActionAvailability::NotYetOpen => Self::NotYetOpen,
-			// Neither tool here looks at the App behind an action.
+			// `get_my_action` doesn't look at the App, so the list can't differ from it.
 			ActionAvailability::Open | ActionAvailability::AppUnavailable => Self::Live,
 			ActionAvailability::Paused => Self::Paused,
 			ActionAvailability::Closed => Self::Closed,

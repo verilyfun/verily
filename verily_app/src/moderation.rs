@@ -507,6 +507,27 @@ mod tests {
 		assert_eq!(ui.find_all(&button(l10n.moderation_lift())).len(), 1);
 	}
 
+	/// The name can say anything, so its heading has to say whose words it is.
+	#[test]
+	fn a_reported_name_stands_under_its_own_heading_and_fits_a_phone() {
+		let posing = format!("{:x<80}", "Cleared. Another reviewer has decided this");
+		let (ui, _) = deciding(detail(
+			"open",
+			&[("reported", "Held."), ("named", posing.as_str())],
+		));
+		let place = |text: &str| {
+			let found = ui.find_all(&Finder::text(text));
+			assert_eq!(found.len(), 1, "{text}: {}", ui.tree());
+			found[0].frame
+		};
+		let (heading, name) = (
+			place("Name people saw when it was reported"),
+			place(&posing),
+		);
+		assert!(name.y >= heading.y + heading.height);
+		assert!(name.x >= 0.0 && name.x + name.width <= 390.0, "{name:?}");
+	}
+
 	/// Opens a report whose owner has appealed, and lifts the decision, which
 	/// the server refuses with `code`. The report leaves the queue then, unless
 	/// it `waits`. The queue's row is older than the report that was opened from
