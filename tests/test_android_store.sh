@@ -667,6 +667,21 @@ if (cd "$forged_repo" && bash "$RELEASE" source-check --sha "$forged_sha" --mode
 	fail "release.sh accepted a forged cut"
 fi
 need "$(cat "$TMP/forged-source.out")" "no release cut of it" "release.sh forged cut rejection"
+
+# A check on main that says nothing has checked nothing.
+empty_repo="$TMP/preflight-empty-check"
+make_repo "$empty_repo" >/dev/null
+: >"$empty_repo/tool/release_source.sh"
+fixture_snapshot "$empty_repo"
+empty_base="$(git -C "$empty_repo" rev-parse HEAD)"
+make_cut "$empty_repo"
+empty_sha="$(commit_cut "$empty_repo")"
+HEAD_SHA="$empty_sha" READY_SHA="$empty_base" HEAD_BRANCH=v0.2.0 MOCK_RELEASE_JSON="$CUT_RELEASE_JSON" \
+	preflight_fail empty-check "$empty_repo" "named no commit"
+if (cd "$empty_repo" && bash "$RELEASE" source-check --sha "$empty_sha" --mode workflow_run) >"$TMP/empty-source.out" 2>&1; then
+	fail "release.sh accepted a release that nothing checked"
+fi
+need "$(cat "$TMP/empty-source.out")" "named no commit" "release.sh empty check rejection"
 unset WORKFLOW_EVENT WORKFLOW_PATH
 
 # release.sh direct public dry-run and source-check.

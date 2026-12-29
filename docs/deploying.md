@@ -59,8 +59,9 @@ release, with the settings in [`monochange.toml`](../monochange.toml). It calls
 this a frozen release cut.
 
 - **The notes** come from the titles of the pull requests merged since the last
-  release: `feat` makes a minor release, `fix`, `perf` and `revert` a patch, and
-  other kinds are left out. To write them yourself, merge
+  release: `feat` makes a minor release, `fix`, `perf` and `revert` a patch. A
+  breaking change of any kind, as in `refactor(api)!:`, makes a minor release.
+  Other kinds are left out. To write them yourself, merge
   [changesets](https://monochange.dev/book/guide/06-release-planning) in
   `.changeset/` before you graduate.
 - **While the version is 0.x**, both kinds raise the last number, as in 0.1.1.
@@ -287,7 +288,10 @@ openssl rand -base64 32 | tr -d '\n' |
 ### Settings the cloud provides
 
 The cloud sets `DATABASE_URL`, `PORT` and its own `LEPTOSKIT_` names, and
-refuses an attempt to set them. `verily_backend::Hosting` reads them:
+refuses an attempt to set them. The server listens on the image's `VERILY_PORT`,
+not on `PORT`, while the cloud sends traffic to `[serve].port` in
+[`leptoskit.toml`](../leptoskit.toml). Keep the two the same, or the deployment
+never becomes ready. `verily_backend::Hosting` reads these:
 
 | Name                           | What Verily uses it for                                                               |
 | ------------------------------ | ------------------------------------------------------------------------------------- |
@@ -369,4 +373,6 @@ too. [`ios-store.yml`](../.github/workflows/ios-store.yml) and
 of `tool/release_source.sh` whose code the release ships before they run
 anything from it, and require that the
 [signing check](../.github/workflows/signing-readiness.yml) passed on that commit
-of `main`. They sign the apps and upload nothing.
+of `main`. They sign the apps and send nothing to a store. The signed Android
+bundle stays with its run for 7 days, and because this repository is public,
+anyone signed in to GitHub can download it.

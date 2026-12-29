@@ -693,6 +693,20 @@ fi
 need "$(cat "$TMP/gate.out")" "is not a release cut of $forged_base" "forged cut rejection"
 [[ ! -s $TMP/gh.log ]] || fail "inline gate queried GitHub for a forged cut"
 
+# A check on main that says nothing has checked nothing.
+empty_repo="$TMP/gate-empty-check"
+make_gate_repo "$empty_repo" >/dev/null
+: >"$empty_repo/tool/release_source.sh"
+git -C "$empty_repo" commit -qam "empty check"
+git -C "$empty_repo" update-ref refs/remotes/origin/main HEAD
+empty_base="$(git -C "$empty_repo" rev-parse HEAD)"
+make_cut "$empty_repo"
+empty_sha="$(commit_cut "$empty_repo")"
+if READY_SHA="$empty_base" run_gate "$empty_repo" release-signal "$empty_sha" false "$CUT_RELEASE_JSON" v0.2.0; then
+	fail "inline gate accepted a release that nothing checked"
+fi
+need "$(cat "$TMP/gate.out")" "named no commit" "empty check rejection"
+
 mismatch="$TMP/gate-mismatch"
 mismatch_sha="$(make_gate_repo "$mismatch" 0.1.0 0.2.0)"
 git -C "$mismatch" tag v0.1.0 "$mismatch_sha"

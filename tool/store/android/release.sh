@@ -155,7 +155,7 @@ load_config() {
 }
 
 verify_source() {
-	local expected_sha="$1" mode="$2" head_sha origin_main release_source tag tag_commit
+	local expected_sha="$1" mode="$2" head_sha origin_main release_source source_sha tag tag_commit
 	require_sha "$expected_sha"
 	git -C "$root" rev-parse --git-dir >/dev/null 2>&1 ||
 		die "repository root is not a git checkout: $root"
@@ -171,8 +171,9 @@ verify_source() {
 	origin_main="$(git -C "$root" rev-parse refs/remotes/origin/main)"
 	release_source="$(git -C "$root" show refs/remotes/origin/main:tool/release_source.sh 2>/dev/null)" ||
 		die "origin/main has no tool/release_source.sh"
-	(cd "$root" && bash -c "$release_source" release_source.sh "$expected_sha") >/dev/null ||
+	source_sha="$(cd "$root" && bash -c "$release_source" release_source.sh "$expected_sha")" ||
 		die "commit $expected_sha is not on origin/main, and no release cut of it; refusing to build an unreviewed commit"
+	[[ $source_sha =~ ^[0-9a-f]{40}$ ]] || die "tool/release_source.sh on main named no commit"
 	load_config
 	case "$mode" in
 	workflow_run)

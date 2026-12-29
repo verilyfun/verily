@@ -167,6 +167,7 @@ jobs:
             die "origin/main has no tool/release_source.sh"
           source_sha="$(bash -c "$release_source" release_source.sh "$sha")" ||
             die "commit $sha is not on origin/main, and no release cut of it; refusing an unmerged commit"
+          [[ $source_sha =~ ^[0-9a-f]{40}$ ]] || die "tool/release_source.sh on main named no commit"
 
           metadata="$(bash tool/store/check_release_version.sh --root "$PWD" --format values)" ||
             die "release version metadata check failed"
@@ -429,6 +430,7 @@ jobs:
             die "origin/main has no tool/release_source.sh"
           source_sha="$(bash -c "$release_source" release_source.sh "$EXPECTED_SHA")" ||
             die "verified commit is not on origin/main, and no release cut of it"
+          [[ $source_sha =~ ^[0-9a-f]{40}$ ]] || die "tool/release_source.sh on main named no commit"
           tag_commit="$(git rev-parse --verify "refs/tags/v${EXPECTED_VERSION}^{commit}" 2>/dev/null)" || die "missing release tag v$EXPECTED_VERSION"
           [[ $tag_commit == "$EXPECTED_SHA" ]] || die "release tag does not point to the verified immutable SHA"
           bash tool/store/check_release_version.sh --root "$PWD" \

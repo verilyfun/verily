@@ -206,6 +206,12 @@ async fn a_name_nobody_can_have_is_refused_with_what_is_wrong() {
 		("\u{200b} \u{3164}\u{2060}", "nameRequired"),
 		("\u{e0100}", "nameRequired"),
 		("\u{180b}", "nameRequired"),
+		("\u{fff9}", "nameRequired"),
+		("\u{fffb} \u{fffc}", "nameRequired"),
+		("\u{301}", "nameRequired"),
+		("\u{e000}", "nameRequired"),
+		("\u{ffff}", "nameRequired"),
+		("\u{13441}\u{13442}\u{1d159}", "nameRequired"),
 		(too_long.as_str(), "nameTooLong"),
 		("Ada\nLovelace", "nameUnsafe"),
 		("Ada\u{2028}Lovelace", "nameUnsafe"),
@@ -221,6 +227,16 @@ async fn a_name_nobody_can_have_is_refused_with_what_is_wrong() {
 		("Team-Verily", "nameReserved"),
 		("VERİLY Support", "nameReserved"),
 		("Ver\u{200b}ily", "nameReserved"),
+		("Ver\u{200a}ily", "nameReserved"),
+		("Ver\u{2009}ily Support", "nameReserved"),
+		(
+			"V\u{202f}e\u{202f}r\u{202f}i\u{202f}l\u{202f}y",
+			"nameReserved",
+		),
+		("V E R I L Y-Support", "nameReserved"),
+		("V E R I L Y.COM", "nameReserved"),
+		("Team-V E R I L Y", "nameReserved"),
+		("V\u{a0}E\u{3000}R I - L  Y", "nameReserved"),
 		// Rust takes these for letters, and nobody sees them.
 		("\u{3164}Verily Support", "nameReserved"),
 		("\u{ffa0}Verily", "nameReserved"),
@@ -251,11 +267,81 @@ async fn a_name_nobody_can_have_is_refused_with_what_is_wrong() {
 		"Veri Lynn",
 		"Veri L. Ynn",
 		"Beverİly",
+		"Veri\u{a0}Lynn",
+		"Veri\u{3000}Lynn",
+		"“Veri” “Lynn”",
+		"Team-V Erily",
 		"日本語",
 		"Ада",
+		"مريم",
+		"क्षितिज",
+		"สมชาย",
+		"Jose\u{301}",
+		"O’Neil-Smith (Ada)",
 		"Ada 🌊",
 		"👩\u{200d}🚀",
+		"🦊",
+		"‼\u{fe0f}",
+		"★",
+		"©",
+		"+1",
+		"...",
 	] {
+		let named = rename(&world, &ada, name).await.unwrap();
+		assert_eq!(named.name, name);
+	}
+}
+
+/// What people see counts, not which characters it's made of.
+#[tokio::test]
+async fn verily_is_refused_in_every_style_and_with_accents() {
+	let world = world().await;
+	let ada = world.person("ada@example.test").await;
+	for name in [
+		"Veríly",
+		"Ve\u{301}rily",
+		"Ｖｅｒｉｌｙ Support",
+		"Ｖ Ｅ Ｒ Ｉ Ｌ Ｙ",
+		"𝐯𝐞𝐫𝐢𝐥𝐲",
+		"𝕍𝔼ℝ𝕀𝕃𝕐 Support",
+		"ⓥⓔⓡⓘⓛⓨ",
+		"⒱⒠⒭⒤⒧⒴",
+		"🅥🅔🅡🅘🅛🅨",
+		"🆅🅴🆁🅸🅻🆈",
+		"🇻🇪🇷🇮🇱🇾",
+		"Team🇻🇪🇷🇮🇱🇾",
+		// Some signs are letters of the word here, and others stand between them.
+		"⒱⒠⒭™⒤⒧⒴",
+		"⒱⒠⒭㊙⒤⒧⒴",
+		"⒱er🇬🇧ily",
+		"Ver⒳ily",
+		// This accent becomes a space and an accent, and these signs letters.
+		"Ver´ily",
+		"Ver™ily",
+		"™Verily",
+		"℀Verily",
+		// The digit is part of a picture, so the word stands alone.
+		"1\u{fe0f}\u{20e3}Verily",
+	] {
+		assert_invalid(rename(&world, &ada, name).await, "nameReserved");
+	}
+	for name in [
+		"Véronique",
+		"Béverily",
+		"Be\u{301}verily",
+		"Véri Lynn",
+		"Veri ´Lynn",
+		"Ada 🇬🇧",
+		"🇻🇪 Lynn",
+		"김민준",
+		"김 민 준",
+		"น้ำ",
+		"℀",
+		"㏂",
+		"´",
+		"¨",
+	] {
+		// It's kept the way they typed it.
 		let named = rename(&world, &ada, name).await.unwrap();
 		assert_eq!(named.name, name);
 	}

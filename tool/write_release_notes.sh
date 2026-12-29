@@ -31,7 +31,7 @@ git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" >/dev/null ||
 }
 last=""
 while read -r tag; do
-	if bash "$source" "$tag" >/dev/null 2>&1; then
+	if bash "$source" "$tag" "$tag" >/dev/null 2>&1; then
 		last="$tag"
 		break
 	fi
