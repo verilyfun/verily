@@ -162,8 +162,14 @@ accepts "$TAGGED" "$TAGGED" "a commit of main before it is a release"
 git tag v1.1.0 "$TAGGED"
 refuses "$TAGGED" "v1.0.1 already has the build number 5" "a tagged commit of main with a used build number"
 refuses "$TAGGED" "v1.0.1 already has the build number 5" "the same under its own tag" v1.1.0
+accepts "$CUT" "$BASE" "a release whose build number a later one repeats" v1.0.1
 git tag --delete v1.0.1 >/dev/null
 accepts "$TAGGED" "$TAGGED" "a tagged commit of main with a new build number" v1.1.0
+edit leptoskit.toml '2s/$/ # next/'
+UNREADABLE="$(commit_all 'chore: explain the version')"
+git update-ref refs/remotes/origin/main "$UNREADABLE"
+git tag --force v1.1.0 "$UNREADABLE" >/dev/null
+refuses "$UNREADABLE" "must hold [app].version as a stable X.Y.Z" "a tagged commit of main with a version that can't be read"
 git tag --delete v1.1.0 >/dev/null
 git update-ref refs/remotes/origin/main "$MAIN"
 
