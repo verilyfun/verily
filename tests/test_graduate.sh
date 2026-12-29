@@ -296,6 +296,23 @@ output="$(bash "$ROOT/tool/write_release_notes.sh")"
 grep -Fq "Leaving out .changeset/shop.md, which v1.1.0 already released." <<<"$output" || fail "unexpected: $output"
 [ "$(notes)" = "# A name for the shop (#81)|# A name for the sound (#83)|# Hear the shutter|# Keep the light on (#8)" ] || fail "the notes are: $(notes)"
 git reset --quiet --hard "HEAD~3"
+git clean --quiet -fdx
+
+# A note that was taken back leaves its name to anyone, also to a released one.
+# A file that is no changeset makes none old.
+note light patch 'Hold the light still'
+cp .changeset/light.md .changeset/draft.txt
+on_main 'fix: hold the light still (#84)'
+git rm --quiet .changeset/light.md
+on_main 'revert: hold the light still (#85)'
+git mv .changeset/store.md .changeset/light.md
+on_main 'docs: a name for the store (#86)'
+note steady patch 'Hold the light still'
+on_main 'fix: hold the light still again (#87)'
+output="$(bash "$ROOT/tool/write_release_notes.sh")"
+grep -Fq "Leaving out .changeset/light.md, which v1.1.0 already released." <<<"$output" || fail "unexpected: $output"
+[ "$(notes)" = "# Hold the light still|# Hold the light still (#85)|# Keep the light on (#8)" ] || fail "the notes are: $(notes)"
+git reset --quiet --hard "HEAD~4"
 git update-ref refs/remotes/origin/main HEAD
 git clean --quiet -fdx
 

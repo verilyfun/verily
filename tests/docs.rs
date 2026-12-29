@@ -1962,6 +1962,59 @@ fn graduating_releases_only_what_main_and_staging_have_seen() {
 	);
 }
 
+/// Why a changeset can't be a line of the app's next release.
+fn changeset_problem(app: &str, text: &str) -> Option<&'static str> {
+	const BUMPS: [&str; 3] = ["patch", "minor", "major"];
+	// The kinds of change that monochange knows without being told.
+	const TYPES: [&str; 8] = [
+		"breaking", "change", "docs", "feat", "fix", "refactor", "security", "test",
+	];
+	let Some((front, body)) = text
+		.strip_prefix("---\n")
+		.and_then(|rest| rest.split_once("\n---\n"))
+	else {
+		return Some("it has no complete frontmatter");
+	};
+	if body.trim().is_empty() {
+		return Some("it says nothing");
+	}
+	let mut lines = front.lines();
+	let Some((package, value)) = lines.next().and_then(|line| line.split_once(':')) else {
+		return Some("it names no package");
+	};
+	if package.trim_matches('"') != app {
+		return Some("it is for another package");
+	}
+	let mut fields = BTreeSet::new();
+	for line in lines {
+		let Some((field, value)) = line
+			.strip_prefix("  ")
+			.and_then(|field| field.split_once(": "))
+		else {
+			return Some("it is for more than the app");
+		};
+		let known = match field {
+			"bump" => BUMPS.contains(&value),
+			"type" => TYPES.contains(&value),
+			"version" => {
+				value.split('.').count() == 3
+					&& value.split('.').all(|part| part.parse::<u32>().is_ok())
+			}
+			_ => false,
+		};
+		if !known || !fields.insert(field) {
+			return Some("it has a field that monochange can't use");
+		}
+	}
+	let value = value.trim();
+	let known = if value.is_empty() {
+		!fields.is_empty()
+	} else {
+		fields.is_empty() && (BUMPS.contains(&value) || TYPES.contains(&value))
+	};
+	(!known).then_some("monochange doesn't know its bump")
+}
+
 /// monochange refuses a changeset for a package it doesn't know, and any other
 /// Markdown file beside it, a README too. Then no release can be made until
 /// `main` has a fix that staging ran.
@@ -1983,30 +2036,38 @@ fn every_changeset_is_for_the_app() {
 		"the notes from titles must be for {app}"
 	);
 
+	for good in [
+		"---\napp: major\n---\n\n# Change\n",
+		"---\napp: feat\n---\n\n# Change\n",
+		"---\n\"app\":\n  bump: patch\n  type: feat\n---\nChange\n",
+		"---\napp:\n  bump: major\n  version: 1.0.0\n---\n\n# Change\n",
+	] {
+		assert_eq!(changeset_problem("app", good), None, "{good}");
+	}
+	for bad in [
+		"# How to write one\n",
+		"---\napp: major\n\n# Change\n",
+		"---\napp: major\n---\n\n",
+		"---\napp: nonsense\n---\n\n# Change\n",
+		"---\napp:\n---\n\n# Change\n",
+		"---\napp: none\n---\n\n# Change\n",
+		"---\napp:\n  bump: nonsense\n---\n\n# Change\n",
+		"---\napp:\n  bump: patch\n  bump: major\n---\n\n# Change\n",
+		"---\napp: major\n  bump: major\n---\n\n# Change\n",
+		"---\nother: major\n---\n\n# Change\n",
+		"---\napp: major\nother: major\n---\n\n# Change\n",
+	] {
+		assert!(changeset_problem("app", bad).is_some(), "accepted: {bad}");
+	}
+
 	let Ok(changesets) = fs::read_dir(root.join(".changeset")) else {
 		return;
 	};
 	for changeset in changesets {
 		let path = changeset.expect("readable .changeset").path();
-		if path.extension().is_none_or(|kind| kind != "md") {
-			continue;
+		if path.extension().is_some_and(|kind| kind == "md") {
+			let problem = changeset_problem(&app, &read(&path));
+			assert_eq!(problem, None, "{} can't be released", path.display());
 		}
-		let text = read(&path);
-		let packages: Vec<&str> = text
-			.strip_prefix("---\n")
-			.and_then(|rest| rest.split_once("\n---\n"))
-			.map(|(front, _)| front)
-			.unwrap_or_default()
-			.lines()
-			.filter(|line| !line.starts_with([' ', '\t', '#']))
-			.filter_map(|line| line.split_once(':'))
-			.map(|(package, _)| package.trim_matches(['"', '\'']))
-			.collect();
-		assert_eq!(
-			packages,
-			[app.as_str()],
-			"{} must be a changeset for {app} alone",
-			path.display()
-		);
 	}
 }
