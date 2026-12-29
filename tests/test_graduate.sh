@@ -150,8 +150,22 @@ accepts "$CUT" "$BASE" "a cut while a stray tag on main has its build number"
 refuses "$CUT" "its version is 1.0.1, not that of v1.0.2" "a cut under another tag" v1.0.2
 accepts "$CUT" "$BASE" "a cut under its own tag" v1.0.1
 refuses "$SYNCED" "is no release: its version is 1.0.0, not that of v1.0.8" "a commit of main under a stray tag" v1.0.8
-git update-ref refs/remotes/origin/main "$MAIN"
 git tag --delete v1.0.8 v1.0.9 >/dev/null
+
+# A release can also be a commit of main that somebody tagged.
+git tag v1.0.1 "$CUT"
+accepts "$SYNCED" "$SYNCED" "a commit of main with the build number of the last release"
+edit leptoskit.toml '2s/1\.0\.0/1.1.0/'
+TAGGED="$(commit_all 'chore: raise the version')"
+git update-ref refs/remotes/origin/main "$TAGGED"
+accepts "$TAGGED" "$TAGGED" "a commit of main before it is a release"
+git tag v1.1.0 "$TAGGED"
+refuses "$TAGGED" "v1.0.1 already has the build number 5" "a tagged commit of main with a used build number"
+refuses "$TAGGED" "v1.0.1 already has the build number 5" "the same under its own tag" v1.1.0
+git tag --delete v1.0.1 >/dev/null
+accepts "$TAGGED" "$TAGGED" "a tagged commit of main with a new build number" v1.1.0
+git tag --delete v1.1.0 >/dev/null
+git update-ref refs/remotes/origin/main "$MAIN"
 
 # --- Which commit is released --------------------------------------------
 # Runs the workflow's own step, with a GitHub that knows only STAGED.
@@ -200,6 +214,7 @@ cd "$REPO"
 ! output="$(bash "$ROOT/tool/write_release_notes.sh" 2>&1)" || fail "notes are written without knowing main"
 grep -Fq "origin/main was not fetched" <<<"$output" || fail "unexpected: $output"
 printf '[app]\nversion = "1.0.0"\n' >leptoskit.toml
+printf '{\n  "build": 1\n}\n' >build.json
 on_main 'feat: start'
 bash "$ROOT/tool/write_release_notes.sh" >/dev/null
 [ "$(cat .changeset/*.md)" = "$(printf -- '---\nverily: minor\n---\n\n# The first release')" ] ||

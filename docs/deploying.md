@@ -63,14 +63,16 @@ this a frozen release cut.
   breaking change of any kind, as in `refactor(api)!:`, makes a minor release.
   Other kinds are left out. To write them yourself, merge
   [changesets](https://monochange.dev/book/guide/06-release-planning) in
-  `.changeset/` before you graduate.
+  `.changeset/` before you graduate. They stay on `main` until the sync below is
+  merged, so merge it before the next release, or that one finds no changes.
 - **While the version is 0.x**, both kinds raise the last number, as in 0.1.1.
 - **To change your mind before the merge**, close the pull request and delete
   its `release/` branch, or run the workflow again with "Replace the open release
   pull request" to take a newer commit.
 - **A second pull request**, "sync", brings the version, the build number and the
   changelog back to `main`. Merge it like any other. The next release works
-  without it too, but `main` shows the old version until then.
+  without it too, unless you wrote changesets, but `main` shows the old version
+  until then.
 - **Update monochange before the second release**, better before the first.
   Version 0.27.1 leaves the build number behind: the checks refuse its sync pull
   request, and the next release repeats the number and is refused too. Set
