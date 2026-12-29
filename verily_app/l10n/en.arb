@@ -1100,7 +1100,7 @@
   },
   "editorRewardTestMoney": "Rewards here use Solana's test network, so this USDC has no value.",
   "@editorRewardTestMoney": {
-    "description": "Under editorRewardHelp on a server whose rewards run on the test network. It stays there until the reward is funded."
+    "description": "Under editorRewardHelp on a server whose rewards run on the test network. It goes once the funding has started."
   },
   "editorRewardUnavailable": "Rewards aren't available on this server yet. To publish this action without one, clear the amount and save.",
   "@editorRewardUnavailable": {

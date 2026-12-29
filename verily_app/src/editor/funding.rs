@@ -161,11 +161,15 @@ impl Funding {
 		self.progress.get() == Progress::Mismatch
 	}
 
-	/// Whether nobody can fund the reward, because this server has none. An escrow
-	/// that was asked for goes on as before.
-	pub fn is_off(&self) -> bool {
+	/// Whether this server refuses to fund any reward.
+	fn refuses_all(&self) -> bool {
 		self.support == Some(RewardSupport::Off)
-			&& self.schedule.funding.get() == DraftFunding::Editable
+	}
+
+	/// Whether nobody can fund the reward, because this server has none. An escrow
+	/// that was asked for can still turn up.
+	pub fn is_off(&self) -> bool {
+		self.refuses_all() && self.schedule.funding.get() == DraftFunding::Editable
 	}
 
 	/// Whether the form asks for a reward's `amount`. A server without rewards
@@ -191,8 +195,10 @@ impl Funding {
 
 	/// What a reward is, and that its money isn't real where it isn't. It's under
 	/// the fields and above the way to fund them, so one time is enough for both.
+	/// What was funded before can be real money, whatever the server uses now.
 	pub fn about(&self) -> Vec<Element> {
-		let test_money = self.support == Some(RewardSupport::TestMoney);
+		let test_money = self.support == Some(RewardSupport::TestMoney)
+			&& self.schedule.funding.get() == DraftFunding::Editable;
 		std::iter::once(self.l10n.editor_reward_help())
 			.chain(test_money.then(|| self.l10n.editor_reward_test_money()))
 			.map(chrome::Body)
@@ -484,6 +490,9 @@ impl Funding {
 					.seed(224)
 					.build()
 			});
+		// Without rewards, a try that may still work out is the last one.
+		let fundable = unfunded && !self.refuses_all();
+		let draft = draft.filter(|_| fundable);
 		let fund = if handoff::opens_wallet() {
 			let funding = self.clone();
 			draft.map(|(action_id, revision)| {
@@ -503,7 +512,7 @@ impl Funding {
 					.build()
 			})
 		} else {
-			(unfunded && !progress.holds()).then(|| {
+			(fundable && !progress.holds()).then(|| {
 				// The phone opens what is stored, so unsaved changes come first.
 				let way = draft.filter(|_| ready()).and_then(|(action_id, _)| {
 					self.watch(&action_id);
@@ -615,7 +624,7 @@ mod tests {
 		CHANGED, NEWER, PUBLISH, SAVE, Screen, action, asked_again, assert_held, fund, rewarded,
 		sent as last_sent, server_answers, server_says, times_sent,
 	};
-	use crate::handoff::{Device, on, on_iphone};
+	use crate::handoff::{Device, Phone, on, on_phone};
 	use crate::model::DraftInput;
 	use crate::model::DraftSaved;
 	use crate::model::DraftStatus;
@@ -1881,12 +1890,47 @@ mod tests {
 			server(&["rewardsUnavailable"]);
 			let mut screen = Screen::editing(rewarded(funding));
 			screen.settle();
-			let before = (parts(&screen), screen.shows(says));
+			assert_eq!(screen.shows(says), 1, "{funding:?}");
+			let [amounts, _] = parts(&screen);
 			learn(&mut screen, RewardSupport::Off);
-			assert_eq!((parts(&screen), screen.shows(says)), before, "{funding:?}");
-			assert_eq!(before.1, 1, "{funding:?}");
+			assert_eq!(screen.shows(says), 1, "{funding:?}");
+			assert_eq!(parts(&screen), [amounts, 0], "{funding:?}");
 			let off = [screen.shows(OFF), screen.shows(OFF_WITH_A_REWARD)];
 			assert_eq!(off, [0, 0], "{funding:?}");
+		}
+	}
+
+	/// The money may still turn up, but the server would refuse another try.
+	#[test]
+	fn a_server_without_rewards_only_looks_for_an_escrow_again() {
+		serve_from("https://app.example.com");
+		let l10n = L10n::new(&[]);
+		for (device, ways) in [
+			(None, [0, 0]),
+			(Some(Phone::Android), [1, 0]),
+			(Some(Phone::Iphone), [0, 0]),
+		] {
+			let _browser = device.map(|phone| on_phone(phone, Device::Browser));
+			server(&["escrowNotFound"]);
+			let mut screen = Screen::editing(rewarded(DraftFunding::AwaitingFunding));
+			wait(&mut screen, 600);
+			assert_eq!(screen.shows(l10n.funding_sent_not_visible()), 1);
+			let shows = |screen: &Screen| {
+				[
+					screen.buttons(&[OPEN_APP])[0],
+					screen.ui.find_all(&Finder::label(CODE)).len(),
+				]
+			};
+			assert_eq!(offers(&mut screen), (device.is_none(), true));
+			assert_eq!(shows(&screen), ways, "{device:?}");
+			learn(&mut screen, RewardSupport::Off);
+			assert_eq!(offers(&mut screen), (false, true));
+			assert_eq!(shows(&screen), [0, 0], "{device:?}");
+			assert_eq!(screen.shows(NEEDS_ANDROID), 0, "{device:?}");
+			let before = asked().len();
+			screen.press(l10n.funding_check_again());
+			screen.settle();
+			assert_eq!(asked().len(), before + 1);
 		}
 	}
 
@@ -1913,6 +1957,18 @@ mod tests {
 				let fund = saved.ui.find(&button(l10n.hub_fund())).unwrap().frame;
 				let between = fund.y - (says.y + says.height);
 				assert!((0.0..100.0).contains(&between), "{between}");
+			}
+
+			// This one may have been funded before the server moved to the test
+			// network, and then its money is real.
+			for funding in [
+				DraftFunding::AwaitingFunding,
+				DraftFunding::Locked,
+				DraftFunding::Ended,
+			] {
+				let mut funded = Screen::editing(rewarded(funding));
+				learn(&mut funded, support);
+				assert_eq!(funded.shows(TEST_MONEY), 0, "{funding:?}");
 			}
 		}
 	}
@@ -1966,8 +2022,8 @@ mod tests {
 		for device in [
 			|| on(Device::Browser),
 			|| on(Device::Desktop),
-			|| on_iphone(Device::Browser),
-			|| on_iphone(Device::Phone),
+			|| on_phone(Phone::Iphone, Device::Browser),
+			|| on_phone(Phone::Iphone, Device::Phone),
 		] {
 			let _device = device();
 			for support in known {
@@ -1992,13 +2048,25 @@ mod tests {
 			[screen.buttons(&[OPEN_APP])[0], code]
 		};
 		let editing = || Screen::editing(rewarded(DraftFunding::Editable));
+		// A phone can be held sideways, and it can't scan its own screen.
+		{
+			let _browser = on_phone(Phone::Android, Device::Browser);
+			let mut screen = editing();
+			for width in [390.0, 915.0] {
+				assert_eq!(ways(&mut screen, width), [1, 0]);
+				screen.press(OPEN_APP);
+				assert_eq!(went_to().as_deref(), Some("verily://actions/river/edit"));
+			}
+		}
+		// A window on a computer can be as narrow as a phone.
 		{
 			let _browser = on(Device::Browser);
 			let mut screen = editing();
-			assert_eq!(ways(&mut screen, 390.0), [1, 0]);
-			screen.press(OPEN_APP);
-			assert_eq!(went_to().as_deref(), Some("verily://actions/river/edit"));
-			assert_eq!(ways(&mut screen, 1280.0), [0, 1]);
+			for width in [320.0, 1280.0] {
+				assert_eq!(ways(&mut screen, width), [0, 1]);
+				let code = screen.ui.find(&Finder::label(CODE)).unwrap().frame;
+				assert!(code.x >= 0.0 && code.x + code.width <= width, "{code:?}");
+			}
 			let code = screen.ui.find(&Finder::label(CODE)).unwrap();
 			let draft = "https://app.example.com/actions/river/edit";
 			let expected = qr_drawing(draft, CODE.into()).unwrap();
@@ -2010,8 +2078,8 @@ mod tests {
 		// Nothing opens the draft on another phone from here.
 		for device in [
 			|| on(Device::Desktop),
-			|| on_iphone(Device::Browser),
-			|| on_iphone(Device::Phone),
+			|| on_phone(Phone::Iphone, Device::Browser),
+			|| on_phone(Phone::Iphone, Device::Phone),
 		] {
 			let _device = device();
 			let mut screen = editing();
@@ -2023,7 +2091,7 @@ mod tests {
 
 	#[test]
 	fn unsaved_changes_come_before_the_way_to_the_phone() {
-		let _browser = on(Device::Browser);
+		let _browser = on_phone(Phone::Android, Device::Browser);
 		let l10n = L10n::new(&[]);
 		let title = field(l10n.editor_title_label());
 		set_clock(NOW);
@@ -2084,7 +2152,7 @@ mod tests {
 			vec![Editable, Editable, Locked],
 			vec![Editable, AwaitingFunding, AwaitingFunding, Locked],
 		] {
-			let _browser = on(Device::Browser);
+			let _browser = on_phone(Phone::Android, Device::Browser);
 			server(&["escrowNotFound", "escrowNotFinal", "funded"]);
 			let (drafts, asked) = drafts(&answers);
 			let page = open_draft();
@@ -2123,21 +2191,39 @@ mod tests {
 		assert_eq!(looked(Device::Browser, DraftFunding::Locked), 0);
 	}
 
-	/// The page can stay open, but nothing of what they typed is left to read.
+	/// The page can stay open for whoever signed in next. Nothing of what its
+	/// creator typed is left to read, and nobody reads their draft again.
 	#[test]
 	fn a_page_stops_looking_once_its_creator_has_signed_out() {
-		let _browser = on(Device::Browser);
+		let _browser = on_phone(Phone::Android, Device::Browser);
 		server(&["draft"]);
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
 		assert_eq!(screen.buttons(&[OPEN_APP]), [1]);
+		// The next person's page has a client of its own.
+		let client = screen.owner.with(use_query_client);
+		// Every read fails, because calls can't leave a unit test.
+		let reads = || {
+			let action_id = "river".into();
+			client
+				.get_query_state(&query_scope::<GetDraft>(), &GetDraft { action_id }.into())
+				.expect("the creator's draft")
+				.meta
+				.error_update_count
+		};
+		screen.settle();
+		let before = reads();
+		wait(&mut screen, 15);
+		assert_eq!(reads(), before + 1);
 		screen.switch_account();
+		wait(&mut screen, 60);
+		assert_eq!(reads(), before + 1);
 		wait(&mut screen, 3_600);
 		assert!(asked().is_empty(), "nobody is left to ask for");
 	}
 
 	#[test]
 	fn another_try_on_the_phone_is_looked_at_afresh() {
-		let _browser = on(Device::Browser);
+		let _browser = on_phone(Phone::Android, Device::Browser);
 		let l10n = L10n::new(&[]);
 		// This page heard itself that the first try came to nothing.
 		server(&["draft", "funded"]);

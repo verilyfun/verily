@@ -70,7 +70,7 @@ pub(crate) fn captures() -> bool {
 pub(crate) fn opens_wallet() -> bool {
 	#[cfg(test)]
 	{
-		captures() && !is_iphone()
+		captures() && phone() != Some(Phone::Iphone)
 	}
 	#[cfg(not(test))]
 	{
@@ -78,13 +78,30 @@ pub(crate) fn opens_wallet() -> bool {
 	}
 }
 
-/// Whether this browser is an iPhone's.
-fn is_iphone() -> bool {
+/// A kind of phone. Only one of them opens a wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phone {
+	Android,
+	Iphone,
+}
+
+/// The phone that this browser runs on, if it's on one. The width of the page
+/// doesn't tell: a phone can be held sideways, and a window can be narrow.
+fn phone() -> Option<Phone> {
 	#[cfg(test)]
 	{
-		tests::IPHONE.get()
+		tests::BROWSER_OF.get()
 	}
-	#[cfg(all(not(test), target_arch = "wasm32", feature = "web"))]
+	#[cfg(not(test))]
+	{
+		user_agent().as_deref().and_then(phone_of)
+	}
+}
+
+/// What this browser calls itself. The apps have nothing to say here.
+#[cfg(not(test))]
+fn user_agent() -> Option<String> {
+	#[cfg(all(target_arch = "wasm32", feature = "web"))]
 	{
 		use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -93,11 +110,22 @@ fn is_iphone() -> bool {
 			#[wasm_bindgen(thread_local_v2, js_namespace = navigator, js_name = userAgent)]
 			static USER_AGENT: String;
 		}
-		USER_AGENT.with(|agent| agent.contains("iPhone"))
+		Some(USER_AGENT.with(Clone::clone))
 	}
-	#[cfg(not(any(test, all(target_arch = "wasm32", feature = "web"))))]
+	#[cfg(not(all(target_arch = "wasm32", feature = "web")))]
 	{
-		false
+		None
+	}
+}
+
+/// The phone that a browser names in its user agent.
+fn phone_of(user_agent: &str) -> Option<Phone> {
+	if user_agent.contains("iPhone") {
+		Some(Phone::Iphone)
+	} else if user_agent.contains("Android") {
+		Some(Phone::Android)
+	} else {
+		None
 	}
 }
 
@@ -200,25 +228,26 @@ fn live_proof(route: &Route, origin: Option<&str>) -> Element {
 /// in that phone's own browser, and a code on a computer. An iPhone's app can't
 /// open a wallet either, so its browser leads nowhere.
 pub(crate) fn way_to_wallet(action_id: &str) -> Option<Element> {
-	if device() != Device::Browser || is_iphone() {
+	if device() != Device::Browser {
 		return None;
 	}
 	let l10n = use_l10n();
 	let draft = Route::EditAction(EditAction {
 		action: action_id.to_owned(),
 	});
-	let address = page_origin().map(|origin| format!("{origin}{}", draft.href()));
-	Some(
-		View()
-			.class("w-full")
-			.child(View().class("sm:hidden").child(chrome::Quiet(
-				l10n.approve_open_app(),
-				follow(app_link(&draft)),
-				false,
-				935,
-			)))
-			.children(scan(address, l10n.funding_code()).map(|code| code.class("max-sm:hidden"))),
-	)
+	match phone() {
+		Some(Phone::Iphone) => None,
+		Some(Phone::Android) => Some(chrome::Quiet(
+			l10n.approve_open_app(),
+			follow(app_link(&draft)),
+			false,
+			935,
+		)),
+		None => {
+			let address = page_origin().map(|origin| format!("{origin}{}", draft.href()));
+			scan(address, l10n.funding_code())
+		}
+	}
 }
 
 /// Opens `route` in the installed app. Both phone apps take these links.
@@ -270,7 +299,7 @@ pub(crate) fn scan(address: Option<String>, label: &str) -> Option<Element> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{on, on_iphone};
+pub(crate) use tests::{on, on_phone};
 
 #[cfg(test)]
 mod tests {
@@ -285,7 +314,7 @@ mod tests {
 
 	thread_local! {
 		pub(super) static DEVICE: Cell<Device> = const { Cell::new(Device::Phone) };
-		pub(super) static IPHONE: Cell<bool> = const { Cell::new(false) };
+		pub(super) static BROWSER_OF: Cell<Option<Phone>> = const { Cell::new(None) };
 	}
 
 	/// Puts this thread's screens on `device` until the guard goes. The rest of
@@ -297,10 +326,10 @@ mod tests {
 		On
 	}
 
-	/// Like [`on`], for the app or the browser of an iPhone.
+	/// Like [`on`], for the app or the browser of `phone`.
 	#[must_use]
-	pub(crate) fn on_iphone(device: Device) -> On {
-		IPHONE.set(true);
+	pub(crate) fn on_phone(phone: Phone, device: Device) -> On {
+		BROWSER_OF.set(Some(phone));
 		on(device)
 	}
 
@@ -309,7 +338,7 @@ mod tests {
 	impl Drop for On {
 		fn drop(&mut self) {
 			DEVICE.set(Device::Phone);
-			IPHONE.set(false);
+			BROWSER_OF.set(None);
 		}
 	}
 
@@ -325,6 +354,37 @@ mod tests {
 	fn only_the_phone_apps_are_phones() {
 		assert_eq!(BUILT_FOR == Device::Phone, PHONE);
 		assert_eq!(BUILT_FOR == Device::Browser, !cfg!(feature = "native"));
+	}
+
+	#[test]
+	fn a_browser_says_which_phone_it_runs_on() {
+		for (user_agent, phone) in [
+			(
+				"Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) \
+				 Chrome/140.0.0.0 Mobile Safari/537.36",
+				Some(Phone::Android),
+			),
+			(
+				"Mozilla/5.0 (Android 16; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0",
+				Some(Phone::Android),
+			),
+			(
+				"Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 \
+				 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
+				Some(Phone::Iphone),
+			),
+			(
+				"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like \
+				 Gecko) Chrome/140.0.0.0 Safari/537.36",
+				None,
+			),
+			(
+				"Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+				None,
+			),
+		] {
+			assert_eq!(phone_of(user_agent), phone, "{user_agent}");
+		}
 	}
 
 	#[test]

@@ -3843,7 +3843,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Stop the action then`
 	fn editor_reward_stop(&self) -> &'static str;
-	/// Under editorRewardHelp on a server whose rewards run on the test network. It stays there until the reward is funded.
+	/// Under editorRewardHelp on a server whose rewards run on the test network. It goes once the funding has started.
 	///
 	/// `Rewards here use Solana's test network, so this USDC has no value.`
 	fn editor_reward_test_money(&self) -> &'static str;
