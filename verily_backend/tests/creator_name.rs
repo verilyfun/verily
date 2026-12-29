@@ -292,6 +292,50 @@ async fn a_name_nobody_can_have_is_refused_with_what_is_wrong() {
 	}
 }
 
+/// What people see counts, not which characters it's made of.
+#[tokio::test]
+async fn verily_is_refused_in_every_style_and_with_accents() {
+	let world = world().await;
+	let ada = world.person("ada@example.test").await;
+	for name in [
+		"Veríly",
+		"Ve\u{301}rily",
+		"Ｖｅｒｉｌｙ Support",
+		"Ｖ Ｅ Ｒ Ｉ Ｌ Ｙ",
+		"𝐯𝐞𝐫𝐢𝐥𝐲",
+		"𝕍𝔼ℝ𝕀𝕃𝕐 Support",
+		"ⓥⓔⓡⓘⓛⓨ",
+		"⒱⒠⒭⒤⒧⒴",
+		// This accent becomes a space and an accent, and these signs letters.
+		"Ver´ily",
+		"Ver™ily",
+		"™Verily",
+		"℀Verily",
+		// The digit is part of a picture, so the word stands alone.
+		"1\u{fe0f}\u{20e3}Verily",
+	] {
+		assert_invalid(rename(&world, &ada, name).await, "nameReserved");
+	}
+	for name in [
+		"Véronique",
+		"Béverily",
+		"Be\u{301}verily",
+		"Véri Lynn",
+		"Veri ´Lynn",
+		"김민준",
+		"김 민 준",
+		"น้ำ",
+		"℀",
+		"㏂",
+		"´",
+		"¨",
+	] {
+		// It's kept the way they typed it.
+		let named = rename(&world, &ada, name).await.unwrap();
+		assert_eq!(named.name, name);
+	}
+}
+
 /// The name that Google sends is one its owner typed there.
 #[tokio::test]
 async fn a_name_from_the_sign_in_provider_follows_the_same_rules() {

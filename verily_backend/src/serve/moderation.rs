@@ -1238,8 +1238,11 @@ pub async fn report_content(
 	)
 	.await?;
 	// Its owner can change the name before anyone looks, and for an account the
-	// name is all there is to see. Only staff ever read the trail.
-	if let Some(target) = target(&system, &row).await? {
+	// name is all there is to see. Only staff ever read the trail. An attempt
+	// shows nobody the name of whoever makes it, so there's none to keep.
+	if row.target_kind != "attempt"
+		&& let Some(target) = target(&system, &row).await?
+	{
 		audit(tx, row.id, reporter, "named", &target.name()).await?;
 	}
 	case_dto(tx, row, reporter).await

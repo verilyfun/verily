@@ -918,14 +918,9 @@ async fn a_new_name_never_hides_the_one_that_was_reported() {
 		webhook_url: None,
 	};
 	let app = world.call(&scene.creator.identity, app).await.unwrap().app;
-	let attempt = BeginAttempt {
-		action_id: scene.action.clone(),
-	};
-	let attempt = world.call(&scene.reporter.identity, attempt).await.unwrap();
 	let creator = scene.creator.account().to_string();
 	let targets = [
 		("action", scene.action.as_str(), "Mural Fan"),
-		("attempt", &attempt.attempt_id, "Mural Fan"),
 		("account", &creator, "Mural Fan"),
 		("app", &app.id, "Mural club"),
 	];
@@ -965,14 +960,14 @@ async fn a_new_name_never_hides_the_one_that_was_reported() {
 		let detail = scene.detail(&scene.staff, &cases[case].0).await;
 		detail.reported.unwrap().title
 	};
-	assert_eq!([now(2).await, now(3).await], ["Ada", "Reading club"]);
+	assert_eq!([now(1).await, now(2).await], ["Ada", "Reading club"]);
 
 	// Neither side of a case learns what its trail says.
 	for who in [&scene.creator, &scene.reporter] {
 		let told = serde_json::to_string(&scene.mine(who).await).unwrap();
 		assert!(!told.contains("Mural Fan") && !told.contains("Mural club"));
 		let read = GetModerationCase {
-			case_id: cases[2].0.clone(),
+			case_id: cases[1].0.clone(),
 		};
 		assert_forbidden(world.call(&who.identity, read).await, "notReviewer");
 	}
@@ -982,8 +977,34 @@ async fn a_new_name_never_hides_the_one_that_was_reported() {
 		confirmation: "DELETE".into(),
 	};
 	world.call(&scene.creator.identity, close).await.unwrap();
-	assert_eq!(now(2).await, "Closed account");
-	assert_eq!(named(&cases[2].0).await, ["Mural Fan"]);
+	assert_eq!(now(1).await, "Closed account");
+	assert_eq!(named(&cases[1].0).await, ["Mural Fan"]);
+}
+
+/// It's about whoever makes the attempt, and an attempt shows nobody their name.
+/// The creator's is somebody else's, maybe that of whoever sent the report.
+#[tokio::test]
+async fn a_report_about_an_attempt_names_nobody() {
+	let scene = Scene::new().await;
+	let world = &scene.world;
+	for (who, name) in [
+		(&scene.creator, "Mural Fan"),
+		(&scene.reporter, "River Walker"),
+	] {
+		let rename = SetCreatorName { name: name.into() };
+		world.call(&who.identity, rename).await.unwrap();
+	}
+	let attempt = BeginAttempt {
+		action_id: scene.action.clone(),
+	};
+	let attempt = world.call(&scene.reporter.identity, attempt).await.unwrap();
+	for who in [&scene.creator, &scene.reporter] {
+		let category = ReportCategory::Harassment;
+		let case = report(world, who, "attempt", &attempt.attempt_id, category).await;
+		let trail = scene.detail(&scene.staff, &case.unwrap().id).await.audit;
+		let steps: Vec<_> = trail.iter().map(|step| step.action.as_str()).collect();
+		assert_eq!(steps, ["reported"]);
+	}
 }
 
 #[tokio::test]

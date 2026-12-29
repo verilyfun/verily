@@ -41,6 +41,7 @@ solana_kit_core = { workspace = true, features = ["crypto"] }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
+unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }

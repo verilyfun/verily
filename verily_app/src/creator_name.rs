@@ -166,12 +166,15 @@ fn saving(
 			if still_there(sent.clone()) {
 				answer.set(Some(Answer::Refused(refusal(&args.error, l10n))));
 			}
-			if is_final(&args.error) {
+			let signed_out = typed.try_get_untracked().is_none();
+			if signed_out || is_final(&args.error) {
 				return;
 			}
 			// The server can have saved it, and only its answer got lost.
 			Executor::spawn_local(async move {
 				let (name, own) = (query_scope::<GetCreatorName>(), GetCreatorName {}.into());
+				// Or this would wait for a read that began before the save.
+				client.cancel_queries(QueryFilter::key(&name, &own));
 				drop(client.invalidate_query(&name, &own));
 				let now = client.fetch_query(&name, own).await;
 				if now.is_ok_and(|now| !now.placeholder && now.name == sent.trim()) {
@@ -468,6 +471,55 @@ mod tests {
 	}
 
 	#[test]
+	fn an_older_read_does_not_bring_the_old_name_back_after_a_lost_answer() {
+		set_clock(1_800_000_000_000);
+		let asked = Arc::new(Mutex::new(0));
+		let count = asked.clone();
+		// The first read began before the save, and takes longer than the next.
+		let server = QueryScope::new(move |_: Args<GetCreatorName>| {
+			let mut asked = count.lock().unwrap();
+			*asked += 1;
+			let (seconds, name) = if *asked == 1 { (5, "Ada") } else { (1, "Bea") };
+			async move {
+				sleep(Duration::from_secs(seconds)).await;
+				Ok::<_, FnError>(named(name))
+			}
+		})
+		.with_name(query_scope::<GetCreatorName>().name());
+		let owner = Owner::new();
+		let here = owner.with(|| RwSignal::new(true));
+		let lost = Err(FnError::Network("private diagnostic".into()));
+		let (mut server, scope) = (Some(server), slow_to_save(lost));
+		let mut ui = tester(move || {
+			if let Some(server) = server.take() {
+				let client = use_query_client();
+				client.set_query_data(&server, GetCreatorName {}.into(), named("Ada"));
+				drop(client.invalidate_scope(&server));
+			}
+			if here.get() {
+				form(scope.clone())
+			} else {
+				chrome::Body("Create")
+			}
+		});
+		settle();
+		assert_eq!(*asked.lock().unwrap(), 1);
+		ui.enter_text(&field(), "Bea").unwrap();
+		ui.tap(&button(SAVE)).unwrap();
+		here.set(false);
+		ui.pump();
+		for seconds in [1, 1, 10] {
+			advance(Duration::from_secs(seconds));
+			ui.pump();
+		}
+		assert_eq!(*asked.lock().unwrap(), 2);
+		here.set(true);
+		ui.pump();
+		assert!(ui.tree().contains("people see “Bea”."), "{}", ui.tree());
+		assert_eq!(value(&ui), "Bea");
+	}
+
+	#[test]
 	fn an_answer_shows_to_someone_who_left_settings_and_came_back() {
 		let refused = Err(FnError::Invalid("nameReserved".into()));
 		for (answer, role, words, shown) in [
@@ -528,6 +580,13 @@ mod tests {
 			let owner = Owner::new();
 			let shared = crate::Shared::new();
 			let session = shared.clone();
+			let asked = Arc::new(Mutex::new(0));
+			let count = asked.clone();
+			let server = QueryScope::new(move |_: Args<GetCreatorName>| {
+				*count.lock().unwrap() += 1;
+				std::future::ready(Ok::<_, FnError>(named("Bea")))
+			})
+			.with_name(query_scope::<GetCreatorName>().name());
 			let (mut known, scope) = (Some(named("Ada")), slow_to_save(answer));
 			let screen = owner.clone();
 			let render = move || {
@@ -535,8 +594,8 @@ mod tests {
 				screen.with(|| {
 					shared.provide();
 					if let Some(known) = known.take() {
-						let own = query_scope::<GetCreatorName>();
-						use_query_client().set_query_data(&own, GetCreatorName {}.into(), known);
+						let own = GetCreatorName {}.into();
+						use_query_client().set_query_data(&server, own, known);
 					}
 					form(scope.clone())
 				})
@@ -550,6 +609,7 @@ mod tests {
 			advance(Duration::from_secs(60));
 			ui.pump();
 			assert!(!says(&ui, Role::Status, SAVED) && !says(&ui, Role::Alert, FAILED));
+			assert_eq!(*asked.lock().unwrap(), 0, "nobody is left to read it for");
 		}
 	}
 

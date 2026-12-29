@@ -833,7 +833,9 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     reported or one about themselves, and nobody decides one.
   - The trail keeps the name that people saw when the report came in: the
     account's, the App's, or that of the action's creator. Its owner can change
-    the name before a reviewer looks. Only reviewers read the trail.
+    the name before a reviewer looks. An attempt shows nobody the name of
+    whoever makes it, so for one the trail keeps none. Only reviewers read the
+    trail.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
     A decision only counts for the state the reviewer had on screen, so a late

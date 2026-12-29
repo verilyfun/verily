@@ -17,6 +17,9 @@ use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
+use unicode_normalization::UnicodeNormalization;
+use unicode_properties::GeneralCategory;
+use unicode_properties::UnicodeGeneralCategory;
 use verily_api::CreatorName;
 use verily_api::PayoutRow;
 use verily_api::PayoutStatus;
@@ -96,18 +99,27 @@ pub(crate) fn check_creator_name(name: &str) -> Result<String, &'static str> {
 	Ok(name)
 }
 
-/// Whether `name` says "Verily" at the start of one of its words. The case
-/// doesn't matter, and neither does what stands between the letters, seen or
-/// not, so "V.E.R.I.L.Y support" counts and "Beverily" doesn't. A space only
-/// joins two letters that stand alone on either side of it: "V e r i l y-support"
-/// counts, and "Veri Lynn" doesn't.
+/// Whether `name` says "Verily" at the start of one of its words. The case, the
+/// accents and the style of the letters don't matter, and neither does what
+/// stands between them, seen or not, so "V.E.R.I.L.Y support" and "Ｖｅｒíｌｙ"
+/// count, and "Beverily" doesn't. A space only joins two letters that stand
+/// alone on either side of it: "V e r i l y-support" counts, and "Veri Lynn"
+/// doesn't.
 fn reads_as_verily(name: &str) -> bool {
-	let name = name.to_lowercase();
+	// NFKD makes letters of these, but not always letters of the word: "⒱" can
+	// be its "V", and the "TM" of "™Verily" isn't part of it.
+	let sign = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !is_accent(c);
+	says_verily(name) || says_verily(&name.replace(sign, "-"))
+}
+
+fn says_verily(name: &str) -> bool {
 	// Rust takes some characters that show nothing for letters.
 	let between = |c: char| !c.is_alphanumeric() || apps::shows_nothing(c);
-	// Any other white space can be too thin to tell two words apart.
-	let words: Vec<Vec<_>> = name
-		.split([' ', '\u{a0}', '\u{3000}'])
+	// Any other white space can be too thin to tell two words apart. `plain`
+	// makes ordinary spaces of it, so the name is split before that.
+	let words: Vec<_> = name.split([' ', '\u{a0}', '\u{3000}']).map(plain).collect();
+	let words: Vec<Vec<_>> = words
+		.iter()
 		.map(|word| {
 			word.split(between)
 				.filter(|part| !part.is_empty())
@@ -121,6 +133,20 @@ fn reads_as_verily(name: &str) -> bool {
 			let parts = joined.concat();
 			(0..parts.len()).any(|start| parts[start..].concat().starts_with("verily"))
 		})
+}
+
+/// `word` in ordinary small letters, without their accents.
+fn plain(word: &str) -> String {
+	word.nfkd()
+		// Left in, an accent would part the letters around it: "Béverily".
+		.filter(|c| !is_accent(*c))
+		.collect::<String>()
+		// Only now, because "𝐕" has no small letter before it's a "V".
+		.to_lowercase()
+}
+
+fn is_accent(c: char) -> bool {
+	c.general_category() == GeneralCategory::NonspacingMark
 }
 
 /// The signed-in person's payouts, newest first. A payout is only ever
