@@ -5289,9 +5289,9 @@
   "@moderationGone": {
     "description": "Shown when the reported item was deleted."
   },
-  "moderationStep": "{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} other{Changed}}",
+  "moderationStep": "{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} named{Name people saw when it was reported} other{Changed}}",
   "@moderationStep": {
-    "description": "Heading of one step in a report, above the note written with it.",
+    "description": "Heading of one step in a report, above the note written with it. For named, that's the name of the account, the App or the action's creator, which may have changed since.",
     "placeholders": {
       "action": {
         "type": "String"

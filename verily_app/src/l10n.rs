@@ -5255,9 +5255,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What was reported`
 	fn moderation_reported_title(&self) -> &'static str;
-	/// Heading of one step in a report, above the note written with it.
+	/// Heading of one step in a report, above the note written with it. For named, that's the name of the account, the App or the action's creator, which may have changed since.
 	///
-	/// `{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} other{Changed}}`
+	/// `{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} named{Name people saw when it was reported} other{Changed}}`
 	fn moderation_step(&self, action: &str) -> String;
 	/// What kind of thing a report is about, above its reason.
 	///
@@ -11129,6 +11129,7 @@ impl Messages for En {
 			"cleared" => "Cleared".to_owned(),
 			"under_review" => "Taken on by a reviewer".to_owned(),
 			"appealed" => "The owner's appeal".to_owned(),
+			"named" => "Name people saw when it was reported".to_owned(),
 			_ => "Changed".to_owned(),
 		}
 	}
