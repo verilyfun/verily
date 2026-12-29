@@ -242,6 +242,21 @@ async fn a_slug_with_other_characters_or_too_many_is_refused() {
 	assert_eq!(apps(&world, &owner).await.len(), 0);
 }
 
+#[tokio::test]
+async fn an_app_needs_a_name_that_shows_something() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let mut app = create(&world, &owner, "★", "star").await.unwrap();
+	for name in ["\u{fff9}", "\u{fffc} \u{200b}"] {
+		let refused = create(&world, &owner, name, "").await;
+		assert_invalid(refused, "invalidRequest");
+		app.name = name.into();
+		let refused = update(&world, &owner, &app, true).await;
+		assert_invalid(refused, "invalidRequest");
+	}
+	assert_eq!(apps(&world, &owner).await[0].name, "★");
+}
+
 /// Two requests at once, as from a second press: one creator gets one App,
 /// and two creators each get theirs.
 async fn simultaneous_registrations_agree(world: &World) {
