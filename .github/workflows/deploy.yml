@@ -38,10 +38,12 @@ permissions: {}
 
 # Serialize whole main deployment runs so a concurrent duplicate sees the
 # previous run's completed result. The release.published dispatcher uses its
-# own group and never waits for production.
+# own group and never waits for production. `queue: max` keeps every run that
+# waits. Without it, a run that deploys nothing would cancel a waiting release.
 concurrency:
   group: ${{ github.event_name == 'release' && format('release-dispatch-{0}', github.run_id) || 'deploy-production' }}
   cancel-in-progress: false
+  queue: max
 
 env:
   EVENT_NAME: ${{ github.event_name }}

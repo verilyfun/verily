@@ -1836,10 +1836,21 @@ fn graduating_releases_only_what_main_and_staging_have_seen() {
 		"git show origin/main:tool/release_source.sh",
 		"needs: check",
 		"step publish-release --from-ref HEAD --draft",
+		"cancel-in-progress: false\n      queue: max\n",
 	] {
 		assert!(
 			graduate.contains(guard),
 			"graduate.yml must keep its guard {guard}"
+		);
+	}
+	assert!(
+		read(".github/workflows/deploy.yml").contains("cancel-in-progress: false\n  queue: max\n"),
+		"a run that deploys nothing must not cancel a release that waits"
+	);
+	for written in ["**/.monochange/**", "CHANGELOG.md"] {
+		assert!(
+			read("dprint.json").contains(&format!("\"{written}\"")),
+			"monochange writes {written} its own way, and main must stay green after a release"
 		);
 	}
 	assert!(

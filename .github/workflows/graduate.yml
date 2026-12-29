@@ -44,9 +44,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # One at a time. `queue: max` keeps every job that waits. Without it, a
+    # second run would cancel a merged release that waits for its tag.
     concurrency: &one-release
       group: graduate
       cancel-in-progress: false
+      queue: max
     permissions:
       # Uploads the release files. The monochange app writes the commit, and
       # this run proves its repository with an OIDC token.
@@ -70,8 +73,15 @@ jobs:
         run: |
           set -euo pipefail
           ran() {
-            [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$1/statuses?per_page=100" \
-              --jq '[.[] | select(.context == "staging")][0].state // ""')" = success ]
+            local state
+            # No answer must not count as "never ran", or an older commit would
+            # be released without a word.
+            if ! state="$(gh api "repos/$GITHUB_REPOSITORY/commits/$1/statuses?per_page=100" \
+              --jq '[.[] | select(.context == "staging")][0].state // ""')"; then
+              echo "::error::GitHub didn't say whether staging ran $1. Run this workflow again."
+              exit 1
+            fi
+            [ "$state" = success ]
           }
           if [ -n "$COMMIT" ]; then
             if ! commit="$(git rev-parse --verify --quiet --end-of-options "$COMMIT^{commit}")" ||
