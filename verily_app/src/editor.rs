@@ -341,7 +341,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			// server that went back to an older state never says anything newer.
 			if reread.get() != shown {
 				reread.set(shown);
-				existing.refetch();
+				existing.invalidate();
 			}
 		} else if unsaved {
 			// It's published, or its funding has started: no save can succeed.
@@ -553,11 +553,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	};
 	// The first save makes this another page, but nothing on it may move, so this
 	// is settled once a visit. And what becomes of an AI draft has to be seen,
-	// wherever the action is opened.
+	// wherever the action is opened. What shows for that stays for the visit.
 	let is_stored = saved_id.get().is_some();
-	let has_starters = remember_keyed(&key, || !(is_stored || is_copy) || is_described()).get();
-	let has_answer = replacing.is_asking() || !started.text().is_empty();
-	let offers_starters = (has_starters || has_answer) && status.get().is_draft();
+	let has_starters = remember_keyed(&key, || !(is_stored || is_copy) || is_described());
+	if !has_starters.get() && (replacing.is_asking() || !started.text().is_empty()) {
+		has_starters.set(true);
+	}
+	let offers_starters = has_starters.get() && status.get().is_draft();
 	let can_ask_for_draft = move || {
 		let too_short = move || prompt_text.get().trim().chars().count() < 20;
 		if too_short() {

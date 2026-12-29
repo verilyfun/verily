@@ -444,6 +444,32 @@ mod tests {
 		assert_eq!(screen.title(), "Photograph the river at noon");
 	}
 
+	/// It was read before the last save and arrived after it. The draft is read
+	/// again then, and without a network that can take a while.
+	#[test]
+	fn an_answer_that_is_older_than_the_last_save_is_not_copied() {
+		let mut screen = Screen::editing(published(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title("Film the river");
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		}));
+		screen.press(SAVE);
+		screen.settle();
+		screen.later(published(DraftStatus::Draft));
+		assert_eq!(screen.title(), "Film the river");
+
+		go(&mut screen, copy_of("river"));
+		assert_eq!([screen.shows(OF_THE_RIVER), screen.shows(LOADING)], [0, 1]);
+		screen.later(DraftInput {
+			title: "Film the river".into(),
+			revision: Some(2),
+			..published(DraftStatus::Draft)
+		});
+		assert_eq!(screen.title(), "Film the river");
+	}
+
 	#[test]
 	fn what_becomes_of_the_original_leaves_the_copy_alone() {
 		for typed in [None, Some("Film the river")] {

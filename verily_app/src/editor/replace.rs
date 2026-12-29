@@ -294,6 +294,15 @@ pub(super) mod tests {
 		screen.press(template);
 	}
 
+	fn save(screen: &mut Screen, revision: i64) {
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision,
+		}));
+		screen.press(SAVE);
+		screen.settle();
+	}
+
 	/// How often the form asks each question.
 	fn asks(screen: &Screen) -> [usize; 3] {
 		[WITH_LAKE, WITH_DRAFT, CHANGED].map(|text| screen.shows(text))
@@ -636,6 +645,9 @@ pub(super) mod tests {
 		assert_eq!(asks(&screen), [0, 0, 1]);
 		screen.press(KEEP);
 		assert_eq!(screen.title(), "Film the river twice");
+		// The page doesn't move under the button. The next visit is without them.
+		assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [1, 1]);
+		screen.open_from_list("river", DraftStatus::Draft);
 		assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [0, 0]);
 	}
 
@@ -657,12 +669,7 @@ pub(super) mod tests {
 			l10n.editor_verifier_prompt_label(),
 			"The river is visible.",
 		);
-		server_answers::<SaveAction>(Ok(DraftSaved {
-			id: "river".into(),
-			revision: 1,
-		}));
-		screen.press(SAVE);
-		screen.settle();
+		save(&mut screen, 1);
 
 		// The second time the server couldn't draft anything from it.
 		for _ in 0..2 {
@@ -690,16 +697,48 @@ pub(super) mod tests {
 		screen.open_from_list("river", DraftStatus::Draft);
 		assert_eq!(screen.shows(READY), 1);
 		assert_eq!(screen.buttons(&starters), [1, 1]);
-		server_answers::<SaveAction>(Ok(DraftSaved {
-			id: "river".into(),
-			revision: 2,
-		}));
-		screen.press(SAVE);
-		screen.settle();
+		save(&mut screen, 2);
 		screen.open_from_list("river", DraftStatus::Draft);
 		assert_eq!(screen.title(), "Walk around the park");
 		assert_eq!(screen.shows(READY), 0);
 		assert_eq!(screen.buttons(&starters), [0, 0]);
+	}
+
+	/// "Draft ready" can be the only reason that they're there, and each of these
+	/// buttons takes it away.
+	#[test]
+	fn the_ways_to_start_do_not_go_away_under_a_button_that_is_pressed() {
+		for pressed in [DESCRIBE, DRAFT, SAVE] {
+			let mut screen = blank();
+			let l10n = L10n::new(&[]);
+			screen.type_title("Film the river");
+			enter(&mut screen, l10n.editor_place_pin(), "Westminster Bridge");
+			enter(
+				&mut screen,
+				l10n.editor_verifier_prompt_label(),
+				"The river is visible.",
+			);
+			save(&mut screen, 1);
+			describe(&mut screen);
+			server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+			screen.press(DRAFT);
+			screen.press(REPLACE);
+			screen.settle();
+			screen.open_from_list("river", DraftStatus::Draft);
+			assert_eq!(screen.shows(READY), 1, "{pressed}");
+
+			if pressed == SAVE {
+				save(&mut screen, 2);
+			} else {
+				screen.press(pressed);
+			}
+			assert_eq!(screen.shows(READY), 0, "{pressed}");
+			assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [1, 1], "{pressed}");
+			if pressed != DRAFT {
+				screen.open_from_list("river", DraftStatus::Draft);
+				assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [0, 0], "{pressed}");
+			}
+		}
 	}
 
 	#[test]

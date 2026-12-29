@@ -365,9 +365,7 @@ pub(super) mod tests {
 	use std::time::Duration;
 
 	use leptoskit::native::{NativeEvent, NativeKind, Role};
-	use leptoskit::query::{
-		FetchStatus, MutationScope, QueryFilter, RetryPolicy, try_sleep, use_query_client,
-	};
+	use leptoskit::query::{FetchStatus, MutationScope, RetryPolicy, try_sleep, use_query_client};
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
 	use leptoskit::rpc::{Error, Operation};
@@ -1079,11 +1077,10 @@ pub(super) mod tests {
 		assert_eq!(screen.title(), FILM);
 		assert_eq!([screen.shows(SAVED), screen.shows(NEWER)], [1, 0]);
 		// Whoever opens or copies the draft next shouldn't see that either.
-		assert!(screen.is_reading());
-		screen.stop_reading();
+		assert!(screen.is_reading_again());
 		advance(Duration::from_millis(1));
 		screen.answer(action(DraftStatus::Draft));
-		assert!(!screen.is_reading(), "it asks once, not without end");
+		assert!(!screen.is_reading_again(), "it asks once, not without end");
 		screen.type_title(PHOTO);
 		save(&mut screen, 3);
 		screen.settle();
@@ -2425,23 +2422,19 @@ pub(super) mod tests {
 			self.ui.pump();
 		}
 
-		/// Whether the page is asking the server for the draft right now.
-		fn is_reading(&self) -> bool {
+		/// Whether what the app knows of the draft is out of date, and the page is
+		/// asking the server for it.
+		fn is_reading_again(&self) -> bool {
 			let read = GetDraft {
 				action_id: "river".into(),
 			};
 			self.owner.with(|| {
 				use_query_client()
 					.get_query_state(&query_scope::<GetDraft>(), &read.into())
-					.is_some_and(|draft| draft.fetch_status == FetchStatus::Fetching)
+					.is_some_and(|draft| {
+						draft.meta.is_invalidated && draft.fetch_status == FetchStatus::Fetching
+					})
 			})
-		}
-
-		fn stop_reading(&mut self) {
-			self.owner
-				.with(|| use_query_client().cancel_queries(QueryFilter::all()));
-			self.settle();
-			assert!(!self.is_reading());
 		}
 
 		/// The server's next answer about the action, some time after the last.
