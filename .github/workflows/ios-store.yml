@@ -8,9 +8,11 @@ run-name: ios-store ${{ github.event.workflow_run.head_sha || github.sha }}
 # Signing only. Never uploads or publishes the signed IPA. The checkout always
 # uses an immutable workflow_run head_sha (or main HEAD for manual dispatch),
 # and every protected path runs in main context so the ios-store environment
-# stays restricted to main. It requires an exact stable release tag on
-# origin/main, a published, non-draft, non-prerelease GitHub release, passed
-# signing readiness, and deduplicates both automatic routes for the same SHA.
+# stays restricted to main. It requires an exact stable release tag on a commit
+# of origin/main or on a release cut of one (tool/release_source.sh), a
+# published, non-draft, non-prerelease GitHub release, signing readiness that
+# passed on the main commit, and deduplicates both automatic routes for the
+# same SHA.
 on:
   workflow_run:
     workflows: [release, store-release-published]
@@ -160,8 +162,11 @@ jobs:
             die "working tree has tracked modifications; refusing non-immutable source"
           git show-ref --verify --quiet refs/remotes/origin/main ||
             die "origin/main is missing; fetch full history before building or releasing"
-          git merge-base --is-ancestor "$sha" refs/remotes/origin/main ||
-            die "commit $sha is not on origin/main; refusing an unmerged commit"
+          # The copy on main decides, never the one in the release it checks.
+          release_source="$(git show refs/remotes/origin/main:tool/release_source.sh 2>/dev/null)" ||
+            die "origin/main has no tool/release_source.sh"
+          source_sha="$(bash -c "$release_source" release_source.sh "$sha")" ||
+            die "commit $sha is not on origin/main, and no release cut of it; refusing an unmerged commit"
 
           metadata="$(bash tool/store/check_release_version.sh --root "$PWD" --format values)" ||
             die "release version metadata check failed"
@@ -283,7 +288,7 @@ jobs:
                 exit 0
               fi
             fi
-            bash tool/store/check_signing_readiness.sh "$sha" ||
+            bash tool/store/check_signing_readiness.sh "$source_sha" ||
               die "signing readiness did not succeed for release commit $sha"
             is_release=true
           fi
@@ -420,7 +425,10 @@ jobs:
           [[ $(git rev-parse HEAD) == "$EXPECTED_SHA" ]] || die "checked out commit does not match the verified SHA"
           [[ -z "$(git status --porcelain)" ]] || die "checkout has working tree changes"
           git cat-file -e "$EXPECTED_SHA^{commit}" 2>/dev/null || die "verified commit is missing"
-          git merge-base --is-ancestor "$EXPECTED_SHA" "$origin_main" || die "verified commit is not on origin/main"
+          release_source="$(git show "$origin_main:tool/release_source.sh" 2>/dev/null)" ||
+            die "origin/main has no tool/release_source.sh"
+          source_sha="$(bash -c "$release_source" release_source.sh "$EXPECTED_SHA")" ||
+            die "verified commit is not on origin/main, and no release cut of it"
           tag_commit="$(git rev-parse --verify "refs/tags/v${EXPECTED_VERSION}^{commit}" 2>/dev/null)" || die "missing release tag v$EXPECTED_VERSION"
           [[ $tag_commit == "$EXPECTED_SHA" ]] || die "release tag does not point to the verified immutable SHA"
           bash tool/store/check_release_version.sh --root "$PWD" \
@@ -461,7 +469,7 @@ jobs:
           app_name="$(toml_value leptoskit.toml '[app]' name)" || die "leptoskit.toml is missing [app].name"
           bundle_id="$(toml_value leptoskit.toml '[native]' package_id)" || die "leptoskit.toml is missing [native].package_id"
           [[ $app_name == "$EXPECTED_APP_NAME" && $bundle_id == "$EXPECTED_BUNDLE_ID" ]] || die "leptoskit.toml app identity does not match preflight"
-          bash tool/store/check_signing_readiness.sh "$EXPECTED_SHA" ||
+          bash tool/store/check_signing_readiness.sh "$source_sha" ||
             die "signing readiness did not succeed for release commit $EXPECTED_SHA"
           printf 'Re-verified immutable release commit %s tag v%s build %s via %s and signing readiness before repository scripts.\n' "$EXPECTED_SHA" "$EXPECTED_VERSION" "$EXPECTED_BUILD_NUMBER" "$route"
 

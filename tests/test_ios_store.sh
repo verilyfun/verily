@@ -134,7 +134,7 @@ for needle in "github.repository == 'verilyfun/verily'" "github.ref == 'refs/hea
 	"github.event.workflow_run.head_sha"; do
 	need "$preflight_job" "$needle" "preflight source guard"
 done
-for needle in "git merge-base --is-ancestor" "refs/remotes/origin/main" "refs/tags/" \
+for needle in "refs/remotes/origin/main:tool/release_source.sh" "refs/tags/" \
 	"gh api" "tool/store/check_release_version.sh" "fun.verily.app" \
 	".draft == false" ".prerelease == false" ".published_at | type) == \"string\"" \
 	"tool/store/check_signing_readiness.sh" \
@@ -165,7 +165,8 @@ need "$signed_job" "Re-verify immutable origin commit, tag and checked-in versio
 need "$signed_job" "bash tool/store/check_release_version.sh --root \"\$PWD\"" "signed metadata recheck"
 need "$signed_job" "route=release-signal" "signed published signal reverify"
 need "$signed_job" "WORKFLOW_PATH == .github/workflows/store-release-published.yml" "signed signal path reverify"
-need "$signed_job" "bash tool/store/check_signing_readiness.sh \"\$EXPECTED_SHA\"" "signed protected readiness recheck"
+need "$signed_job" "bash tool/store/check_signing_readiness.sh \"\$source_sha\"" "signed protected readiness recheck"
+need "$signed_job" 'git show "$origin_main:tool/release_source.sh"' "signed job asks the copy of the check on main"
 need "$signed_job" "GH_TOKEN: \${{ github.token }}" "signed readiness read token"
 need "$signed_job" "bash tool/store/ios/release.sh signed-build" "signed build script"
 need "$signed_job" "bash tool/store/ios/install-tools.sh --with-monosecret" "signed tool install"
@@ -424,6 +425,7 @@ EOF
 	cp "$ROOT/ios/Info.plist" "$dir/ios/Info.plist"
 	cp "$ROOT/tool/store/check_release_version.sh" "$dir/tool/store/check_release_version.sh"
 	cp "$ROOT/tool/store/check_signing_readiness.sh" "$dir/tool/store/check_signing_readiness.sh"
+	cp "$ROOT/tool/release_source.sh" "$dir/tool/release_source.sh"
 	git -C "$dir" add .
 	git -C "$dir" commit -q -m "fixture"
 	git -C "$dir" update-ref refs/remotes/origin/main HEAD
@@ -432,8 +434,8 @@ EOF
 run_gate() {
 	local repo="$1" event="$2" sha="$3" dry_run="$4" release_json="${5:-}" head_branch="${6:-v0.1.0}"
 	local readiness_runs readiness_jobs env_name path wf_event ref=refs/heads/main
-	readiness_runs="${MOCK_READINESS_RUNS:-$(jq -cn --arg sha "$sha" '{workflow_runs:[{id:12,head_sha:$sha,head_branch:"main",event:"push",path:".github/workflows/signing-readiness.yml",repository:{full_name:"verilyfun/verily"},head_repository:{full_name:"verilyfun/verily"},status:"completed",conclusion:"success",run_number:1,run_attempt:1,run_started_at:"2026-01-01T00:00:00Z"}]}')}"
-	readiness_jobs="${MOCK_READINESS_JOBS:-$(printf '%s\n' 'Reject inherited signing token' 'Android Play signing token present' 'iOS signing token present' | jq -R --arg sha "$sha" '{name:.,head_sha:$sha,status:"completed",conclusion:"success"}' | jq -s '{jobs:.}')}"
+	readiness_runs="${MOCK_READINESS_RUNS:-$(jq -cn --arg sha "${READY_SHA:-$sha}" '{workflow_runs:[{id:12,head_sha:$sha,head_branch:"main",event:"push",path:".github/workflows/signing-readiness.yml",repository:{full_name:"verilyfun/verily"},head_repository:{full_name:"verilyfun/verily"},status:"completed",conclusion:"success",run_number:1,run_attempt:1,run_started_at:"2026-01-01T00:00:00Z"}]}')}"
+	readiness_jobs="${MOCK_READINESS_JOBS:-$(printf '%s\n' 'Reject inherited signing token' 'Android Play signing token present' 'iOS signing token present' | jq -R --arg sha "${READY_SHA:-$sha}" '{name:.,head_sha:$sha,status:"completed",conclusion:"success"}' | jq -s '{jobs:.}')}"
 	case "$event" in
 	workflow_run) env_name=workflow_run; path=.github/workflows/release.yml; wf_event=push ;;
 	release-signal) env_name=workflow_run; path=.github/workflows/store-release-published.yml; wf_event=release ;;
@@ -635,6 +637,61 @@ if run_gate "$nonmain" workflow_dispatch "$nonmain_sha" true "" ""; then
 	fail "inline gate accepted commit outside origin/main"
 fi
 need "$(cat "$TMP/gate.out")" "not on origin/main" "non-main ancestry rejection"
+
+# A graduated release never lands on main. Its commit only sets the version of
+# the main commit it was cut from.
+make_cut() {
+	local dir="$1" base file
+	base="$(git -C "$dir" rev-parse HEAD)"
+	printf 'later\n' >"$dir/later.txt"
+	git -C "$dir" add later.txt; git -C "$dir" commit -q -m "feat: later"
+	git -C "$dir" update-ref refs/remotes/origin/main HEAD
+	git -C "$dir" checkout -q --detach "$base"
+	for file in Cargo.toml leptoskit.toml; do
+		sed 's/^version = "0\.1\.0"$/version = "0.2.0"/' "$dir/$file" >"$TMP/cut-file"
+		cat "$TMP/cut-file" >"$dir/$file"
+	done
+	replace_lock_root_version "$dir/Cargo.lock" 0.2.0
+	printf '{\n  "build": 43\n}\n' >"$dir/build.json"
+	mkdir -p "$dir/.monochange/releases/abc"
+	printf '{"version":"0.2.0","cut_base_commit":"%s"}\n' "$base" >"$dir/.monochange/releases/abc/release.json"
+}
+commit_cut() {
+	git -C "$1" add -A; git -C "$1" commit -q -m "chore(release): release v0.2.0"
+	git -C "$1" tag -a v0.2.0 -m "release fixture"
+	git -C "$1" rev-parse HEAD
+}
+CUT_RELEASE_JSON='{"tag_name":"v0.2.0","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}'
+
+cut_repo="$TMP/gate-cut"
+cut_base="$(make_gate_repo "$cut_repo")"
+make_cut "$cut_repo"
+cut_sha="$(commit_cut "$cut_repo")"
+if ! READY_SHA="$cut_base" run_gate "$cut_repo" release-signal "$cut_sha" false "$CUT_RELEASE_JSON" v0.2.0; then
+	cat "$TMP/gate.out" >&2
+	fail "inline gate rejected a graduated release"
+fi
+file_has "$TMP/github.out" "sha=$cut_sha" "graduated release sha output"
+file_has "$TMP/github.out" "version=0.2.0" "graduated release version output"
+file_has "$TMP/github.out" "build_number=43" "graduated release build output"
+file_has "$TMP/github.out" "is_release=true" "graduated release is signed"
+file_has "$TMP/gh.log" "signing-readiness.yml/runs?head_sha=$cut_base" "readiness of the main commit"
+if READY_SHA="$cut_sha" run_gate "$cut_repo" release-signal "$cut_sha" false "$CUT_RELEASE_JSON" v0.2.0; then
+	fail "inline gate accepted a graduated release of a commit that wasn't ready"
+fi
+need "$(cat "$TMP/gate.out")" "no signing-readiness run exists for $cut_base" "graduated release readiness rejection"
+
+forged_repo="$TMP/gate-forged-cut"
+forged_base="$(make_gate_repo "$forged_repo")"
+make_cut "$forged_repo"
+# The release's own copy of the check must not decide.
+printf '#!/usr/bin/env bash\necho %s\n' "$forged_base" >"$forged_repo/tool/release_source.sh"
+forged_sha="$(commit_cut "$forged_repo")"
+if READY_SHA="$forged_base" run_gate "$forged_repo" release-signal "$forged_sha" false "$CUT_RELEASE_JSON" v0.2.0; then
+	fail "inline gate accepted a forged cut"
+fi
+need "$(cat "$TMP/gate.out")" "is not a release cut of $forged_base" "forged cut rejection"
+[[ ! -s $TMP/gh.log ]] || fail "inline gate queried GitHub for a forged cut"
 
 mismatch="$TMP/gate-mismatch"
 mismatch_sha="$(make_gate_repo "$mismatch" 0.1.0 0.2.0)"
