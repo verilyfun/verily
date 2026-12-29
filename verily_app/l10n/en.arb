@@ -4544,6 +4544,22 @@
   "@signInFailed": {
     "description": "Shown when sign-in fails. Never shows technical detail."
   },
+  "signInEmailInUse": "You already have a Verily account with that email address. Enter it here, and we'll email you a code to sign in.",
+  "@signInEmailInUse": {
+    "description": "Above the button that emails a code, after someone chose another way to sign in, such as Google, whose email address already has a Verily account. It isn't an error."
+  },
+  "signInProviderCancelled": "You're not signed in yet. Try again, or use your email.",
+  "@signInProviderCancelled": {
+    "description": "Shown after someone stopped signing in with another account, such as Google."
+  },
+  "signInProviderExpired": "That took too long. Try again, or use your email.",
+  "@signInProviderExpired": {
+    "description": "Shown when someone took too long to sign in with another account, such as Google."
+  },
+  "signInProviderFailed": "That didn't sign you in. Try again, or use your email.",
+  "@signInProviderFailed": {
+    "description": "Shown when signing in with another account, such as Google, failed for any other reason."
+  },
   "signInUnavailable": "Sign-in isn't available in this build.",
   "@signInUnavailable": {
     "description": "Shown when no sign-in method is configured."

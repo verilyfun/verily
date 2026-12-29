@@ -6327,6 +6327,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `you@example.com`
 	fn sign_in_email_hint(&self) -> &'static str;
+	/// Above the button that emails a code, after someone chose another way to sign in, such as Google, whose email address already has a Verily account. It isn't an error.
+	///
+	/// `You already have a Verily account with that email address. Enter it here, and we'll email you a code to sign in.`
+	fn sign_in_email_in_use(&self) -> &'static str;
 	/// Help after the sign-in email address was refused.
 	///
 	/// `Enter a valid email address.`
@@ -6399,6 +6403,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `One uppercase letter`
 	fn sign_in_password_uppercase(&self) -> &'static str;
+	/// Shown after someone stopped signing in with another account, such as Google.
+	///
+	/// `You're not signed in yet. Try again, or use your email.`
+	fn sign_in_provider_cancelled(&self) -> &'static str;
+	/// Shown when someone took too long to sign in with another account, such as Google.
+	///
+	/// `That took too long. Try again, or use your email.`
+	fn sign_in_provider_expired(&self) -> &'static str;
+	/// Shown when signing in with another account, such as Google, failed for any other reason.
+	///
+	/// `That didn't sign you in. Try again, or use your email.`
+	fn sign_in_provider_failed(&self) -> &'static str;
 	/// Shown when sign-in is rate limited.
 	///
 	/// `Too many tries. Wait a minute and try again.`
@@ -12078,6 +12094,9 @@ impl Messages for En {
 	fn sign_in_email_hint(&self) -> &'static str {
 		"you@example.com"
 	}
+	fn sign_in_email_in_use(&self) -> &'static str {
+		"You already have a Verily account with that email address. Enter it here, and we'll email you a code to sign in."
+	}
 	fn sign_in_email_invalid(&self) -> &'static str {
 		"Enter a valid email address."
 	}
@@ -12131,6 +12150,15 @@ impl Messages for En {
 	}
 	fn sign_in_password_uppercase(&self) -> &'static str {
 		"One uppercase letter"
+	}
+	fn sign_in_provider_cancelled(&self) -> &'static str {
+		"You're not signed in yet. Try again, or use your email."
+	}
+	fn sign_in_provider_expired(&self) -> &'static str {
+		"That took too long. Try again, or use your email."
+	}
+	fn sign_in_provider_failed(&self) -> &'static str {
+		"That didn't sign you in. Try again, or use your email."
 	}
 	fn sign_in_rate_limited(&self) -> &'static str {
 		"Too many tries. Wait a minute and try again."
