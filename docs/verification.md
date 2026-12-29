@@ -931,7 +931,8 @@ The Do list and map share the same signed-in catalogue. Both look at 500
 active actions, apply the same opening, capacity, safety and proof filters,
 leave out what its App can't confirm, and take up to 50 results. Those are the
 500 closest for Nearby and the 500 newest otherwise, so a busy catalogue never
-hides an action next door.
+hides an action next door. An agent's `list_open_actions` gives the 20 newest of
+the same catalogue.
 `list_action_map` returns only the action
 ID, a 0.005° grid cell and an optional distance for each placed result.
 Actions without coordinates stay in the list. Switching views needs no

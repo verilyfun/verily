@@ -108,7 +108,7 @@ that controls your browser can't confirm its own request either.
 
 | Tool                       | Needs              | What it does                                            |
 | -------------------------- | ------------------ | ------------------------------------------------------- |
-| `list_open_actions`        | `verily:catalogue` | Lists open actions: path, proof kinds, closing time     |
+| `list_open_actions`        | `verily:catalogue` | Lists what people can start: path, proofs, closing time |
 | `get_open_action`          | `verily:catalogue` | Reads one open action                                   |
 | `list_my_attempt_statuses` | `verily:progress`  | Lists your own recent attempts and their status         |
 | `list_templates`           | `verily:create`    | Lists ready-made drafts to start from                   |
@@ -131,13 +131,15 @@ For your own actions, `state` says where each one stands:
 | `draft_needs_funding` | Not published, and you have to fund its reward first        |
 | `not_yet_open`        | Published, but its opening date is still ahead              |
 | `live`                | Published and open. This is the only state people can start |
+| `app_unavailable`     | Its App is off or can't confirm it, so nobody can start it  |
 | `paused`              | You paused it, and you can resume it                        |
 | `closed`              | Its closing date has passed. It can't open again            |
 | `full`                | It has every completion it takes. It can't open again       |
 | `completed`           | It's finished                                               |
 | `held`                | Hidden for safety. Only you see it, and its page says why   |
 
-An action that an App confirms can be `live` while the App is turned off.
+`list_open_actions` leaves out what people can't start, and `get_open_action`
+refuses it. Verily's own list and pages use the same rule.
 
 A refusal says what to change, such as "title must have 1 to 128 characters".
 Text written by other people is checked for prompt injection before an agent
@@ -221,9 +223,10 @@ header. Direct browser calls are same-origin by default.
 
 Leaving scope out during registration or authorization gives
 `verily:catalogue` only. Ask for every permission your client can use: the
-person picks which to allow, and may allow fewer. The lists return up to 20
-results from the latest 100 candidates. Resolve paths on the app origin and
-open them in Verily without forwarding the token.
+person picks which to allow, and may allow fewer. `list_open_actions` returns
+up to 20 of the newest actions that people can start, and
+`list_my_attempt_statuses` up to 20 of your latest 100 attempts. Resolve paths
+on the app origin and open them in Verily without forwarding the token.
 
 A propose tool returns the request as structured content, plus the QR code
 twice: as a PNG image, and as text for a terminal. Show either one, or the

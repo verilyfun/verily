@@ -10,7 +10,6 @@ mod qr;
 mod refusals;
 mod shapes;
 
-use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::Router;
@@ -44,17 +43,15 @@ use leptoskit_mcp::Result;
 use leptoskit_mcp::Server;
 use serde_json::Value;
 use serde_json::json;
-use verily_shared::ActionDefinitionStatus;
+use verily_api::ActionFilter;
 
+use self::refusals::failed;
 use super::attempts::status_of;
-use super::catalogue::is_open;
+use super::catalogue::available;
 use super::moderation::held_targets;
-use super::name;
 use super::proof_kind;
 use super::require_active;
-use super::requirements;
 use crate::BackendHandle;
-use crate::schema::ActionRow;
 use crate::schema::Attempt;
 
 leptoskit_mcp::levels! {
@@ -287,33 +284,23 @@ where
 }
 
 async fn open_actions(db: &Db) -> Result<Value> {
-	let actions = ActionRow::query()
-		.filter(|row| row.status.eq(name(&ActionDefinitionStatus::Active)))
-		.order_by(|row| row.created_at.desc())
-		.limit(100)
-		.all(db)
-		.await?;
-	let held = held_targets(db, "action", actions.iter().map(|row| row.id.to_string())).await?;
-	let now = Utc::now();
-	let mut catalogue = Vec::new();
-	for action in actions
-		.iter()
-		.filter(|row| is_open(row, now) && !held.contains(&row.id.to_string()))
+	let actions = available(db, ActionFilter::All, None, None)
+		.await
+		.map_err(|error| failed(&error))?;
+	// Titles, places and instructions can contain both PII and injected
+	// instructions. Only server-defined enums and typed fields cross over.
+	let catalogue = actions
+		.into_iter()
 		.take(PAGE)
-	{
-		// Titles, places and instructions can contain both PII and injected
-		// instructions. Only server-defined enums and typed fields cross over.
-		let proofs = requirements(action)
-			.map_err(|_| McpError::internal("Invalid action"))?
-			.into_iter()
-			.map(|proof| proof_kind(proof.kind))
-			.collect::<Vec<_>>();
-		catalogue.push(json!({
-			"action_path": format!("/actions/{}", action.id),
-			"proof_kinds": proofs,
-			"closes_at": action.closes_at,
-		}));
-	}
+		.map(|row| {
+			let proofs = row.requirements.into_iter();
+			json!({
+				"action_path": format!("/actions/{}", row.action.id),
+				"proof_kinds": proofs.map(|proof| proof_kind(proof.kind)).collect::<Vec<_>>(),
+				"closes_at": row.action.closes_at,
+			})
+		})
+		.collect::<Vec<_>>();
 	Ok(json!({ "actions": catalogue }))
 }
 
