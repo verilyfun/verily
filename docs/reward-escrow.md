@@ -323,9 +323,10 @@ answer `rewardAfterClosing`. A funded draft keeps its dates, also after its rewa
 has ended, and publishing it answers `poolEnded` then. So its creator ends the
 reward and posts another action. A draft whose App can't confirm it can't be
 published, so it can't be funded either: `prepare_reward_funding` answers
-`appUnavailable`, also for a pool that already waits for its escrow. None of these
-rules ever keeps a reward from being confirmed, ended or closed. The ones about
-dates don't keep a paused action from resuming.
+`appUnavailable`, also for a pool that already waits for its escrow. While a draft
+is held for safety, both answer `safetyHold`. None of these rules ever keeps a
+reward from being confirmed, ended or closed. The ones about dates don't keep a
+paused action from resuming.
 
 **An escrow that doesn't match gives its money back.** `confirm_reward_funding`
 refuses it, so nobody ever earns anything from it, and the pool keeps waiting.

@@ -100,6 +100,10 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 			 in Verily, and you can prepare a new action with a later date."
 				.to_owned()
 		}
+		"draftClosed" => {
+			"schedule.closes_at has passed, so the action would be over at once. Choose a later date."
+				.to_owned()
+		}
 		"rewardsUnavailable" => {
 			"Rewards aren't available right now. Propose it without a reward, or try later."
 				.to_owned()
@@ -111,7 +115,9 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 				.to_owned()
 		}
 		"appUnavailable" => {
-			"That partner app isn't one of this person's active apps in Verily.".to_owned()
+			"That partner app isn't one of this person's active apps in Verily, or it can't confirm \
+			 this action as it is. The person can check it under Your Apps, in Verily."
+				.to_owned()
 		}
 		"revisionConflict" => {
 			"The action isn't in the state you expected. Read it again with get_my_action."

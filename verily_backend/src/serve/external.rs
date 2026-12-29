@@ -146,9 +146,14 @@ pub(super) async fn confirming_app(
 
 /// Whether an App that is in use can confirm this action.
 fn may_confirm(app: &VerilyAppRow, action: &ActionRow, rule: &ActionRequirementView) -> bool {
-	action.creator_id == app.owner_id.uuid()
-		&& !app.name.chars().any(unsafe_display_char)
-		&& (rule.app_verification_mode != Some(AppVerificationMode::Pull) || can_pull(app))
+	action.creator_id == app.owner_id.uuid() && can_confirm(app, rule.app_verification_mode)
+}
+
+/// Whether an App that is in use can confirm its owner's actions in this way.
+/// Saving, funding, publishing and resuming go by this too.
+pub(super) fn can_confirm(app: &VerilyAppRow, mode: Option<AppVerificationMode>) -> bool {
+	!app.name.chars().any(unsafe_display_char)
+		&& (mode != Some(AppVerificationMode::Pull) || can_pull(app))
 }
 
 /// Which of these actions need an App that can't confirm them, by the same rule

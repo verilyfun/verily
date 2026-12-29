@@ -29,8 +29,8 @@ use super::db;
 use super::parse_id;
 use super::proof_kind;
 use super::unsafe_text;
-use crate::partner_http::validate_outbound_url;
 use crate::schema::VerilyAppRow;
+use crate::serve::external::can_confirm;
 use crate::serve::in_use;
 
 fn invalid() -> rpc::Error {
@@ -334,15 +334,7 @@ pub(crate) async fn authorize_app(
 		.await
 		.map_err(db)?
 		.ok_or_else(unavailable)?;
-	if !in_use(connection, &app).await? {
-		return Err(unavailable());
-	}
-	if mode == Some(AppVerificationMode::Pull)
-		&& app
-			.webhook_url
-			.as_deref()
-			.is_none_or(|url| validate_outbound_url(url).is_err())
-	{
+	if !in_use(connection, &app).await? || !can_confirm(&app, mode) {
 		return Err(unavailable());
 	}
 	Ok(())

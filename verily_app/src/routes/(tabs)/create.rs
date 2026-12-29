@@ -249,6 +249,7 @@ fn next_step(row: &DraftRow, l10n: &L10n) -> Option<&'static str> {
 		Some(DraftBlock::AppUnavailable) => l10n.hub_draft_app(),
 		Some(DraftBlock::AppUnavailableLocked) if row.has_escrow => l10n.hub_draft_app_take_back(),
 		Some(DraftBlock::AppUnavailableLocked) => l10n.hub_draft_app_copy(),
+		Some(DraftBlock::FundingUnsettled) => l10n.hub_draft_funding(),
 	})
 }
 
@@ -782,7 +783,9 @@ mod tests {
 	/// work before that.
 	#[test]
 	fn a_draft_that_cannot_go_live_says_why_and_what_to_do() {
-		use DraftBlock::{AppUnavailable, AppUnavailableLocked, Closed, Other, RewardEnded};
+		use DraftBlock::{
+			AppUnavailable, AppUnavailableLocked, Closed, FundingUnsettled, Other, RewardEnded,
+		};
 		const CLOSED: &str =
 			"Its closing date has passed. Choose a later one before you publish it.";
 		const CLOSED_TAKE_BACK: &str = "It closed before it was published. Take your money back \
@@ -797,7 +800,9 @@ mod tests {
 			or take your money back under “Your reward” and make a copy.";
 		const APP_COPY: &str = "Its App can't confirm it, so it can't go live. Check the App, or \
 			make a copy with another one.";
-		const LINES: [&str; 9] = [
+		const FUNDING: &str = "It can't go live as it is, and it can't change while its funding \
+			is being checked. Open it to see whether your money arrived.";
+		const LINES: [&str; 10] = [
 			CLOSED,
 			CLOSED_TAKE_BACK,
 			CLOSED_COPY,
@@ -805,6 +810,7 @@ mod tests {
 			APP,
 			APP_TAKE_BACK,
 			APP_COPY,
+			FUNDING,
 			READY,
 			NEEDS_FUNDING,
 		];
@@ -827,6 +833,7 @@ mod tests {
 			(AppUnavailableLocked, false, RUNNING, Some(APP_TAKE_BACK), 1),
 			(AppUnavailableLocked, false, ENDED, Some(APP_TAKE_BACK), 1),
 			(AppUnavailableLocked, false, TAKEN_BACK, Some(APP_COPY), 1),
+			(FundingUnsettled, false, UNFUNDED, Some(FUNDING), 0),
 			// A newer server knows why, so this build at least promises nothing.
 			(Other, false, RUNNING, None, 0),
 			(Other, false, UNFUNDED, None, 0),
@@ -1085,8 +1092,8 @@ mod tests {
 		ui.tap(&button("Publish")).unwrap();
 		crate::test_runtime::settle();
 		ui.pump();
-		let said = "The App that confirms this action is turned off or has no webhook \
-			address. Check it under Your Apps, or post a new action with another App.";
+		let said = "The App that confirms this action can't do that right now. Check it under \
+			Your Apps, or post a new action with another App.";
 		ui.find(&Finder::aria_role(AriaRole::Alert, said)).unwrap();
 		assert!(ui.find_all(&Finder::text(FAILED)).is_empty());
 	}

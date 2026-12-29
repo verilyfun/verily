@@ -517,7 +517,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		let blocked_by = is_draft(&action)
 			.then(|| draft_block(&opportunity, unconfirmable.contains(&action.id), now))
 			.flatten();
-		let row = draft_row(action, &opportunity, availability, uptake);
+		let row = draft_row(action, &opportunity, availability, uptake, now);
 		rows.push(DraftRow { blocked_by, ..row });
 	}
 	Ok(rows)
@@ -530,8 +530,8 @@ fn draft_row(
 	opportunity: &ActionOpportunity,
 	availability: ActionAvailability,
 	uptake: Option<ActionUptake>,
+	now: chrono::DateTime<Utc>,
 ) -> DraftRow {
-	let now = Utc::now();
 	let (rewarded, funded) = reward_state(opportunity, now);
 	DraftRow {
 		id: action.id.to_string(),
@@ -577,9 +577,10 @@ pub async fn pause_action(
 	let opportunity = store::opportunity(cx.tx(), &backend.rewards, &action, creator.uuid())
 		.await
 		.map_err(into_rpc)?;
-	let availability = standings(cx.tx(), from_ref(&action), Utc::now()).await?[&action.id];
+	let now = Utc::now();
+	let availability = standings(cx.tx(), from_ref(&action), now).await?[&action.id];
 	// The list asks again after a pause, which doesn't change any count.
-	Ok(draft_row(action, &opportunity, availability, None))
+	Ok(draft_row(action, &opportunity, availability, None, now))
 }
 
 /// Saves a new draft, or replaces the version of the creator's own that they
@@ -1413,24 +1414,31 @@ fn was_funded(reward: &RewardSummary) -> bool {
 /// it follow, too.
 ///
 /// A funded reward that has ended is in nobody's way: until the draft closes, it
-/// goes live without it.
+/// goes live without it. While one waits for its escrow, nothing in the draft can
+/// change, so the creator has to wait for that before they can put anything right.
 fn draft_block(
 	opportunity: &ActionOpportunity,
 	app_unavailable: bool,
 	now: chrono::DateTime<Utc>,
 ) -> Option<DraftBlock> {
 	let reward = opportunity.reward.as_ref();
-	if has_closed(opportunity, now) {
-		Some(DraftBlock::Closed)
+	let block = if has_closed(opportunity, now) {
+		DraftBlock::Closed
 	} else if reward.is_some_and(|reward| !was_funded(reward) && reward.expires_at <= now) {
-		Some(DraftBlock::RewardEnded)
+		DraftBlock::RewardEnded
 	} else if !app_unavailable {
-		None
+		return None;
 	} else if reward.is_some_and(was_funded) {
-		Some(DraftBlock::AppUnavailableLocked)
+		DraftBlock::AppUnavailableLocked
 	} else {
-		Some(DraftBlock::AppUnavailable)
-	}
+		DraftBlock::AppUnavailable
+	};
+	let waits = reward.is_some_and(|reward| reward.status == RewardPoolStatus::AwaitingFunding);
+	Some(if waits {
+		DraftBlock::FundingUnsettled
+	} else {
+		block
+	})
 }
 
 /// Snap even a custom client's search to the public grid.

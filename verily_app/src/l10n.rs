@@ -2877,7 +2877,7 @@ pub trait Messages: Send + Sync {
 	fn editor_app_trust(&self, app_name: &str) -> String;
 	/// Shown when an action can't go live because of its App, and the action can't be changed any more.
 	///
-	/// `The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.`
+	/// `The App that confirms this action can't do that right now. Check it under Your Apps, or post a new action with another App.`
 	fn editor_app_unavailable(&self) -> &'static str;
 	/// Shown when the creator's Apps fail to load.
 	///
@@ -4339,6 +4339,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It closed before it was published. Take your money back under “Your reward”, then make a copy to post it again.`
 	fn hub_draft_closed_take_back(&self) -> &'static str;
+	/// Creator's list: on a draft that has closed, whose reward's end has passed or whose App can't confirm it, while a wallet that was asked to fund its reward could still have done it. Replaces hubDraftClosed, hubDraftRewardEnded and hubDraftApp until that is known.
+	///
+	/// `It can't go live as it is, and it can't change while its funding is being checked. Open it to see whether your money arrived.`
+	fn hub_draft_funding(&self) -> &'static str;
 	/// Creator's list: on a draft whose reward was never funded and would be over already. The action itself hasn't closed.
 	///
 	/// `Its reward's end date has passed. Choose a later one before you fund it.`
@@ -9279,7 +9283,7 @@ impl Messages for En {
 		format!("People will see “Confirmed by {app_name}”.")
 	}
 	fn editor_app_unavailable(&self) -> &'static str {
-		"The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App."
+		"The App that confirms this action can't do that right now. Check it under Your Apps, or post a new action with another App."
 	}
 	fn editor_apps_failed(&self) -> &'static str {
 		"Your Apps didn't load."
@@ -10443,6 +10447,9 @@ impl Messages for En {
 	}
 	fn hub_draft_closed_take_back(&self) -> &'static str {
 		"It closed before it was published. Take your money back under “Your reward”, then make a copy to post it again."
+	}
+	fn hub_draft_funding(&self) -> &'static str {
+		"It can't go live as it is, and it can't change while its funding is being checked. Open it to see whether your money arrived."
 	}
 	fn hub_draft_reward_ended(&self) -> &'static str {
 		"Its reward's end date has passed. Choose a later one before you fund it."

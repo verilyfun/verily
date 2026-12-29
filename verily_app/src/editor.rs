@@ -175,10 +175,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		button: FocusRequest::new(),
 	})
 	.get();
-	// Whether the focus is on a button that can still go: an answer that's on its
-	// way takes it, or the read after a failure, which can say that it went through
-	// after all.
-	let at_button = remember(&format!("{key}.at_button"), || false);
+	// What was typed when the focus went to a button that can still go: an answer
+	// that's on its way takes it, or the read after a failure, which can say that it
+	// went through after all. Once anything else is typed, the focus is there.
+	let at_button = remember(&format!("{key}.at_button"), || None);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let reread = remember(&format!("{key}.reread"), || None::<i64>);
@@ -187,7 +187,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	remember_keyed(&key, || {
 		notice.set(String::new());
 		proofs.settle();
-		at_button.set(false);
+		at_button.set(None);
 	});
 	// What a template or an AI draft answers, up there where it was asked for. A
 	// draft can take its time, so that waits for a later visit.
@@ -333,6 +333,24 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 
 	// Whether the form is what was last saved.
 	let is_saved = move || compose(false).is_ok_and(|form| saved_form.matches(&form));
+	// The form as it's typed, down to a space that wouldn't be stored.
+	let written = move || Written {
+		title: title.get(),
+		summary: summary.get(),
+		place: place.get(),
+		pin: pin.written(),
+		radius: radius.get(),
+		proofs: proofs.get(),
+		rules: rules.written(),
+		motion: motion.get(),
+		daily: schedule.daily(),
+	};
+	let beside = move || Beside {
+		reward: reward.get(),
+		description: prompt_text.get(),
+		schedule: schedule.typed(),
+	};
+	let typed = move || (written(), beside());
 
 	// The answer to a save got lost, and a read shows that it was stored. So that's
 	// what the form is based on now, whatever has been typed since.
@@ -355,9 +373,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		synced.set(answered);
 		let shown = revision.get();
 		let is_old = loaded.revision < shown;
-		let was_at_button = at_button.get();
+		let before = at_button.get();
 		let on_its_way = status::is_publishing(&key);
-		at_button.set(was_at_button && (is_old || on_its_way));
+		if !is_old && !on_its_way {
+			at_button.set(None);
+		}
 		// A save on its way changes what's stored, not what was typed since.
 		let unsaved = shown.is_some()
 			&& status.get().is_draft()
@@ -409,12 +429,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			outdated.set(false);
 			let asked = confirming.get();
 			confirming.set(false);
-			if (asked || was_at_button) && status.get() != loaded.status {
+			let stays = status.get() == loaded.status
+				&& (asked || before.as_ref().is_some_and(|before| *before == typed()));
+			if (asked || before.is_some()) && status.get() != loaded.status {
 				steps_focus.news.request();
-				at_button.set(false);
 			} else if asked {
 				steps_focus.button.request();
-				at_button.set(on_its_way);
 			}
 			status.set(loaded.status);
 			title.set(loaded.title);
@@ -438,6 +458,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			motion.set(loaded.motion);
 			proofs.load(loaded.proofs);
 			saved_form.set(compose(false).ok());
+			at_button.set((stays && on_its_way).then(typed));
 			problems.show(Vec::new());
 			started.set(String::new());
 		}
@@ -497,22 +518,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 
 	let starter = remember(&format!("{key}.starter"), || None::<Starter>);
 	let templates = use_rpc_query(|| ListTemplates {});
-	let written = move || Written {
-		title: title.get(),
-		summary: summary.get(),
-		place: place.get(),
-		pin: pin.written(),
-		radius: radius.get(),
-		proofs: proofs.get(),
-		rules: rules.written(),
-		motion: motion.get(),
-		daily: schedule.daily(),
-	};
-	let beside = move || Beside {
-		reward: reward.get(),
-		description: prompt_text.get(),
-		schedule: schedule.typed(),
-	};
 	let replacing = Replacing::new(&key, written);
 	let notes = notes::Notes::new(&key);
 	let filled = move |by| {
@@ -689,10 +694,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// question before that. Its creator may be typing by now, and then the focus
 	// stays where it is.
 	let moves_focus = move || {
-		let asked = close_question();
-		let was_at_button = at_button.get();
-		at_button.set(false);
-		asked || was_at_button && (!can_change() || is_saved())
+		let before = at_button.get();
+		at_button.set(None);
+		close_question() || before.is_some_and(|before| before == typed())
+	};
+	let go_to_button = move || {
+		steps_focus.button.request();
+		at_button.set(Some(typed()));
 	};
 	let cancel = move || {
 		if close_question() {
@@ -710,8 +718,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
 				show_error(&args.error, sent.as_ref());
 				if moves && !problems.focus() {
-					steps_focus.button.request();
-					at_button.set(true);
+					go_to_button();
 				}
 				status::refresh(&args.client);
 			})
@@ -791,8 +798,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					return;
 				}
 				if moves_focus() {
-					steps_focus.button.request();
-					at_button.set(true);
+					go_to_button();
 				}
 				show_error(&args.error, None);
 				status::refresh(&args.client);
@@ -815,12 +821,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	);
 	// Asked again at every press: two can come before the page redraws.
 	let publishing = move || publish.is_pending() || pause.is_pending();
-	let set_paused = move |paused| {
+	let set_paused = move |paused: bool| {
 		if !publishing()
 			&& let Some(action_id) = saved_id.get()
 		{
 			// Pause itself was pressed. Publish asks first.
-			at_button.set(paused);
+			at_button.set(paused.then(typed));
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};

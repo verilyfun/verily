@@ -1920,35 +1920,40 @@ async fn an_app_is_only_the_reason_when_nothing_else_is() {
 	assert_eq!(listed(&world, &owner, &action).await, Held);
 }
 
-/// Resuming only asks whether the App is on. Its name can be older than the
-/// rule about names, and then it still can't confirm anyone.
+/// An App's name can be older than the rule about names, and then it can't
+/// confirm anyone. Resuming is refused for that, as it is once the App is off.
 #[tokio::test]
 async fn pausing_and_resuming_answer_with_what_the_list_says() {
-	use ActionAvailability::{AppUnavailable, Open, Paused};
+	use ActionAvailability::{Open, Paused};
 
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "hiker").await;
 	let action = publish(&world, &app).await;
-	for (name, resumed) in [("hiker", Open), ("hiker\u{202e}", AppUnavailable)] {
-		let system = world.db.system("name an App in a test");
-		let id = Id::from_uuid(app.app.id.parse().unwrap());
-		let mut row = VerilyAppRow::get(&system, id).await.unwrap();
-		name.clone_into(&mut row.name);
-		row.save(&system).await.unwrap();
-		for (paused, stands) in [(true, Paused), (false, resumed)] {
-			let change = PauseAction {
-				action_id: action.clone(),
-				paused,
-			};
-			let mut answer = world.call(&owner.identity, change).await.unwrap();
-			assert_eq!(answer.availability, Some(stands), "{name:?}");
-			let rows = my_list(&world, &owner).await;
-			// Only the list counts who took it up.
-			answer.uptake = rows[0].uptake;
-			assert_eq!(rows, [answer], "{name:?}");
-		}
-	}
+	let change = async |paused: bool| {
+		let action_id = action.clone();
+		world
+			.call(&owner.identity, PauseAction { action_id, paused })
+			.await
+	};
+	let agrees = async |mut answer: DraftRow, stands: ActionAvailability| {
+		assert_eq!(answer.availability, Some(stands));
+		let rows = my_list(&world, &owner).await;
+		// Only the list counts who took it up.
+		answer.uptake = rows[0].uptake;
+		assert_eq!(rows, [answer]);
+	};
+	agrees(change(true).await.unwrap(), Paused).await;
+	agrees(change(false).await.unwrap(), Open).await;
+
+	let system = world.db.system("name an App in a test");
+	let id = Id::from_uuid(app.app.id.parse().unwrap());
+	let mut row = VerilyAppRow::get(&system, id).await.unwrap();
+	row.name.push('\u{202e}');
+	row.save(&system).await.unwrap();
+	let paused = change(true).await.unwrap();
+	support::assert_invalid(change(false).await, "appUnavailable");
+	agrees(paused, Paused).await;
 }
 
 fn ask(opened: &AttemptOpened) -> RequestAppVerification {

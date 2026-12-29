@@ -1058,14 +1058,23 @@ pub(super) mod tests {
 	/// The form can be edited again once a read has closed the question.
 	#[test]
 	fn a_late_answer_leaves_the_focus_to_somebody_who_is_typing() {
-		for answer in [
-			Err(FnError::Invalid("invalidProofRule".into())),
-			Err(FnError::Server("down".into())),
-			Ok(PublishOutcome {
-				published: false,
-				rewarded: true,
-				funded: false,
-			}),
+		let unfunded = PublishOutcome {
+			published: false,
+			rewarded: true,
+			funded: false,
+		};
+		for (answer, typed) in [
+			(
+				Err(FnError::Invalid("invalidProofRule".into())),
+				"Film the river",
+			),
+			(Err(FnError::Server("down".into())), "Film the river"),
+			(Ok(unfunded), "Film the river"),
+			// It wouldn't be stored, but it's typed.
+			(
+				Err(FnError::Invalid("invalidProofRule".into())),
+				"Photograph the river at noon ",
+			),
 		] {
 			let mut screen = Screen::editing(action(DraftStatus::Draft));
 			screen.settle();
@@ -1074,12 +1083,49 @@ pub(super) mod tests {
 			screen.press("Publish now");
 			screen.later(elsewhere(DraftStatus::Draft));
 			assert_eq!(screen.shows(NEWER), 1);
-			screen.type_title("Film the river");
+			screen.type_title(typed);
 			let typing = screen.focus();
 			screen.settle();
-			assert_eq!(screen.shows(NEWER), 0, "{answer:?}");
-			assert_eq!(screen.focus(), typing, "{answer:?}");
-			assert_eq!(screen.title(), "Film the river");
+			assert_eq!(screen.shows(NEWER), 0, "{answer:?} {typed}");
+			assert_eq!(screen.focus(), typing, "{answer:?} {typed}");
+			assert_eq!(screen.title(), typed);
+		}
+	}
+
+	/// What's typed after one read counts at the next one too, down to a space that
+	/// wouldn't be stored.
+	#[test]
+	fn another_read_leaves_the_focus_to_somebody_who_is_typing() {
+		let l10n = L10n::new(&[]);
+		let newest = || DraftInput {
+			revision: Some(3),
+			title: "Photograph the river at dusk".into(),
+			..action(DraftStatus::Draft)
+		};
+		for (label, typed) in [
+			(l10n.editor_title_label(), "Photograph the river at noon "),
+			(l10n.editor_max_completions_label(), " "),
+		] {
+			for reads_again in [false, true] {
+				let mut screen = Screen::editing(action(DraftStatus::Draft));
+				screen.settle();
+				let refusal = FnError::Invalid("invalidProofRule".into());
+				server_answers::<PublishAction>(Err(refusal));
+				screen.press(PUBLISH);
+				screen.press("Publish now");
+				screen.later(elsewhere(DraftStatus::Draft));
+				let field = Finder::aria_role(Role::TextBox, label);
+				screen.ui.enter_text(&field, typed).unwrap();
+				screen.ui.pump();
+				if reads_again {
+					screen.later(newest());
+					assert_eq!(screen.title(), newest().title);
+				}
+				let typing = screen.focus();
+				screen.settle();
+				assert_eq!(screen.shows(NEWER), 0, "{label} {reads_again}");
+				assert_eq!(screen.focus(), typing, "{label} {reads_again}");
+			}
 		}
 	}
 
@@ -1143,8 +1189,8 @@ pub(super) mod tests {
 
 	#[test]
 	fn a_fixed_form_whose_app_is_off_says_what_to_do_about_it() {
-		let off = "The App that confirms this action is turned off or has no webhook \
-			address. Check it under Your Apps, or post a new action with another App.";
+		let off = "The App that confirms this action can't do that right now. Check it under \
+			Your Apps, or post a new action with another App.";
 		let choose = "Choose the App that confirms this.";
 		for (draft, ways) in [
 			// Its money is locked, and the App stays off once it's revoked.

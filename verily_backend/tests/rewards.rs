@@ -40,6 +40,7 @@ use verily_api::DraftRecurrence;
 use verily_api::DraftRow;
 use verily_api::DraftSchedule;
 use verily_api::DraftStatus;
+use verily_api::FundingPlanView;
 use verily_api::NoReward;
 use verily_api::PayoutsTaken;
 use verily_api::ProofCheck;
@@ -92,8 +93,10 @@ use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::Attempt;
 use verily_backend::schema::Evidence;
+use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
+use verily_backend::schema::VerilyAppRow as StoredApp;
 use verily_rewards::Rewards;
 use verily_rewards::RunMode;
 use verily_shared::RewardCluster;
@@ -1870,12 +1873,16 @@ async fn a_creators_list_marks_only_a_funded_draft_that_has_closed() {
 		.unwrap();
 	let waiting = awaiting_action(&world, &ada, "Maybe funded").await;
 	let live = live_action(&world, &ada, vec![ProofKind::Photo]).await;
-	for action in [&unpaid.id, &unfunded.id, &waiting, &live] {
+	for (action, block) in [
+		(&unpaid.id, Some(DraftBlock::Closed)),
+		(&unfunded.id, Some(DraftBlock::Closed)),
+		(&waiting, Some(DraftBlock::FundingUnsettled)),
+		(&live, None),
+	] {
 		assert_eq!(row(action).await.blocked_by, None);
 		close_now(&world, action).await;
 		let row = row(action).await;
 		assert!(!row.closed_for_good);
-		let block = (action != &live).then_some(DraftBlock::Closed);
 		assert_eq!(row.blocked_by, block, "{}", row.title);
 	}
 	// Without its reward this one can still go live.
@@ -1910,6 +1917,20 @@ async fn a_creators_list_marks_only_a_funded_draft_that_has_closed() {
 async fn listed(world: &World, creator: &Person, id: &str) -> DraftRow {
 	let rows = world.call(&creator.identity, ListMyActions {}).await;
 	rows.unwrap().into_iter().find(|row| row.id == id).unwrap()
+}
+
+/// Asks for the plan of a draft that was saved once.
+async fn prepare_funding(
+	world: &World,
+	creator: &Person,
+	id: &str,
+) -> leptoskit_rpc::Result<FundingPlanView> {
+	let request = PrepareRewardFunding {
+		action_id: id.to_owned(),
+		creator_wallet: Address::from_bytes(WALLET).to_string(),
+		revision: 1,
+	};
+	world.call(&creator.identity, request).await
 }
 
 /// `id` as it is stored, going live with a reward or without one.
@@ -1983,6 +2004,93 @@ async fn a_creators_list_says_which_date_an_unfunded_draft_needs() {
 	prepare(&id).await.unwrap();
 }
 
+/// Saves the draft `id` without a closing date or an App, and with a reward that
+/// ends in a week: what its creator does about each of the reasons it's stuck.
+async fn put_right(
+	world: &World,
+	creator: &Person,
+	id: &str,
+) -> leptoskit_rpc::Result<verily_api::DraftSaved> {
+	let mut rule = ProofRule::new(ProofKind::Photo, "The oak", "Take a photo of it.");
+	rule.check = ProofCheck::Media {
+		prompt: "Show the oak by the gate.".to_owned(),
+		local_check: None,
+	};
+	let changed = DraftInput {
+		id: Some(id.to_owned()),
+		revision: reload(world, creator, id).await.revision,
+		proof_rules: vec![rule],
+		schedule: Some(DraftSchedule {
+			expires_at: Some((Utc::now() + Duration::days(7)).to_rfc3339()),
+			..DraftSchedule::default()
+		}),
+		..rewarded_draft("With a photo")
+	};
+	world.call(&creator.identity, save_draft(changed)).await
+}
+
+/// Nothing in a draft can change while a wallet may still pay for it, so the list
+/// doesn't ask for a later date or another App before that is settled.
+#[tokio::test]
+async fn a_creators_list_asks_for_no_change_while_an_escrow_may_still_open() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let app = club(&world, &ada, None).await;
+	let push = |title| confirmed_by(&app, ConfirmationMode::Push, title);
+	let mut drafts = Vec::new();
+	for draft in [
+		rewarded_draft("Closes"),
+		rewarded_draft("Its reward ends"),
+		push("Its App is turned off"),
+		rewarded_draft("Nothing in the way"),
+	] {
+		let saved = world.call(&ada.identity, save_draft(draft)).await;
+		let id = saved.unwrap().id;
+		prepare_funding(&world, &ada, &id).await.unwrap();
+		assert_eq!(listed(&world, &ada, &id).await.blocked_by, None);
+		drafts.push(id);
+	}
+	let [closes, ends, off, fine] = drafts.try_into().unwrap();
+	close_now(&world, &closes).await;
+	change_pool(&world, &ends, |pool| {
+		pool.expires_at = Utc::now() - Duration::seconds(1);
+	})
+	.await;
+	let revoke = UpdateApp {
+		app_id: app.id.clone(),
+		name: app.name.clone(),
+		webhook_url: None,
+		active: false,
+	};
+	world.call(&ada.identity, revoke).await.unwrap();
+
+	for (id, block) in [
+		(&closes, DraftBlock::Closed),
+		(&ends, DraftBlock::RewardEnded),
+		(&off, DraftBlock::AppUnavailable),
+	] {
+		let row = listed(&world, &ada, id).await;
+		assert_eq!(
+			row.blocked_by,
+			Some(DraftBlock::FundingUnsettled),
+			"{block:?}"
+		);
+		let refused = put_right(&world, &ada, id).await;
+		assert_invalid(refused, "rewardTermsLocked");
+
+		// No escrow opened, so it's a draft like any other again.
+		change_pool(&world, id, |pool| {
+			"draft".clone_into(&mut pool.status);
+			pool.escrow_address = None;
+		})
+		.await;
+		assert_eq!(listed(&world, &ada, id).await.blocked_by, Some(block));
+		put_right(&world, &ada, id).await.unwrap();
+		assert_eq!(listed(&world, &ada, id).await.blocked_by, None);
+	}
+	assert_eq!(listed(&world, &ada, &fine).await.blocked_by, None);
+}
+
 /// The App that confirms who came along.
 async fn club(world: &World, creator: &Person, webhook: Option<&str>) -> VerilyAppRow {
 	let app = CreateApp {
@@ -2024,14 +2132,7 @@ async fn a_draft_that_its_app_cannot_confirm_gets_no_funding_plan() {
 		};
 		world.call(&ada.identity, change).await.unwrap();
 	};
-	let prepare = async |id: &str| {
-		let request = PrepareRewardFunding {
-			action_id: id.to_owned(),
-			creator_wallet: Address::from_bytes(WALLET).to_string(),
-			revision: 1,
-		};
-		world.call(&ada.identity, request).await
-	};
+	let prepare = async |id: &str| prepare_funding(&world, &ada, id).await;
 	let mut drafts = Vec::new();
 	for title in ["Not asked yet", "Asked already"] {
 		let draft = save_draft(confirmed_by(&app, ConfirmationMode::Pull, title));
@@ -2054,6 +2155,7 @@ async fn a_draft_that_its_app_cannot_confirm_gets_no_funding_plan() {
 	let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
 		.await
 		.unwrap();
+	let escrow = pool.escrow_address.clone().unwrap().parse().unwrap();
 	verily_backend::plant_funded_escrow(&world.rewards, &pool, Address::from_bytes(WALLET));
 	assert_invalid(prepare(&asked).await, "appUnavailable");
 	let request = ConfirmRewardFunding {
@@ -2064,11 +2166,97 @@ async fn a_draft_that_its_app_cannot_confirm_gets_no_funding_plan() {
 	end_reward(&world, &ada, &asked).await;
 	planted(&world).set_time((Utc::now() + Duration::days(365)).timestamp());
 	prepare_close(&world, &ada.identity, &asked).await.unwrap();
+	planted(&world).remove(&escrow);
+	confirm_close(&world, &ada.identity, &asked).await.unwrap();
+	assert_eq!(pool_row(&world, &asked).await.status, "closed");
 	planted(&world).set_time(Utc::now().timestamp());
 
 	ask_at(WEBHOOK).await;
 	prepare(&fresh).await.unwrap();
 	assert_eq!(pool_row(&world, &fresh).await.status, "awaitingFunding");
+}
+
+/// The list, saving, funding and publishing go by one rule, also for an App that
+/// is older than today's rules for names and signing keys.
+#[tokio::test]
+async fn everything_agrees_on_whether_an_app_can_confirm_a_draft() {
+	type Change = fn(&mut StoredApp);
+	const PULL: ConfirmationMode = ConfirmationMode::Pull;
+
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let app = club(&world, &ada, Some("https://partner.example/verify")).await;
+	let asks = save_draft(confirmed_by(&app, PULL, "Verily asks the App"));
+	let asks = world.call(&ada.identity, asks).await.unwrap().id;
+	let tells = confirmed_by(&app, ConfirmationMode::Push, "The App tells Verily");
+	let tells = world.call(&ada.identity, save_draft(tells)).await.unwrap();
+	let app_id = leptoskit_db::Id::<StoredApp>::from_uuid(app.id.parse().unwrap());
+	let read = async || StoredApp::get(&world.db, app_id).await.unwrap();
+
+	let cases: [(&str, bool, Change); 3] = [
+		("no address", true, |app| app.webhook_url = None),
+		("no signing key", true, |app| app.webhook_key_id = None),
+		("a hidden character in its name", false, |app| {
+			app.name.push('\u{202e}');
+		}),
+	];
+	for (damage, can_still_tell, change) in cases {
+		let (mut intact, mut broken) = (read().await, read().await);
+		change(&mut broken);
+		broken.save(&world.db).await.unwrap();
+
+		let block = listed(&world, &ada, &asks).await.blocked_by;
+		assert_eq!(block, Some(DraftBlock::AppUnavailable), "{damage}");
+		let before = stored(&world, &asks).await;
+		assert_invalid(prepare_funding(&world, &ada, &asks).await, "appUnavailable");
+		assert_invalid(
+			publish_draft(&world, &ada, &asks, true).await,
+			"appUnavailable",
+		);
+		assert_eq!(stored(&world, &asks).await, before, "{damage}");
+		let another = save_draft(confirmed_by(&app, PULL, damage));
+		assert_invalid(world.call(&ada.identity, another).await, "appUnavailable");
+
+		let block = listed(&world, &ada, &tells.id).await.blocked_by;
+		assert_eq!(block.is_none(), can_still_tell, "{damage}");
+		intact.save(&world.db).await.unwrap();
+		assert_eq!(listed(&world, &ada, &asks).await.blocked_by, None);
+	}
+	for id in [&asks, &tells.id] {
+		prepare_funding(&world, &ada, id).await.unwrap();
+	}
+}
+
+/// It can't go live for as long as the hold lasts.
+#[tokio::test]
+async fn a_draft_that_is_held_for_safety_gets_no_funding_plan() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = save_draft(rewarded_draft("Photograph the oak"));
+	let id = world.call(&ada.identity, draft).await.unwrap().id;
+	let mut hold = NewModerationCaseRow {
+		reporter_id: ada.account(),
+		owner_id: None,
+		target_kind: "action".to_owned(),
+		target_id: id.clone(),
+		reason: "unsafe_location".to_owned(),
+		status: "held".to_owned(),
+		holds_on_report: false,
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&world.db)
+	.await
+	.unwrap();
+
+	let before = stored(&world, &id).await;
+	assert_conflict(prepare_funding(&world, &ada, &id).await, "safetyHold");
+	assert_conflict(publish_draft(&world, &ada, &id, true).await, "safetyHold");
+	assert_eq!(stored(&world, &id).await, before);
+
+	"cleared".clone_into(&mut hold.status);
+	hold.save(&world.db).await.unwrap();
+	prepare_funding(&world, &ada, &id).await.unwrap();
 }
 
 /// A funded draft can't name another App, also once its creator has the money
@@ -2105,24 +2293,7 @@ async fn a_creators_list_says_when_a_draft_is_stuck_with_its_app() {
 	}
 
 	// Only a draft whose reward was never funded can name something else.
-	let photo = async |id: &str| {
-		let mut rule = ProofRule::new(ProofKind::Photo, "The oak", "Take a photo of it.");
-		rule.check = ProofCheck::Media {
-			prompt: "Show the oak by the gate.".to_owned(),
-			local_check: None,
-		};
-		let changed = DraftInput {
-			id: Some(id.to_owned()),
-			revision: reload(&world, &ada, id).await.revision,
-			proof_rules: vec![rule],
-			schedule: Some(DraftSchedule {
-				expires_at: Some((Utc::now() + Duration::days(7)).to_rfc3339()),
-				..DraftSchedule::default()
-			}),
-			..rewarded_draft("With a photo")
-		};
-		world.call(&ada.identity, save_draft(changed)).await
-	};
+	let photo = async |id: &str| put_right(&world, &ada, id).await;
 	change_pool(&world, &open, |pool| {
 		pool.expires_at = Utc::now() - Duration::seconds(1);
 	})
