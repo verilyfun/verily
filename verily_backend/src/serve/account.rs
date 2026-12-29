@@ -106,10 +106,27 @@ pub(crate) fn check_creator_name(name: &str) -> Result<String, &'static str> {
 /// alone on either side of it: "V e r i l y-support" counts, and "Veri Lynn"
 /// doesn't.
 fn reads_as_verily(name: &str) -> bool {
-	// NFKD makes letters of these, but not always letters of the word: "⒱" can
-	// be its "V", and the "TM" of "™Verily" isn't part of it.
+	// NFKD leaves white on black letters and those of flags as they are, so they
+	// get a style that it knows. Like "⒱", each letter of a flag stands apart.
+	let name = restyled(&restyled(name, '🅐', 'Ⓐ'), '🅰', 'Ⓐ');
+	let flags_as_letters = restyled(&name, '🇦', '🄐');
 	let sign = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !is_accent(c);
-	says_verily(name) || says_verily(&name.replace(sign, "-"))
+	// "⒱" is "(v)" in NFKD and can be the word's "V". "™" is "TM" and only stands
+	// between its letters.
+	let no_letter = |c: char| sign(c) && plain(&c.to_string()).trim_matches(['(', ')']).len() != 1;
+	// "⒳" and "🇬🇧" can stand between them, too.
+	says_verily(&name.replace(sign, "-"))
+		|| says_verily(&name.replace(no_letter, "-"))
+		|| says_verily(&flags_as_letters.replace(no_letter, "-"))
+}
+
+/// `name` with the alphabet that begins at `from` replaced by the one at `to`.
+fn restyled(name: &str, from: char, to: char) -> String {
+	let restyle = |c| {
+		let mut letters = (from..).zip(to..).take(26);
+		letters.find(|(old, _)| *old == c).map_or(c, |(_, new)| new)
+	};
+	name.chars().map(restyle).collect()
 }
 
 fn says_verily(name: &str) -> bool {
