@@ -3858,6 +3858,13 @@ async fn postgres_a_request_that_is_held_up_ends_in_its_time_and_changes_nothing
 async fn postgres_an_app_asks_at_once_and_waits_on_one_connection() {
 	let world = support::world_on(empty_postgres("verily_app_turns_test").await);
 	let asks = other_asks(&world).await;
+	// Requests that come together would all record the use of their key, and wait
+	// for each other then. Nobody records it again a moment later.
+	VerilyAppKeyRow::update()
+		.set(|row| row.last_used_at, Some(Utc::now()))
+		.run(&world.db.system("say that every key was just used"))
+		.await
+		.unwrap();
 	let [_, open, _] = &asks;
 	let server = || router(world.db.clone(), world.backend.clone());
 	let burst = futures_util::future::join_all((0..16).map(|_| open.send(server()))).await;

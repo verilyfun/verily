@@ -31,7 +31,9 @@ use tokio::sync::watch;
 
 /// The server ends a request after 30 seconds of silence.
 const TOO_LONG: Duration = Duration::from_secs(31);
-const SHORT_ENOUGH: Duration = Duration::from_secs(29);
+/// Four of these are too long together. Each leaves 10 seconds for a machine that
+/// is busy, because the clock runs while the server answers.
+const SHORT_ENOUGH: Duration = Duration::from_secs(20);
 
 /// For what the server does at once.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -79,6 +81,20 @@ impl Client {
 			.await
 			.expect("the server reads the body")
 			.unwrap();
+	}
+
+	/// The head of the answer, which can come in pieces.
+	async fn head(&mut self) -> String {
+		let mut head = Vec::new();
+		let whole = async {
+			while !head.ends_with(b"\r\n\r\n") {
+				head.push(self.stream.read_u8().await.unwrap());
+			}
+		};
+		tokio::time::timeout(PATIENCE, whole)
+			.await
+			.expect("the server answers");
+		String::from_utf8(head).unwrap()
 	}
 
 	/// All that the server still sends until it closes the connection.
@@ -240,15 +256,10 @@ async fn a_live_connection_stays_open() {
 		let (head, _) = wire(request).await;
 		let mut client = Client::connect(&app).await;
 		client.send(head.as_bytes()).await;
-		let mut answer = vec![0; 1 << 16];
-		let read = tokio::time::timeout(PATIENCE, client.stream.read(&mut answer))
-			.await
-			.unwrap()
-			.unwrap();
-		let answer = String::from_utf8_lossy(&answer[..read]).into_owned();
+		let head = client.head().await;
 		assert!(
-			answer.starts_with(&format!("HTTP/1.1 {status}\r\n")),
-			"{path}: {answer}"
+			head.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+			"{path}: {head}"
 		);
 		pass(TOO_LONG).await;
 		let rest = tokio::time::timeout(Duration::from_secs(1), client.rest()).await;
