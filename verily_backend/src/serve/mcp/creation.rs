@@ -5,6 +5,8 @@
 //! [`agent_requests`](crate::serve::agent_requests). There is deliberately no
 //! tool that confirms one, and no result carries the challenge a phone signs.
 
+use std::slice::from_ref;
+
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Context;
 use leptoskit_db::Db;
@@ -35,6 +37,7 @@ use verily_verification::model_input;
 
 use super::Access;
 use super::qr;
+use super::refusals::APP_UNAVAILABLE;
 use super::refusals::UNFUNDED;
 use super::refusals::UNREADABLE;
 use super::refusals::explain;
@@ -64,8 +67,7 @@ use crate::schema::ActionRow;
 use crate::serve::agent_requests;
 use crate::serve::agent_requests::Agent;
 use crate::serve::catalogue;
-use crate::serve::catalogue::is_open;
-use crate::serve::moderation::is_action_safety_held;
+use crate::serve::catalogue::standings;
 use crate::serve::parse_id;
 use crate::serve::templates;
 
@@ -319,27 +321,18 @@ impl Tools {
 
 	async fn get_open_action(self, caller: Caller, args: ActionId) -> Result<Reply<OpenAction>> {
 		let closed = || Reply::Refused("That action isn't open. Call list_open_actions.".into());
-		let Ok(id) = parse_id(&args.action_id) else {
-			return Ok(closed());
-		};
-		let Some(action) = ActionRow::query()
-			.filter(|row| row.id.eq(Id::<ActionRow>::from_uuid(id)))
-			.first(&caller.db)
-			.await?
-		else {
-			return Ok(closed());
-		};
-		if !is_open(&action, chrono::Utc::now())
-			|| is_action_safety_held(&caller.db, &action.id.to_string())
-				.await
-				.map_err(|error| failed(&error))?
-		{
-			return Ok(closed());
-		}
 		let detail = match catalogue::get_action(&caller.query(), args.action_id).await {
 			Ok(detail) => detail,
+			Err(rpc::Error::NotFound(_) | rpc::Error::Invalid(_)) => return Ok(closed()),
 			Err(error) => return refuse(&error, None),
 		};
+		match detail.availability {
+			Some(ActionAvailability::Open) => {}
+			Some(ActionAvailability::AppUnavailable) => {
+				return Ok(Reply::Refused(APP_UNAVAILABLE.into()));
+			}
+			_ => return Ok(closed()),
+		}
 		// Someone else wrote this. It crosses only if every part is safe.
 		let text = CreatorText::checked(&detail.title, &detail.summary, &detail.place_name);
 		Ok(Reply::Data(OpenAction {
@@ -352,7 +345,7 @@ impl Tools {
 			reward: detail.rewarded.then_some(detail.reward_label),
 			payouts_remaining: detail.payouts_remaining,
 			win_limit: detail.win_limit.filter(|_| caller.reads_progress),
-			closes_at: action.closes_at.map(|at| at.to_rfc3339()),
+			closes_at: detail.closes_at,
 		}))
 	}
 
@@ -419,14 +412,9 @@ impl Tools {
 			return Ok(Reply::Refused(UNREADABLE.into()));
 		}
 		let id = action.id.to_string();
-		let held = is_action_safety_held(&caller.db, &id)
+		let standings = standings(&caller.db, from_ref(&action), chrono::Utc::now())
 			.await
 			.map_err(|error| failed(&error))?;
-		let availability = if held {
-			ActionAvailability::Held
-		} else {
-			catalogue::availability(&action, chrono::Utc::now())
-		};
 		let funding = draft.schedule.as_ref().map(|schedule| schedule.funding);
 		let needs_funding =
 			!draft.reward_amount.is_empty() && funding.is_some_and(|funding| !funding.was_funded());
@@ -434,7 +422,7 @@ impl Tools {
 			url: self.action_url(&id),
 			action_id: id,
 			revision: action.revision,
-			state: ActionState::of(availability, needs_funding),
+			state: ActionState::of(standings[&action.id], needs_funding),
 			verified_completions: action.verified_completions,
 			draft,
 		}))

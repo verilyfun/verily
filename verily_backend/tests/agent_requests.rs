@@ -30,7 +30,6 @@ use phone::AndroidPhone;
 use phone::IPhone;
 use serde_json::Value;
 use serde_json::json;
-use verily_api::ActionAvailability;
 use verily_api::AgentChange;
 use verily_api::AgentConfirmation;
 use verily_api::AgentRequestOutcome;
@@ -61,6 +60,7 @@ use verily_backend::schema::AgentRequestRow;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAgentRequestRow;
 use verily_rewards::RewardsHandle;
+use verily_rewards::schema::NewActionRow;
 use verily_rewards::schema::RewardPoolRow;
 
 const EVERY_TOOL: [&str; 14] = [
@@ -1729,12 +1729,47 @@ async fn an_agent_hears_where_an_action_really_stands() {
 	assert_eq!(state(&world, &ada, &action).await, "held");
 }
 
-/// The docs say that the App behind a `live` action can be off. Only the list
-/// looks at the App, and it still says what the action itself says.
+/// What an agent that may only browse finds, newest first.
+async fn found(world: &World, person: &Person) -> Vec<String> {
+	let listed = world.tool(person, "list_open_actions", json!({})).await;
+	let actions = listed["actions"].as_array().unwrap().iter();
+	actions
+		.map(|action| action["action_path"].as_str().unwrap().to_owned())
+		.collect()
+}
+
+/// Posts an action like `action` at `created_at`, and answers with its path.
+async fn repost(world: &World, action: &ActionRow, created_at: chrono::DateTime<Utc>) -> String {
+	let copy = NewActionRow {
+		creator_id: action.creator_id,
+		action_key: format!("copy-{}", uuid::Uuid::new_v4()),
+		revision: 1,
+		status: "active".into(),
+		title: action.title.clone(),
+		description: action.description.clone(),
+		recurrence: action.recurrence.clone(),
+		time_zone: action.time_zone.clone(),
+		max_verified_completions: None,
+		verified_completions: 0,
+		opens_at: None,
+		closes_at: None,
+		published_at: None,
+		creator_display_name: action.creator_display_name.clone(),
+		requirements_json: action.requirements_json.clone(),
+		created_at,
+		updated_at: created_at,
+	};
+	let db = world.app.db.system("fill the catalogue in a test");
+	format!("/actions/{}", copy.insert(&db).await.unwrap().id)
+}
+
+/// The app's own list and page leave it out by the same rule.
 #[tokio::test]
-async fn an_action_whose_app_is_off_is_still_live_to_an_agent() {
+async fn no_agent_is_sent_to_an_action_that_its_app_cannot_confirm() {
 	let world = World::new().await;
 	let ada = world.person("ada@example.com").await;
+	let client = world.app.register(Some(ALL)).await;
+	let bob = world.connect("bob@example.com", &client, CATALOGUE).await;
 	let mut iphone = world.iphone(&ada).await;
 	let app = CreateApp {
 		name: "StepClub".into(),
@@ -1742,17 +1777,26 @@ async fn an_action_whose_app_is_off_is_still_live_to_an_agent() {
 		webhook_url: None,
 	};
 	let app = world.app(&ada, app).await.unwrap();
-	let mut draft = draft("Walk with StepClub");
-	draft["proofs"] = json!(["app"]);
-	draft["proof_rules"] = json!([{
+	let mut walk = draft("Walk with StepClub");
+	walk["proofs"] = json!(["app"]);
+	walk["proof_rules"] = json!([{
 		"kind":"app", "title":"A finished walk", "instructions":"Finish a walk in StepClub.",
 		"check":{"type":"partner", "app_id":app.app.id, "mode":"push"}
 	}]);
-	let id = world.propose(&ada, draft, true).await;
-	let made = world.approve(&ada, &mut iphone, &id).await;
-	assert_eq!(made.outcome, Some(AgentRequestOutcome::Published));
-	let action = made.action_id.unwrap();
-	assert_eq!(state(&world, &ada, &action).await, "live");
+	let mut ids = Vec::new();
+	for draft in [draft("Find the oak"), walk] {
+		let id = world.propose(&ada, draft, true).await;
+		let made = world.approve(&ada, &mut iphone, &id).await;
+		assert_eq!(made.outcome, Some(AgentRequestOutcome::Published));
+		ids.push(made.action_id.unwrap());
+	}
+	let [oak, walk] = ids.try_into().unwrap();
+	let paths = [&walk, &oak].map(|id| format!("/actions/{id}"));
+	let read = json!({"action_id":walk});
+	assert_eq!(found(&world, &bob).await, paths);
+	let open = world.tool(&bob, "get_open_action", read.clone()).await;
+	assert_eq!(open["proof_kinds"], json!(["app"]));
+	assert_eq!(state(&world, &ada, &walk).await, "live");
 
 	let revoke = UpdateApp {
 		app_id: app.app.id,
@@ -1761,12 +1805,26 @@ async fn an_action_whose_app_is_off_is_still_live_to_an_agent() {
 		active: false,
 	};
 	world.app(&ada, revoke).await.unwrap();
-	let rows = world.app(&ada, ListMyActions {}).await.unwrap();
-	assert_eq!(
-		rows[0].availability,
-		Some(ActionAvailability::AppUnavailable)
-	);
-	assert_eq!(state(&world, &ada, &action).await, "live");
+	assert_eq!(found(&world, &bob).await, paths[1..]);
+	let refusal = world.refusal(&bob, "get_open_action", read).await;
+	assert!(refusal.contains("Nobody can start"), "{refusal}");
+	assert_eq!(state(&world, &ada, &walk).await, "app_unavailable");
+	assert_eq!(state(&world, &ada, &oak).await, "live");
+
+	// What is left out makes room, also when it fills more than one read.
+	let rows = world.actions().await;
+	let row = |id: &str| rows.iter().find(|row| row.id.to_string() == id).unwrap();
+	let now = Utc::now() + Duration::days(1);
+	let mut newest = Vec::new();
+	for minutes in 0..90 {
+		let at = now - Duration::minutes(minutes);
+		if minutes < 60 || minutes % 5 == 0 {
+			repost(&world, row(&walk), at).await;
+		} else {
+			newest.push(repost(&world, row(&oak), at).await);
+		}
+	}
+	assert_eq!(found(&world, &bob).await, newest[..20]);
 }
 
 #[tokio::test]

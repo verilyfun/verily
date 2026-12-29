@@ -103,7 +103,7 @@ pub async fn list_available_actions(
 	let viewer = me(cx.context())?;
 	let backend = backend(cx.context())?;
 	let mut cards = Vec::new();
-	for row in available(cx, filter, latitude, longitude).await? {
+	for row in available(cx.db(), filter, latitude, longitude).await? {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &row.action, viewer.uuid())
 			.await
 			.map_err(into_rpc)?;
@@ -122,7 +122,7 @@ pub async fn list_action_map(
 	longitude: Option<f64>,
 ) -> rpc::Result<Vec<ActionMapPin>> {
 	me(cx.context())?;
-	Ok(available(cx, filter, latitude, longitude)
+	Ok(available(cx.db(), filter, latitude, longitude)
 		.await?
 		.into_iter()
 		.filter_map(|row| {
@@ -142,23 +142,25 @@ pub async fn list_action_map(
 		.collect())
 }
 
-struct Available {
-	action: ActionRow,
+pub(super) struct Available {
+	pub action: ActionRow,
 	place: Option<ActionPlace>,
-	requirements: Vec<ActionRequirementView>,
+	pub requirements: Vec<ActionRequirementView>,
 	cell: Option<MapCell>,
 	distance: Option<f64>,
 }
 
-async fn available(
-	cx: &rpc::QueryCx,
+/// What people can start now, for Do, its map and agents. At most
+/// [`CATALOGUE_PAGE`], and fewer only when the candidates have no more.
+pub(super) async fn available(
+	connection: &impl Read,
 	filter: ActionFilter,
 	latitude: Option<f64>,
 	longitude: Option<f64>,
 ) -> rpc::Result<Vec<Available>> {
 	let candidates = match filter {
-		ActionFilter::Nearby => closest(cx.db(), coarse_cell(latitude, longitude)?).await?,
-		_ => newest(cx.db()).await?,
+		ActionFilter::Nearby => closest(connection, coarse_cell(latitude, longitude)?).await?,
+		_ => newest(connection).await?,
 	};
 	let now = Utc::now();
 	let mut candidates = candidates.into_iter();
@@ -193,7 +195,7 @@ async fn available(
 		if batch.is_empty() {
 			break;
 		}
-		let standings = standings(cx.db(), batch.iter().map(|row| &row.action), now).await?;
+		let standings = standings(connection, batch.iter().map(|row| &row.action), now).await?;
 		batch.retain(|row| standings[&row.action.id] == ActionAvailability::Open);
 		found.append(&mut batch);
 	}
@@ -1213,7 +1215,7 @@ pub(super) fn is_full(action: &ActionRow) -> bool {
 
 /// Whether the action can be started, or the most lasting reason it can't. A
 /// closed action isn't called paused, because resuming it wouldn't open it.
-pub(super) fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
+fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
 	let is = |status| action.status == name(&status);
 	if is(ActionDefinitionStatus::Completed) {
 		ActionAvailability::Completed

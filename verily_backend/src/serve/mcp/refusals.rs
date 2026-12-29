@@ -20,6 +20,9 @@ use crate::serve::parse_id;
 pub(super) const UNREADABLE: &str =
 	"This action has text that agents aren't shown. The person can open it in Verily.";
 
+pub(super) const APP_UNAVAILABLE: &str = "Nobody can start that action now, because the App that confirms it is turned off or can't \
+                                          confirm it. Call list_open_actions for others.";
+
 pub(super) const UNFUNDED: &str = "The reward isn't funded yet, so there is nothing to publish. The person funds it from their \
 	 own wallet, which for now needs Verily on an Android phone. Propose publishing after that.";
 

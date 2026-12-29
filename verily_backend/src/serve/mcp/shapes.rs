@@ -165,8 +165,11 @@ pub(super) enum ActionState {
 	DraftNeedsFunding,
 	/// Published, but its opening date is still ahead.
 	NotYetOpen,
-	/// Published and open. If an App confirms it, that App can still be off.
+	/// Published, and people can start it now.
 	Live,
+	/// Published and open, but nobody can start it: the App that confirms it is
+	/// turned off or can't confirm it.
+	AppUnavailable,
 	Paused,
 	/// Its closing date has passed. It can't open again.
 	Closed,
@@ -185,8 +188,8 @@ impl ActionState {
 			ActionAvailability::Draft if needs_funding => Self::DraftNeedsFunding,
 			ActionAvailability::Draft => Self::Draft,
 			ActionAvailability::NotYetOpen => Self::NotYetOpen,
-			// `get_my_action` doesn't look at the App, so the list can't differ from it.
-			ActionAvailability::Open | ActionAvailability::AppUnavailable => Self::Live,
+			ActionAvailability::Open => Self::Live,
+			ActionAvailability::AppUnavailable => Self::AppUnavailable,
 			ActionAvailability::Paused => Self::Paused,
 			ActionAvailability::Closed => Self::Closed,
 			ActionAvailability::Full => Self::Full,

@@ -133,7 +133,9 @@ offer a new action instead.
 - `propose_pause` stops new attempts and can resume them.
 - `state` in `list_my_actions` and `get_my_action` says where an action stands. People can start \
 it only while it is `live`. One that is `closed`, `full` or `completed` never opens again, so \
-offer a new action instead. One that is `held` is hidden for safety, during a review or for good. \
+offer a new action instead. One that is `app_unavailable` needs an App that is turned off or can't \
+confirm it. The person can check that App under Your Apps in Verily, or you can prepare a new \
+action with another App or proof. One that is `held` is hidden for safety, during a review or for good. \
 Its page in Verily tells the person why, and whether they can appeal. You can't do that for them.
 - A request that is `outdated` means the action changed, or its reward ended, after you read it. \
 Read it again.
