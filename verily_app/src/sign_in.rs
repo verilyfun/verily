@@ -528,14 +528,14 @@ fn form(navigation: Option<&Navigation>) -> Element {
 		code.set(String::new());
 		step.set(Step::Email);
 	};
-	let code_actions = (current == Step::Code).then(|| {
+	// Somebody without their authenticator has no other way out of its step.
+	let code_actions = (current != Step::Email).then(|| {
 		View()
 			.class("flex-row flex-wrap items-center justify-center gap-x-6 gap-y-2")
-			.child(code_action(
-				l10n.sign_in_resend_code(),
-				working,
-				request_code,
-			))
+			.children(
+				(current == Step::Code)
+					.then(|| code_action(l10n.sign_in_resend_code(), working, request_code)),
+			)
 			.child(code_action(
 				l10n.sign_in_other_email(),
 				working,
@@ -1119,6 +1119,32 @@ mod tests {
 		}
 	}
 
+	/// Somebody without their authenticator can sign in to another account, on
+	/// pages without a way back to welcome too.
+	#[test]
+	fn the_second_step_leads_back_to_the_email() {
+		let second = Finder::aria_role(Role::TextBox, "Authenticator code");
+		let other = button("Use a different email");
+		let (mut ui, _) = sent_back_to("/me?auth=second_factor");
+		assert!(ui.find(&button("Back to welcome")).is_err());
+		ui.enter_text(&second, "123456").unwrap();
+
+		// Cancelling the next try leaves the step, and what's in it, alone.
+		provider_answers("auth=error&auth_error=cancelled");
+		ui.tap(&button("Google")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert_eq!(news(&ui), Some((Role::Alert, CANCELLED)));
+		let kept = ui.find(&second).unwrap().props.value.clone();
+		assert_eq!(kept.as_deref(), Some("123456"));
+
+		ui.tap(&other).unwrap();
+		ui.pump();
+		assert_eq!(news(&ui), None);
+		assert!(ui.find(&second).is_err() && ui.find(&other).is_err());
+		ui.find(&Finder::aria_role(Role::TextBox, "Email")).unwrap();
+	}
+
 	/// Counts how often the address is written while `address` opens.
 	fn writes(address: &str) -> (usize, Navigation) {
 		crate::test_runtime::install();
@@ -1343,7 +1369,6 @@ mod tests {
 				.is_ok()
 		);
 		assert!(ui.find(&button("Resend code")).is_err());
-		assert!(ui.find(&button("Use a different email")).is_err());
 	}
 
 	#[test]

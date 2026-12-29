@@ -271,10 +271,11 @@ fn gate(
 		}
 		None => match session.error() {
 			None => sign_in::checking(),
-			// The device may well be signed in, so don't greet a stranger. The
-			// other public pages say themselves that they got no answer.
+			// The device may well be signed in, so don't greet a stranger. Only
+			// the consent page says itself that it got no answer.
 			Some(error)
-				if sign_in::is_unanswered(&error) && (!public || current_route == Route::Index) =>
+				if sign_in::is_unanswered(&error)
+					&& !matches!(current_route, Route::Consent(_)) =>
 			{
 				sign_in::unreachable(move || {
 					// The fetch runs without its handle, and the answer rebuilds
@@ -632,6 +633,7 @@ mod session_tests {
 		})
 		.with_name("test.session");
 		let navigation = Navigation::new(initial_route(path));
+		come_back(&shared, &navigation);
 		let shown = navigation.clone();
 		let mut tester = WidgetTester::new(
 			move || {
@@ -657,14 +659,25 @@ mod session_tests {
 			"rate_limited",
 			"bad_gateway",
 		] {
-			for path in ["/", "/create", "/sign-in", APPROVE] {
+			for (path, on_a_phone) in [
+				("/", false),
+				("/create", false),
+				("/sign-in", false),
+				(APPROVE, false),
+				(APPROVE, true),
+			] {
 				crate::test_runtime::install();
-				let _computer = handoff::on(handoff::Device::Browser);
+				let _browser = if on_a_phone {
+					handoff::on_phone(handoff::Phone::Android, handoff::Device::Browser)
+				} else {
+					handoff::on(handoff::Device::Browser)
+				};
+				crate::partner_test::provider_answers("auth=error&auth_error=cancelled");
 				Owner::new().with(|| {
 					let (mut tester, navigation) = opened_with(path, code);
 					let shown = tester.tree();
 					assert!(shown.contains("We couldn't reach Verily"), "{code} {path}");
-					for wrong in ["Get started", "Email", "502", "Confirm it"] {
+					for wrong in ["Get started", "Email", "502", "Confirm it", "not signed in"] {
 						assert!(!shown.contains(wrong), "{code} {path} {wrong}");
 					}
 					assert_eq!(navigation.current(), initial_route(path));
