@@ -1560,6 +1560,10 @@
   "@hubRewardNeedsFunding": {
     "description": "Shown on an action whose escrowed reward has not been funded."
   },
+  "hubRewardReady": "Your reward is ready. Publish the action so that people can start.",
+  "@hubRewardReady": {
+    "description": "Creator's list: on a draft whose reward is in escrow. It isn't live until its creator publishes it."
+  },
   "hubRewardEnded": "This reward has ended, so new proof doesn't earn it.",
   "@hubRewardEnded": {
     "description": "Creator's reward card: the reward ended, by its date or early. When the rest can be taken back follows."
@@ -2984,7 +2988,7 @@
   "@actionCreatorLive": {
     "description": "Creator panel: live status."
   },
-  "actionCreatorAppUnavailable": "Nobody can start it: its App is turned off, or Verily can't ask it. Check the App under Your Apps, or make a copy with another App or proof.",
+  "actionCreatorAppUnavailable": "Nobody can start it, because its App can't confirm it. Check the App under Your Apps, or make a copy with another App or proof.",
   "@actionCreatorAppUnavailable": {
     "description": "Creator panel: why nobody can start a published action whose App can't confirm it, and what to do. An App that was revoked can't be turned on again. The button hubCopy is right below."
   },
@@ -3292,10 +3296,6 @@
   "escrowMismatchEndConfirm": "End the escrow",
   "@escrowMismatchEndConfirm": {
     "description": "Question before an escrow that doesn't match ends early: button that opens the wallet. escrowEndKeep is next to it."
-  },
-  "actionCreatorEdit": "Edit",
-  "@actionCreatorEdit": {
-    "description": "Opens the action editor."
   },
   "actionCreatorCopyLink": "Copy link",
   "@actionCreatorCopyLink": {
