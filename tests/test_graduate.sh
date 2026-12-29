@@ -44,7 +44,7 @@ printf '[[package]]\nname = "leb"\nversion = "1.0.0"\n\n[[package]]\nname = "ser
 printf '[app]\nversion = "1.0.0"\n\n[serve]\nport = 8184\n' >leptoskit.toml
 printf '{\n  "build": 4\n}\n' >build.json
 printf 'fn main() {}\n' >src/main.rs
-printf -- '---\nverily: patch\n---\n\n# Fix it\n' >.changeset/fix.md
+printf -- '---\nverily_kit: patch\n---\n\n# Fix it\n' >.changeset/fix.md
 BASE="$(commit_all 'feat: ready to release')"
 printf 'fn main() { later() }\n' >src/main.rs
 MAIN="$(commit_all 'feat: later')"
@@ -223,7 +223,7 @@ printf '[app]\nversion = "1.0.0"\n' >leptoskit.toml
 printf '{\n  "build": 1\n}\n' >build.json
 on_main 'feat: start'
 bash "$ROOT/tool/write_release_notes.sh" >/dev/null
-[ "$(cat .changeset/*.md)" = "$(printf -- '---\nverily: minor\n---\n\n# The first release')" ] ||
+[ "$(cat .changeset/*.md)" = "$(printf -- '---\nverily_kit: minor\n---\n\n# The first release')" ] ||
 	fail "the first release has other notes: $(cat .changeset/*.md)"
 git clean --quiet -fdx
 git tag v1.0.0
@@ -238,19 +238,66 @@ on_main 'fix: keep the name (#3)'
 on_main 'refactor(api)!: drop the old address (#4)'
 git tag v9.9.9 "$(git commit-tree -p HEAD -m 'stray' 'HEAD^{tree}')"
 git tag v9.9.8 HEAD
-grep -Fq "Wrote 3 changesets for the changes since v1.0.0" <<<"$(bash "$ROOT/tool/write_release_notes.sh")" || fail "every change needs a changeset"
+grep -Fq "since v1.0.0 have 3 changesets: 3 written from titles, 0 from" <<<"$(bash "$ROOT/tool/write_release_notes.sh")" ||
+	fail "every change needs a changeset"
 written="$(cat .changeset/*.md)"
 for expected in '# Say what is next (#2)' '# Keep the name (#3)' '# Drop the old address (#4)'; do
 	grep -Fxq -- "$expected" <<<"$written" || fail "the notes lack [$expected]"
 done
-[ "$(grep -Fxc 'verily: minor' <<<"$written")" = 2 ] || fail "a feature and a breaking change are minor releases"
-[ "$(grep -Fxc 'verily: patch' <<<"$written")" = 1 ] || fail "a fix is a patch release"
+[ "$(grep -Fxc 'verily_kit: minor' <<<"$written")" = 2 ] || fail "a feature and a breaking change are minor releases"
+[ "$(grep -Fxc 'verily_kit: patch' <<<"$written")" = 1 ] || fail "a fix is a patch release"
 git clean --quiet -fdx
 
+# A merge that brings a changeset keeps it, and the others get theirs.
+note() {
+	mkdir -p .changeset
+	printf -- '---\nverily_kit: %s\n---\n\n# %s\n' "$2" "$3" >".changeset/$1.md"
+}
+notes() { grep -h '^# ' .changeset/*.md | sort | paste -sd'|' -; }
 mkdir .changeset
-printf -- '---\nverily: patch\n---\n\n# Written by hand\n' >.changeset/mine.md
-commit_all 'docs: write the notes' >/dev/null
-grep -Fq "already here" <<<"$(bash "$ROOT/tool/write_release_notes.sh")" || fail "notes written by hand are kept"
-[ -z "$(git status --porcelain)" ] || fail "notes written by hand must stay alone"
+printf 'How to write one.\n' >.changeset/README.md
+note camera major 'Scan codes with a new camera'
+on_main 'feat(android): a new camera (#5)'
+note store patch 'List the app in another store'
+on_main 'ci: another store (#6)'
+output="$(bash "$ROOT/tool/write_release_notes.sh")"
+grep -Fq "since v1.0.0 have 5 changesets: 3 written from titles, 2 from the merges themselves" <<<"$output" ||
+	fail "unexpected: $output"
+[ "$(notes)" = "# Drop the old address (#4)|# Keep the name (#3)|# List the app in another store|# Say what is next (#2)|# Scan codes with a new camera" ] ||
+	fail "the notes are: $(notes)"
+[ "$(git status --porcelain | grep -vc '^??')" = 0 ] || fail "the changesets of the merges must stay as they are"
+git clean --quiet -fdx
+
+# The next release leaves out what this one said, though main still holds it.
+edit leptoskit.toml '2s/1\.0\.0/1.1.0/'
+printf '{\n  "build": 2\n}\n' >build.json
+on_main 'chore(release): a release tagged on main'
+git tag v1.1.0
+! output="$(bash "$ROOT/tool/write_release_notes.sh" 2>&1)" || fail "changesets of the last release make another one"
+grep -Fq "nothing that reaches people changed since v1.1.0" <<<"$output" || fail "unexpected: $output"
+git reset --quiet --hard
+sed 's/new camera/better camera/' .changeset/camera.md >"$TMP/edited"
+cat "$TMP/edited" >.changeset/camera.md
+on_main 'docs: reword a released note (#7)'
+on_main 'fix: keep the light on (#8)'
+output="$(bash "$ROOT/tool/write_release_notes.sh")"
+grep -Fq "Leaving out .changeset/store.md, which v1.1.0 already released." <<<"$output" || fail "unexpected: $output"
+[ "$(notes)" = "# Keep the light on (#8)" ] || fail "the notes are: $(notes)"
+git reset --quiet --hard
+git clean --quiet -fdx
+
+# Once the sync took them away, the same name may come back with a new note.
+git rm --quiet .changeset/camera.md .changeset/store.md
+on_main 'chore(release): bring the release back to main (#9)'
+note camera patch 'Focus faster'
+on_main 'fix(android): focus faster (#10)'
+bash "$ROOT/tool/write_release_notes.sh" >/dev/null
+[ "$(notes)" = "# Focus faster|# Keep the light on (#8)" ] || fail "the notes are: $(notes)"
+git clean --quiet -fdx
+
+# The first release says so, beside what the merges said.
+git tag --list | xargs git tag -d >/dev/null
+bash "$ROOT/tool/write_release_notes.sh" >/dev/null
+[ "$(notes)" = "# Focus faster|# The first release" ] || fail "the notes are: $(notes)"
 
 echo "graduate tests passed"
