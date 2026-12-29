@@ -386,8 +386,11 @@ impl Funding {
 		Executor::spawn_local(async move {
 			let mut looks = 0;
 			while looks < LOOKS && try_sleep(LOOK_EVERY).await.is_ok() {
+				// What they typed goes when its creator signs out, and the page after
+				// that.
 				let there = funding.progress.try_get_untracked().is_some();
-				if !there || funding.schedule.funding.get_untracked().was_funded() {
+				let stored = funding.schedule.funding.try_get_untracked();
+				if !there || stored.is_none_or(DraftFunding::was_funded) {
 					return;
 				}
 				// A page out of sight reads it when somebody comes back to it.
@@ -2118,6 +2121,18 @@ mod tests {
 		// The Android app funds it itself, and a funded one needs nothing.
 		assert_eq!(looked(Device::Phone, unfunded), 0);
 		assert_eq!(looked(Device::Browser, DraftFunding::Locked), 0);
+	}
+
+	/// The page can stay open, but nothing of what they typed is left to read.
+	#[test]
+	fn a_page_stops_looking_once_its_creator_has_signed_out() {
+		let _browser = on(Device::Browser);
+		server(&["draft"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		assert_eq!(screen.buttons(&[OPEN_APP]), [1]);
+		screen.switch_account();
+		wait(&mut screen, 3_600);
+		assert!(asked().is_empty(), "nobody is left to ask for");
 	}
 
 	#[test]
