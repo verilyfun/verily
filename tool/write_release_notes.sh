@@ -53,24 +53,29 @@ fi
 # optional mark for a breaking change, and what changed.
 title='^([a-z]+)(\([^)]*\))?(!)?: (.+)$'
 wrote=0
-: >"$tmp/added"
+# The changesets on `main` that no release has used.
+declare -A waiting=()
 git log --first-parent --reverse --format='%h %s' "$last..HEAD" >"$tmp/merges"
 while read -r sha subject; do
 	own=""
-	git ls-tree -r -z "$sha^1" -- .changeset/ >"$tmp/before"
-	git diff-tree -r -z --no-renames --name-only --diff-filter=A "$sha^1" "$sha" -- "$changesets" >"$tmp/brought"
+	brought=()
+	git ls-tree -z "$sha^1" -- .changeset/ >"$tmp/before"
+	git diff-tree -r -z --no-renames --name-only --diff-filter=A "$sha^1" "$sha" -- "$changesets" >"$tmp/added"
+	git diff-tree -r -z --no-renames --name-only --diff-filter=D "$sha^1" "$sha" -- "$changesets" >"$tmp/deleted"
 	while IFS= read -r -d '' path; do
 		# A renamed or copied changeset is as old as the one it repeats.
 		blob="$(git rev-parse --verify "$sha:$path")"
 		repeats="" new=""
 		while IFS= read -r -d '' entry; do
-			[[ "$entry" == *" $blob"$'\t'* ]] || continue
+			[[ "$entry" == *" $blob"$'\t'*.md ]] || continue
 			repeats=true
-			! grep -Fxzq -- "${entry#*$'\t'}" "$tmp/added" || new=true
+			new="$new${waiting["${entry#*$'\t'}"]:-}"
 		done <"$tmp/before"
 		[ -n "$repeats" ] || own=true new=true
-		[ -z "$new" ] || printf '%s\0' "$path" >>"$tmp/added"
-	done <"$tmp/brought"
+		[ -z "$new" ] || brought+=("$path")
+	done <"$tmp/added"
+	while IFS= read -r -d '' path; do waiting["$path"]=""; done <"$tmp/deleted"
+	for path in "${brought[@]}"; do waiting["$path"]=true; done
 	[ -z "$own" ] || continue
 	[[ "$subject" =~ $title ]] || continue
 	kind="${BASH_REMATCH[1]}" what="${BASH_REMATCH[4]}"
@@ -86,7 +91,7 @@ done <"$tmp/merges"
 kept=0
 git ls-files -z -- "$changesets" >"$tmp/here"
 while IFS= read -r -d '' path; do
-	if grep -Fxzq -- "$path" "$tmp/added"; then
+	if [ -n "${waiting["$path"]:-}" ]; then
 		kept=$((kept + 1))
 	else
 		echo "Leaving out $path, which $last already released."
