@@ -11,6 +11,7 @@ mod notice;
 mod pin_map;
 mod place;
 mod problems;
+mod proofs;
 mod replace;
 mod rules;
 mod schedule;
@@ -51,12 +52,12 @@ use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
 #[cfg(not(test))]
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
 use self::notice::Way;
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
-use self::replace::{By, Replacing, Written};
+use self::proofs::Proofs;
+use self::replace::{Beside, By, Replacing, Written};
 #[cfg(test)]
 use self::status::tests::mutation_scope as action_scope;
 use crate::chrome;
@@ -158,7 +159,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let pin = place::Pin::new(&key);
 	let reward = remember(&format!("{key}.reward"), String::new);
 	let schedule = schedule::Schedule::new(&key);
-	let proofs = remember(&format!("{key}.proofs"), || vec![ProofKind::Photo]);
+	let proofs = Proofs::new(&key);
 	let rules = rules::Forms::remember(&key);
 	let motion = remember(&format!("{key}.motion"), || None::<PhoneMotion>);
 	let keep_motion = remember(&format!("{key}.keep_motion"), || false);
@@ -168,9 +169,16 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let confirming = remember(&format!("{key}.confirming"), || false);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
+	let reread = remember(&format!("{key}.reread"), || None::<i64>);
 	let notice = notice::Notice::new(&key);
 	// What it said is over with the visit: the action can have changed since.
-	remember_keyed(&key, || notice.set(String::new()));
+	remember_keyed(&key, || {
+		notice.set(String::new());
+		proofs.settle();
+	});
+	// What a template or an AI draft answers, up there where it was asked for. A
+	// draft can take its time, so that waits for a later visit.
+	let started = notice::Notice::new(&format!("{key}.started"));
 	let funding = funding::Funding::new(&key, schedule, notice);
 	let problems = Problems::new(&key);
 	// The stored version this form is based on. Every request about the draft
@@ -181,7 +189,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let is_new = own.is_none();
 	let is_copy = copy_of.is_some();
 	let new_id = is_new.then(|| status::new_draft_id(&key));
-	let first_save = status::FirstSave::new(&key);
+	let unanswered = status::Unanswered::new(&key);
 	// The answer to a first save can get lost. The list may know the draft by the
 	// time its creator comes back to this address.
 	if is_new && let Some(store) = use_context::<Store>() {
@@ -223,7 +231,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// The app found the draft without that answer. Its first version says what was
 	// sent, so a newer one can replace that, but not what was typed since.
 	if let Some((id, revision)) = saved_id.get().zip(revision.get())
-		&& let Some(first) = first_save.take()
+		&& let Some(first) = unanswered.take_first()
 	{
 		keep(first, DraftSaved { id, revision });
 	}
@@ -313,6 +321,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// Whether the form is what was last saved.
 	let is_saved = move || compose(false).is_ok_and(|form| saved_form.matches(&form));
 
+	// The answer to a save got lost, and a read shows that it was stored. So that's
+	// what the form is based on now, whatever has been typed since.
+	if !outdated.get()
+		&& !status::is_saving(&key)
+		&& let Some(stored) = &saved
+		&& let Some((id, revision)) = stored.id.clone().zip(stored.revision)
+		&& let Some(sent) = unanswered.take_stored(stored)
+		&& keep(sent, DraftSaved { id, revision })
+	{
+		notice.set_while(l10n.editor_saved(), is_saved);
+	}
+
 	// Every answer says where the action stands. It fills the form the first
 	// time, and again with anything new, but never replaces unsaved edits.
 	let answered = existing.data_updated_at();
@@ -321,11 +341,20 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	{
 		synced.set(answered);
 		let shown = revision.get();
-		let unsaved =
-			shown.is_some() && status.get().is_draft() && !schedule.locked() && !is_saved();
+		// A save on its way changes what's stored, not what was typed since.
+		let unsaved = shown.is_some()
+			&& status.get().is_draft()
+			&& !schedule.locked()
+			&& (status::is_saving(&key) || !is_saved());
 		if loaded.revision < shown {
 			// It was read before the last save and arrived after it, so it says
-			// nothing new: versions only go up.
+			// nothing new: versions only go up. Whoever opens or copies the draft
+			// next would see it, though, so it's read again. Once, because a
+			// server that went back to an older state never says anything newer.
+			if reread.get() != shown {
+				reread.set(shown);
+				existing.invalidate();
+			}
 		} else if unsaved {
 			// It's published, or its funding has started: no save can succeed.
 			if !status::can_edit(&loaded) {
@@ -382,11 +411,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			keep_motion
 				.set(loaded.motion.is_none() && loaded.proofs.contains(&ProofKind::Movement));
 			motion.set(loaded.motion);
-			if !loaded.proofs.is_empty() {
-				proofs.set(loaded.proofs);
-			}
+			proofs.load(loaded.proofs);
 			saved_form.set(compose(false).ok());
 			problems.show(Vec::new());
+			started.set(String::new());
 		}
 	}
 	// Fills the form with what isn't stored as this action. Nothing the form
@@ -399,9 +427,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		pin.load(draft.latitude, draft.longitude);
 		rules.load(draft.proof_rules, false);
 		motion.set(draft.motion);
-		if !draft.proofs.is_empty() {
-			proofs.set(draft.proofs);
-		}
+		proofs.load(draft.proofs);
 	};
 	// An answer that's out of date is on its way again, and that one counts.
 	if let Some(source) = source.data().filter(|_| !source.is_stale())
@@ -436,6 +462,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	}
 	problems.settle(|| compose(true).err().unwrap_or_default());
 	notice.settle();
+	started.settle();
 	// A confirmation asks about the form as it is, so it holds still too.
 	let asked_or_published = move || confirming.get() || !status.get().is_draft();
 	let can_change = move || !asked_or_published() && !schedule.locked();
@@ -456,8 +483,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		motion: motion.get(),
 		daily: schedule.daily(),
 	};
+	let beside = move || Beside {
+		reward: reward.get(),
+		description: prompt_text.get(),
+		schedule: schedule.typed(),
+	};
 	let replacing = Replacing::new(&key, written);
 	let notes = notes::Notes::new(&key);
+	let filled = move |by| {
+		replacing.fill(by, written());
+		problems.clear_refused_proofs();
+		started.set(l10n.editor_draft_ready().to_owned());
+	};
 	let use_template = move |template: ActionTemplateItem| {
 		fill(DraftInput {
 			title: template.title,
@@ -469,10 +506,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			motion: template.motion,
 			..DraftInput::blank()
 		});
-		replacing.fill(By::Template, written());
-		problems.clear_refused_proofs();
+		filled(By::Template);
+		started.reveal.request();
 		notes.clear();
-		notice.set(l10n.editor_draft_ready().to_owned());
 		// The button that was pressed goes with the list.
 		starter.set(None);
 		replacing.focus(TEMPLATES);
@@ -493,9 +529,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		schedule.suggest(suggestion.draft.schedule.clone());
 		problems.clear(Spot::TimeZone);
 		fill(suggestion.draft);
-		replacing.fill(By::Draft, written());
-		problems.clear_refused_proofs();
-		notice.set(l10n.editor_draft_ready().to_owned());
+		filled(By::Draft);
 	};
 	let ai_draft = crate::state::mutation(
 		&format!("{key}.draft"),
@@ -505,20 +539,33 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					return;
 				}
 				if replacing.is_agreed(&written()) {
+					let is_typing = replacing.is_typing(&written(), &beside());
 					use_draft(args.data);
+					if !is_typing {
+						started.reveal.request();
+					}
 				} else {
+					// What a template said here is about what it filled in.
+					started.set(String::new());
 					starter.set(Some(Starter::Prompt));
 					replacing.ask(
 						PROMPT,
 						l10n.editor_replace_changed().to_owned(),
 						move || {
 							use_draft(args.data.clone());
+							started.reveal.request();
 						},
 					);
 				}
 			})
 			.with_on_error(move |args| {
-				notice.set(draft_error(args.error.message(), &l10n).to_owned());
+				if is_gone() {
+					return;
+				}
+				started.set(draft_error(args.error.message(), &l10n).to_owned());
+				if !replacing.is_typing(&written(), &beside()) {
+					started.reveal.request();
+				}
 			}),
 	);
 	// A description that nothing was drafted from is only here.
@@ -528,27 +575,32 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		!prompt.trim().is_empty() && used.is_none_or(|used| used.prompt != prompt)
 	};
 	// The first save makes this another page, but nothing on it may move, so this
-	// is settled once a visit. And a question about an AI draft has to be seen,
-	// wherever the draft is opened.
+	// is settled once a visit. And what becomes of an AI draft has to be seen,
+	// wherever the action is opened. What shows for that stays for the visit.
 	let is_stored = saved_id.get().is_some();
-	let has_starters = remember_keyed(&key, || !(is_stored || is_copy) || is_described()).get();
-	let offers_starters = (has_starters || replacing.is_asking()) && status.get().is_draft();
+	let has_starters = remember_keyed(&key, || !(is_stored || is_copy) || is_described());
+	if !has_starters.get() && (replacing.is_asking() || !started.text().is_empty()) {
+		has_starters.set(true);
+	}
+	let offers_starters = has_starters.get() && status.get().is_draft();
 	let can_ask_for_draft = move || {
 		let too_short = move || prompt_text.get().trim().chars().count() < 20;
 		if too_short() {
-			notice.set_while(l10n.editor_prompt_too_short(), too_short);
+			started.set_while(l10n.editor_prompt_too_short(), too_short);
+			started.reveal.request();
 		}
 		!too_short() && !ai_draft.is_pending()
 	};
 	let ask_for_draft = move || {
 		if can_ask_for_draft() {
-			replacing.agree(written());
+			replacing.agree(written(), beside());
 			ai_draft.mutate(DraftActionFromPrompt {
 				prompt: prompt_text.get(),
 			});
 		}
 	};
 	let draft_it = move || {
+		started.set(String::new());
 		if !replacing.returns_to_draft() && can_ask_for_draft() {
 			let question = l10n.editor_replace_with_draft().to_owned();
 			replacing.press(By::Draft, written(), PROMPT, question, ask_for_draft);
@@ -632,7 +684,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&format!("{key}.save"),
 		MutationScope::new(move |save: SaveAction| {
 			replaced.set(save.draft.revision.unwrap_or(1));
-			first_save.send(save, keep)
+			unanswered.send(save, keep)
 		})
 		.with_on_error(move |args| {
 			if is_gone() {
@@ -643,7 +695,20 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			let is_shown = revision.get() > Some(replaced.get())
 				|| !status.get().is_draft()
 				|| schedule.locked();
-			match args.error.message() {
+			let code = args.error.message();
+			// Something else may be stored by now than what the form was based on. So
+			// nothing counts as saved until an answer or a read says what is, not even
+			// the words from before when somebody types them again. A save that changed
+			// nothing leaves no doubt about the words. What got lost can be the save
+			// before this one, which goes out first.
+			let sent = match code {
+				"revisionConflict" => Some(args.variables.draft.clone()),
+				_ => unanswered.lost(),
+			};
+			if !is_shown && sent.is_some_and(|sent| !saved_form.matches(&sent)) {
+				saved_form.set(None);
+			}
+			match code {
 				"revisionConflict" | "rewardTermsLocked" if is_shown => {}
 				"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
 				_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
@@ -731,50 +796,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		)
 	};
 
-	let all_kinds = [
-		(ProofKind::Photo, l10n.do_proof_photo()),
-		(ProofKind::Video, l10n.do_proof_video()),
-		(ProofKind::Audio, l10n.do_proof_audio()),
-		(ProofKind::Presence, l10n.do_proof_place()),
-		(ProofKind::Movement, l10n.do_proof_motion()),
-		(ProofKind::VenueCode, l10n.do_proof_venue_code()),
-		(ProofKind::App, l10n.do_proof_app()),
-	];
-	let proof_choices = all_kinds
-		.into_iter()
-		.enumerate()
-		.map(|(idx, (kind, label))| {
-			let selected = proofs.get().contains(&kind);
-			WiredCheckbox::builder()
-				.label(label)
-				.checked(selected)
-				.theme(theme::PEN)
-				.class("grow shrink basis-44 min-w-0")
-				.seed(240 + idx as i64)
-				.on_toggle(move |_| {
-					let mut current = proofs.get();
-					if let Some(pos) = current.iter().position(|k| *k == kind) {
-						current.remove(pos);
-					} else if current.contains(&ProofKind::App) {
-						notice.set(l10n.editor_proof_app_only().to_owned());
-						return;
-					} else if kind == ProofKind::App && !current.is_empty() {
-						notice.set(l10n.editor_proof_phone_only().to_owned());
-						return;
-					} else if current.len() >= 5 {
-						notice.set(l10n.editor_proof_max_reached().to_owned());
-						return;
-					} else {
-						current.push(kind);
-					}
-					proofs.set(current);
-					problems.clear_refused_proofs();
-					notice.set(String::new());
-				})
-				.build()
-		})
-		.collect::<Vec<_>>();
-
 	let steps = if outdated.get() {
 		status::outdated(move || {
 			// The answer to the first save got lost, but the draft is there.
@@ -818,6 +839,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				return;
 			}
 			notice.set(String::new());
+			started.set(String::new());
 			match compose(true) {
 				Ok(draft) => {
 					problems.show(Vec::new());
@@ -945,7 +967,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 										.label(label)
 										.selected(open)
 										.seed(191 + index as i64)
-										.on_press(move || starter.set((!open).then_some(aid)))
+										.on_press(move || {
+											started.set(String::new());
+											starter.set((!open).then_some(aid));
+										})
 										.build();
 									if aid == Starter::Templates {
 										replacing.button(TEMPLATES, choice)
@@ -955,6 +980,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 								})
 								.collect::<Vec<_>>(),
 							),
+						)
+						.children(
+							started
+								.answer()
+								.filter(|_| starter.get() != Some(Starter::Prompt))
+								.map(|answer| answer.class("pt-3")),
 						)
 						.child(Show(
 							move || starter.get() == Some(Starter::Prompt),
@@ -974,19 +1005,26 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 												.build(),
 										)
 										.with(chrome::Muted(l10n.editor_prompt_help()))
-										.with(replacing.with_question(
-											PROMPT,
-											if ai_draft.is_pending() {
-												chrome::Waiting(l10n.editor_prompt_action(), false)
-											} else {
-												chrome::Quiet(
-													l10n.editor_prompt_action(),
-													draft_it,
-													false,
-													199,
+										.with(
+											replacing
+												.with_question(
+													PROMPT,
+													if ai_draft.is_pending() {
+														chrome::Waiting(
+															l10n.editor_prompt_action(),
+															false,
+														)
+													} else {
+														chrome::Quiet(
+															l10n.editor_prompt_action(),
+															draft_it,
+															false,
+															199,
+														)
+													},
 												)
-											},
-										)),
+												.children(started.answer()),
+										),
 								)
 								.class("mt-3")
 							},
@@ -1098,20 +1136,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 										Fragment::new()
 											.with(section(3, l10n.editor_proof_heading(), 215))
 											.with(chrome::Muted(l10n.editor_proof_help()))
-											.with(
-												problems.choices(
-													Spot::Proofs,
-													View()
-														.class(
-															"flex flex-row flex-wrap gap-x-3 gap-y-1",
-														)
-														.role(AriaRole::Group)
-														.aria_label(l10n.editor_proof_heading())
-														.children(
-															Fragment::new().with(proof_choices),
-														),
-												),
-											)
+											.with(proofs.choices(fixed, problems))
 											.with(
 												View().class(theme::STACK).children(
 													proofs

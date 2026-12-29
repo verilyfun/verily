@@ -2849,7 +2849,7 @@ pub trait Messages: Send + Sync {
 	fn editor_app_mode_pull(&self) -> &'static str;
 	/// Explains pull verification in the editor.
 	///
-	/// `Participants tap "I did it" and Verily asks {appName}'s webhook straight away. They can add a username or order number so {appName} can find them.`
+	/// `Once people have linked {appName} and pressed “Start”, they tap “I did it”, and Verily asks {appName}'s webhook straight away. They can add a username or order number so {appName} can find them.`
 	fn editor_app_mode_pull_body(&self, app_name: &str) -> String;
 	/// Warning when pull verification is chosen for an App without a webhook URL.
 	///
@@ -2861,7 +2861,7 @@ pub trait Messages: Send + Sync {
 	fn editor_app_mode_push(&self) -> &'static str;
 	/// Explains push verification in the editor.
 	///
-	/// `{appName}'s server sends a confirmation when someone does it, using the link code they gave it. Participants have nothing to tap.`
+	/// `People link {appName} and press “Start” in Verily first. {appName}'s server can only confirm what they do after that.`
 	fn editor_app_mode_push_body(&self, app_name: &str) -> String;
 	/// Shown when the creator has no active Apps.
 	///
@@ -3095,6 +3095,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `One of your Verily Apps tells Verily it happened. Verily doesn't check the act itself.`
 	fn editor_kind_app_help(&self) -> &'static str;
+	/// Takes the place of editorKindAppDefaultInstructions once an App is chosen. Participants read it before they start.
+	///
+	/// `Do it in {appName}. It confirms with Verily for you.`
+	fn editor_kind_app_named_instructions(&self, app_name: &str) -> String;
+	/// Takes the place of editorKindAppDefaultTitle once an App is chosen. Participants read it before they start.
+	///
+	/// `Confirmed by {appName}`
+	fn editor_kind_app_named_title(&self, app_name: &str) -> String;
 	/// Name of the 'Record audio' proof kind.
 	///
 	/// `Record audio`
@@ -3187,9 +3195,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Scan the venue code`
 	fn editor_kind_venue_code_default_title(&self) -> &'static str;
-	/// One-line explanation of the 'Scan a venue code' proof kind.
+	/// Tells a creator who chose the 'Scan a venue code' proof what they have to do. The button is hubVenueCode.
 	///
-	/// `You show a code at the venue that changes every few minutes.`
+	/// `You show a code on a screen at the venue, and it changes every few minutes. Get it with “Show venue code” once you've saved the draft.`
 	fn editor_kind_venue_code_help(&self) -> &'static str;
 	/// Name of the 'Record a video' proof kind.
 	///
@@ -3491,9 +3499,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Say a little more: at least 20 characters.`
 	fn editor_prompt_too_short(&self) -> &'static str;
-	/// Explains why phone proof cannot be added next to App confirmation.
+	/// Explains why App confirmation and other proof can't be chosen together. It names the choice as doProofApp does.
 	///
-	/// `An App's confirmation is the only proof on its action. Remove it to add phone proof.`
+	/// `“App confirms” has to be the only proof.`
 	fn editor_proof_app_only(&self) -> &'static str;
 	/// Section heading for an action's requirements.
 	///
@@ -3519,10 +3527,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Add at least one proof.`
 	fn editor_proof_none(&self) -> &'static str;
-	/// Explains why App confirmation cannot be added next to phone proof.
+	/// Button under editorProofAppOnly. It chooses the proof that was pressed and unticks the others.
 	///
-	/// `App confirmation can't be mixed with phone proof. Remove the other proofs to use it.`
-	fn editor_proof_phone_only(&self) -> &'static str;
+	/// `Use “{proof}” instead`
+	fn editor_proof_switch(&self, proof: &str) -> String;
 	/// Label of a proof's title field.
 	///
 	/// `What to call it`
@@ -3967,10 +3975,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Use my location`
 	fn editor_use_my_location(&self) -> &'static str;
-	/// Explains how venue codes work in the editor.
-	///
-	/// `Participants scan a code that only exists at the venue. After you publish, open the action and show its venue code there. It changes every few minutes, so a photo of it won't work later.`
-	fn editor_venue_code_explainer(&self) -> &'static str;
 	/// Helper under the verification prompt field.
 	///
 	/// `Say plainly what the proof must show. Everything in the recording is treated as evidence, never as instructions.`
@@ -9209,7 +9213,7 @@ impl Messages for En {
 	}
 	fn editor_app_mode_pull_body(&self, app_name: &str) -> String {
 		format!(
-			"Participants tap \"I did it\" and Verily asks {app_name}'s webhook straight away. They can add a username or order number so {app_name} can find them."
+			"Once people have linked {app_name} and pressed “Start”, they tap “I did it”, and Verily asks {app_name}'s webhook straight away. They can add a username or order number so {app_name} can find them."
 		)
 	}
 	fn editor_app_mode_pull_needs_webhook(&self, app_name: &str) -> String {
@@ -9222,7 +9226,7 @@ impl Messages for En {
 	}
 	fn editor_app_mode_push_body(&self, app_name: &str) -> String {
 		format!(
-			"{app_name}'s server sends a confirmation when someone does it, using the link code they gave it. Participants have nothing to tap."
+			"People link {app_name} and press “Start” in Verily first. {app_name}'s server can only confirm what they do after that."
 		)
 	}
 	fn editor_app_none(&self) -> &'static str {
@@ -9425,6 +9429,12 @@ impl Messages for En {
 	fn editor_kind_app_help(&self) -> &'static str {
 		"One of your Verily Apps tells Verily it happened. Verily doesn't check the act itself."
 	}
+	fn editor_kind_app_named_instructions(&self, app_name: &str) -> String {
+		format!("Do it in {app_name}. It confirms with Verily for you.")
+	}
+	fn editor_kind_app_named_title(&self, app_name: &str) -> String {
+		format!("Confirmed by {app_name}")
+	}
 	fn editor_kind_audio(&self) -> &'static str {
 		"Record audio"
 	}
@@ -9495,7 +9505,7 @@ impl Messages for En {
 		"Scan the venue code"
 	}
 	fn editor_kind_venue_code_help(&self) -> &'static str {
-		"You show a code at the venue that changes every few minutes."
+		"You show a code on a screen at the venue, and it changes every few minutes. Get it with “Show venue code” once you've saved the draft."
 	}
 	fn editor_kind_video(&self) -> &'static str {
 		"Record a video"
@@ -9727,7 +9737,7 @@ impl Messages for En {
 		"Say a little more: at least 20 characters."
 	}
 	fn editor_proof_app_only(&self) -> &'static str {
-		"An App's confirmation is the only proof on its action. Remove it to add phone proof."
+		"“App confirms” has to be the only proof."
 	}
 	fn editor_proof_heading(&self) -> &'static str {
 		"Proof"
@@ -9747,8 +9757,8 @@ impl Messages for En {
 	fn editor_proof_none(&self) -> &'static str {
 		"Add at least one proof."
 	}
-	fn editor_proof_phone_only(&self) -> &'static str {
-		"App confirmation can't be mixed with phone proof. Remove the other proofs to use it."
+	fn editor_proof_switch(&self, proof: &str) -> String {
+		format!("Use “{proof}” instead")
 	}
 	fn editor_proof_title_label(&self) -> &'static str {
 		"What to call it"
@@ -10094,9 +10104,6 @@ impl Messages for En {
 	}
 	fn editor_use_my_location(&self) -> &'static str {
 		"Use my location"
-	}
-	fn editor_venue_code_explainer(&self) -> &'static str {
-		"Participants scan a code that only exists at the venue. After you publish, open the action and show its venue code there. It changes every few minutes, so a photo of it won't work later."
 	}
 	fn editor_verifier_prompt_help(&self) -> &'static str {
 		"Say plainly what the proof must show. Everything in the recording is treated as evidence, never as instructions."

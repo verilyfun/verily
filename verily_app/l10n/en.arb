@@ -473,13 +473,18 @@
   "@editorProofMaxReached": {
     "description": "Shown when five proofs already exist."
   },
-  "editorProofAppOnly": "An App's confirmation is the only proof on its action. Remove it to add phone proof.",
+  "editorProofAppOnly": "“App confirms” has to be the only proof.",
   "@editorProofAppOnly": {
-    "description": "Explains why phone proof cannot be added next to App confirmation."
+    "description": "Explains why App confirmation and other proof can't be chosen together. It names the choice as doProofApp does."
   },
-  "editorProofPhoneOnly": "App confirmation can't be mixed with phone proof. Remove the other proofs to use it.",
-  "@editorProofPhoneOnly": {
-    "description": "Explains why App confirmation cannot be added next to phone proof."
+  "editorProofSwitch": "Use “{proof}” instead",
+  "@editorProofSwitch": {
+    "description": "Button under editorProofAppOnly. It chooses the proof that was pressed and unticks the others.",
+    "placeholders": {
+      "proof": {
+        "type": "String"
+      }
+    }
   },
   "editorKindLocation": "Be at a place",
   "@editorKindLocation": {
@@ -501,9 +506,9 @@
   "@editorKindVenueCode": {
     "description": "Name of the 'Scan a venue code' proof kind."
   },
-  "editorKindVenueCodeHelp": "You show a code at the venue that changes every few minutes.",
+  "editorKindVenueCodeHelp": "You show a code on a screen at the venue, and it changes every few minutes. Get it with “Show venue code” once you've saved the draft.",
   "@editorKindVenueCodeHelp": {
-    "description": "One-line explanation of the 'Scan a venue code' proof kind."
+    "description": "Tells a creator who chose the 'Scan a venue code' proof what they have to do. The button is hubVenueCode."
   },
   "editorKindVenueCodeDefaultTitle": "Scan the venue code",
   "@editorKindVenueCodeDefaultTitle": {
@@ -609,6 +614,24 @@
   "@editorKindAppDefaultInstructions": {
     "description": "Starting instructions of a new 'Confirmed by your App' proof."
   },
+  "editorKindAppNamedTitle": "Confirmed by {appName}",
+  "@editorKindAppNamedTitle": {
+    "description": "Takes the place of editorKindAppDefaultTitle once an App is chosen. Participants read it before they start.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "editorKindAppNamedInstructions": "Do it in {appName}. It confirms with Verily for you.",
+  "@editorKindAppNamedInstructions": {
+    "description": "Takes the place of editorKindAppDefaultInstructions once an App is chosen. Participants read it before they start.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
   "editorPinMapLabel": "Map for placing the pin",
   "@editorPinMapLabel": {
     "description": "Accessible name of the map a creator places the pin on."
@@ -703,10 +726,6 @@
   "editorPlacePin": "Where the action happens",
   "@editorPlacePin": {
     "description": "Accessible label of the place pin."
-  },
-  "editorVenueCodeExplainer": "Participants scan a code that only exists at the venue. After you publish, open the action and show its venue code there. It changes every few minutes, so a photo of it won't work later.",
-  "@editorVenueCodeExplainer": {
-    "description": "Explains how venue codes work in the editor."
   },
   "editorVerifierPromptLabel": "What Verily should check",
   "@editorVerifierPromptLabel": {
@@ -7794,7 +7813,7 @@
   "@editorAppModePull": {
     "description": "Pull verification choice: Verily asks the App's webhook when the participant taps I did it."
   },
-  "editorAppModePushBody": "{appName}'s server sends a confirmation when someone does it, using the link code they gave it. Participants have nothing to tap.",
+  "editorAppModePushBody": "People link {appName} and press “Start” in Verily first. {appName}'s server can only confirm what they do after that.",
   "@editorAppModePushBody": {
     "description": "Explains push verification in the editor.",
     "placeholders": {
@@ -7803,7 +7822,7 @@
       }
     }
   },
-  "editorAppModePullBody": "Participants tap \"I did it\" and Verily asks {appName}'s webhook straight away. They can add a username or order number so {appName} can find them.",
+  "editorAppModePullBody": "Once people have linked {appName} and pressed “Start”, they tap “I did it”, and Verily asks {appName}'s webhook straight away. They can add a username or order number so {appName} can find them.",
   "@editorAppModePullBody": {
     "description": "Explains pull verification in the editor.",
     "placeholders": {

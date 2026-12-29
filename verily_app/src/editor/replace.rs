@@ -2,12 +2,11 @@
 
 use std::sync::Arc;
 
-use leptoskit::native::Role;
-use leptoskit::prelude::{
-	Element, FocusRequest, Fragment, Get, Reveal, RwSignal, ScrollAlign, Set, View,
-};
+use leptoskit::prelude::{Element, FocusRequest, Fragment, Get, Reveal, RwSignal, Set, View};
 
+use super::notice::answer;
 use super::rules::Form;
+use super::schedule;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::{PhoneMotion, ProofKind};
@@ -31,6 +30,15 @@ pub(super) struct Written {
 	pub daily: Option<String>,
 }
 
+/// What else can be typed while an AI draft is on its way. That never replaces
+/// any of it.
+#[derive(Clone, PartialEq)]
+pub(super) struct Beside {
+	pub reward: String,
+	pub description: String,
+	pub schedule: schedule::Typed,
+}
+
 /// What wants to fill the form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum By {
@@ -47,6 +55,8 @@ pub(super) struct Replacing {
 	filled: RwSignal<Written>,
 	/// What the form said when an AI draft was asked for. That may go.
 	agreed: RwSignal<Option<Written>>,
+	/// What stood beside it then.
+	beside: RwSignal<Option<Beside>>,
 	question: RwSignal<Option<Question>>,
 	/// The button that asked last, which gets the focus back.
 	asker: RwSignal<String>,
@@ -69,6 +79,7 @@ impl Replacing {
 		Self {
 			filled: remember(&format!("{key}.filled"), blank),
 			agreed: remember(&format!("{key}.agreed"), || None),
+			beside: remember(&format!("{key}.agreed_beside"), || None),
 			question: remember(&format!("{key}.question"), || None),
 			asker: remember(&format!("{key}.asker"), String::new),
 			reveal: remember(&format!("{key}.question.reveal"), Reveal::new).get(),
@@ -100,14 +111,22 @@ impl Replacing {
 		self.question.set(None);
 	}
 
-	/// An AI draft is on its way, for a form that says `now`.
-	pub fn agree(self, now: Written) {
+	/// An AI draft is on its way, for a form that says `now`, with that `beside`
+	/// it.
+	pub fn agree(self, now: Written, beside: Beside) {
 		self.agreed.set(Some(now));
+		self.beside.set(Some(beside));
 	}
 
 	/// Whether the AI draft that arrived replaces only what it was asked to.
 	pub fn is_agreed(self, now: &Written) -> bool {
 		self.agreed.get().as_ref() == Some(now)
+	}
+
+	/// Whether somebody has typed on since they asked for the AI draft. The page
+	/// stays where it is then.
+	pub fn is_typing(self, now: &Written, beside: &Beside) -> bool {
+		!self.is_agreed(now) || self.beside.get().as_ref() != Some(beside)
 	}
 
 	/// A press on `asker`, which fills a form that says `now`. It does that at
@@ -197,23 +216,19 @@ impl Replacing {
 			replace();
 		};
 		// The room below keeps the answers apart from the next template.
-		View()
-			.class(theme::STACK)
-			.class("pb-3")
-			.child(chrome::Body(text).role(Role::Alert))
-			.child(
-				View().class(theme::ROW).children(
-					Fragment::new()
-						.with(chrome::Quiet(l10n.editor_replace(), replace, false, 241))
-						.with(chrome::Quiet(l10n.editor_replace_keep(), close, false, 243)),
-				),
-			)
-			.reveal_on(self.reveal, ScrollAlign::Nearest)
+		answer(text, self.reveal).class("pb-3").child(
+			View().class(theme::ROW).children(
+				Fragment::new()
+					.with(chrome::Quiet(l10n.editor_replace(), replace, false, 241))
+					.with(chrome::Quiet(l10n.editor_replace_keep(), close, false, 243)),
+			),
+		)
 	}
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+	use leptoskit::native::Role;
 	use leptoskit::query::use_query_client;
 	use leptoskit::rpc::FnError;
 	use leptoskit_testing::Finder;
@@ -230,10 +245,10 @@ mod tests {
 	use crate::partner_test::{ButtonState, button};
 	use crate::state::query_scope;
 
-	const TEMPLATES: &str = "Or start from a template";
-	const DESCRIBE: &str = "Describe the action";
-	const DRAFT: &str = "Draft it for me";
-	const LAKE: &str = "Film a lake";
+	pub(in crate::editor) const TEMPLATES: &str = "Or start from a template";
+	pub(in crate::editor) const DESCRIBE: &str = "Describe the action";
+	pub(in crate::editor) const DRAFT: &str = "Draft it for me";
+	pub(in crate::editor) const LAKE: &str = "Film a lake";
 	const SQUATS: &str = "Ten squats";
 	const WITH_LAKE: &str = "Replace what you've written with “Film a lake”?";
 	const WITH_DRAFT: &str = "Replace what you've written with a new draft?";
@@ -241,9 +256,9 @@ mod tests {
 		"Your draft is ready, but you've changed the form since. Replace what you've written?";
 	const REPLACE: &str = "Replace it";
 	const KEEP: &str = "Keep what I wrote";
-	const READY: &str = "Draft ready. Check every field before you save.";
-	const TOO_SHORT: &str = "Say a little more: at least 20 characters.";
-	const FAILED: &str =
+	pub(in crate::editor) const READY: &str = "Draft ready. Check every field before you save.";
+	pub(in crate::editor) const TOO_SHORT: &str = "Say a little more: at least 20 characters.";
+	pub(in crate::editor) const FAILED: &str =
 		"We couldn’t draft that action. Try rewording it or start from a template.";
 
 	fn template(id: &str, title: &str, kind: ProofKind) -> ActionTemplateItem {
@@ -260,7 +275,7 @@ mod tests {
 		}
 	}
 
-	fn blank() -> Screen {
+	pub(in crate::editor) fn blank() -> Screen {
 		let mut screen = Screen::open(Route::NewAction);
 		screen.owner.with(|| {
 			use_query_client().set_query_data(
@@ -276,13 +291,13 @@ mod tests {
 		screen
 	}
 
-	fn enter(screen: &mut Screen, label: &str, text: &str) {
+	pub(in crate::editor) fn enter(screen: &mut Screen, label: &str, text: &str) {
 		let field = Finder::aria_role(Role::TextBox, label);
 		screen.ui.enter_text(&field, text).unwrap();
 		screen.ui.pump();
 	}
 
-	fn tick(screen: &mut Screen, label: &str) {
+	pub(in crate::editor) fn tick(screen: &mut Screen, label: &str) {
 		let proof = Finder::aria_role(Role::Checkbox, label);
 		screen.ui.tap(&proof).unwrap();
 		screen.ui.pump();
@@ -300,13 +315,25 @@ mod tests {
 		screen.press(template);
 	}
 
+	fn save(screen: &mut Screen, revision: i64) {
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision,
+		}));
+		screen.press(SAVE);
+		screen.settle();
+	}
+
 	/// How often the form asks each question.
 	fn asks(screen: &Screen) -> [usize; 3] {
 		[WITH_LAKE, WITH_DRAFT, CHANGED].map(|text| screen.shows(text))
 	}
 
 	/// An AI draft that says when it happens.
-	fn drafted(title: &str, schedule: Option<DraftSchedule>) -> ActionDraftSuggestion {
+	pub(in crate::editor) fn drafted(
+		title: &str,
+		schedule: Option<DraftSchedule>,
+	) -> ActionDraftSuggestion {
 		ActionDraftSuggestion {
 			draft: DraftInput {
 				title: title.into(),
@@ -331,7 +358,7 @@ mod tests {
 		})
 	}
 
-	fn describe(screen: &mut Screen) {
+	pub(in crate::editor) fn describe(screen: &mut Screen) {
 		screen.press(DESCRIBE);
 		enter(screen, DESCRIBE, "Walk around a park near you");
 	}
@@ -554,6 +581,24 @@ mod tests {
 		}
 	}
 
+	/// "Draft ready" is about the template, and the draft isn't on the form yet.
+	#[test]
+	fn a_question_about_an_ai_draft_stands_alone() {
+		let mut screen = blank();
+		describe(&mut screen);
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+		screen.press(DRAFT);
+		choose(&mut screen, LAKE);
+		assert_eq!(screen.shows(READY), 1);
+		screen.settle();
+		assert_eq!((asks(&screen), screen.shows(READY)), ([0, 0, 1], 0));
+		let scrolls = screen.scrolls();
+		screen.press(REPLACE);
+		assert_eq!(screen.title(), "Walk around the park");
+		assert_eq!(screen.shows(READY), 1);
+		assert!(screen.scrolls() > scrolls);
+	}
+
 	/// Another question in its place would drop it, whatever the answer is.
 	#[test]
 	fn an_ai_draft_that_has_arrived_waits_for_its_answer() {
@@ -639,6 +684,9 @@ mod tests {
 		assert_eq!(asks(&screen), [0, 0, 1]);
 		screen.press(KEEP);
 		assert_eq!(screen.title(), "Film the river twice");
+		// The page doesn't move under the button. The next visit is without them.
+		assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [1, 1]);
+		screen.open_from_list("river", DraftStatus::Draft);
 		assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [0, 0]);
 	}
 
@@ -660,12 +708,7 @@ mod tests {
 			l10n.editor_verifier_prompt_label(),
 			"The river is visible.",
 		);
-		server_answers::<SaveAction>(Ok(DraftSaved {
-			id: "river".into(),
-			revision: 1,
-		}));
-		screen.press(SAVE);
-		screen.settle();
+		save(&mut screen, 1);
 
 		// The second time the server couldn't draft anything from it.
 		for _ in 0..2 {
@@ -689,9 +732,52 @@ mod tests {
 		screen.settle();
 		assert_eq!(screen.title(), "Walk around the park");
 		assert_eq!(screen.buttons(&starters), [1, 1]);
+		// Until it's saved, "Draft ready" is there to be read.
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.shows(READY), 1);
+		assert_eq!(screen.buttons(&starters), [1, 1]);
+		save(&mut screen, 2);
 		screen.open_from_list("river", DraftStatus::Draft);
 		assert_eq!(screen.title(), "Walk around the park");
+		assert_eq!(screen.shows(READY), 0);
 		assert_eq!(screen.buttons(&starters), [0, 0]);
+	}
+
+	/// "Draft ready" can be the only reason that they're there, and each of these
+	/// buttons takes it away.
+	#[test]
+	fn the_ways_to_start_do_not_go_away_under_a_button_that_is_pressed() {
+		for pressed in [DESCRIBE, DRAFT, SAVE] {
+			let mut screen = blank();
+			let l10n = L10n::new(&[]);
+			screen.type_title("Film the river");
+			enter(&mut screen, l10n.editor_place_pin(), "Westminster Bridge");
+			enter(
+				&mut screen,
+				l10n.editor_verifier_prompt_label(),
+				"The river is visible.",
+			);
+			save(&mut screen, 1);
+			describe(&mut screen);
+			server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+			screen.press(DRAFT);
+			screen.press(REPLACE);
+			screen.settle();
+			screen.open_from_list("river", DraftStatus::Draft);
+			assert_eq!(screen.shows(READY), 1, "{pressed}");
+
+			if pressed == SAVE {
+				save(&mut screen, 2);
+			} else {
+				screen.press(pressed);
+			}
+			assert_eq!(screen.shows(READY), 0, "{pressed}");
+			assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [1, 1], "{pressed}");
+			if pressed != DRAFT {
+				screen.open_from_list("river", DraftStatus::Draft);
+				assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [0, 0], "{pressed}");
+			}
+		}
 	}
 
 	#[test]

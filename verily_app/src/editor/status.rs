@@ -3,7 +3,7 @@
 
 use leptoskit::native::{Live, Role};
 use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, RwSignal, Set, View};
-use leptoskit::query::QueryClient;
+use leptoskit::query::{MutationHandle, QueryClient};
 use leptoskit::reactive::{Executor, use_context};
 use leptoskit::rpc::FnError;
 #[cfg(not(test))]
@@ -11,15 +11,17 @@ use leptoskit::rpc::client::call;
 
 #[cfg(test)]
 use self::tests::call;
+use super::budget;
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
-use crate::model::{DraftFunding, DraftInput, DraftSaved, DraftStatus};
+use crate::model::{DraftFunding, DraftInput, DraftSaved, DraftStatus, ProofCheck};
 use crate::ops::{GetAction, GetDraft, ListMyActions, SaveAction};
 use crate::state::{Store, is_final, query_scope, remember};
 use crate::theme;
 
-/// The form as it was last saved. Publishing makes that version live, so
-/// anything typed since has to be saved first.
+/// The form as it was last saved, or nothing while nobody knows what's stored.
+/// Publishing makes that version live, so anything typed since has to be saved
+/// first.
 #[derive(Clone, Copy)]
 pub(super) struct Saved(RwSignal<Option<DraftInput>>);
 
@@ -112,44 +114,71 @@ async fn random_id() -> Option<String> {
 	Some(id.ok()?.to_string())
 }
 
-/// What a new form sent first, for as long as nobody knows what became of it. The
-/// server may have stored it, or it's still on its way, and other words under the
-/// same id would be refused as soon as it's there. So the form sends exactly that
-/// again until it's answered, and then what it says by now.
+/// What a form sent last, for as long as nobody knows what became of it. The
+/// server may have stored it, or it's still on its way, and other words for the
+/// same version would be refused as soon as it's there. So the form sends exactly
+/// that again until it's answered, and then what it says by now.
 #[derive(Clone, Copy)]
-pub(super) struct FirstSave(RwSignal<Option<SaveAction>>);
+pub(super) struct Unanswered(RwSignal<Option<SaveAction>>);
 
-impl FirstSave {
+impl Unanswered {
 	pub fn new(key: &str) -> Self {
-		Self(remember(&format!("{key}.first_save"), || None))
+		Self(remember(&format!("{key}.unanswered"), || None))
+	}
+
+	/// What was sent, once that ended without an answer and as long as nothing that
+	/// was read says what became of it.
+	pub fn lost(self) -> Option<DraftInput> {
+		self.0.get_untracked().map(|sent| sent.draft)
 	}
 
 	/// What was sent first, once the app has found the draft it made. No answer is
 	/// needed from then on.
-	pub fn take(self) -> Option<DraftInput> {
-		let first = self.0.get_untracked()?;
-		self.0.set(None);
-		Some(first.draft)
+	pub fn take_first(self) -> Option<DraftInput> {
+		self.take_if(|sent| sent.id.is_none())
 	}
 
-	/// Sends `save`, after the first one if that has no answer yet. What the
-	/// server says about the first goes to `keep` at once, so the form has its
-	/// draft even if the second then fails.
+	/// What was sent for a stored draft, once `loaded` is the version it made. That
+	/// answers it as well.
+	pub fn take_stored(self, loaded: &DraftInput) -> Option<DraftInput> {
+		self.take_if(|sent| {
+			sent.id.is_some()
+				&& sent.revision.map(|replaced| replaced + 1) == loaded.revision
+				&& as_stored(sent.clone()) == as_stored(loaded.clone())
+		})
+	}
+
+	fn take_if(self, is_known: impl FnOnce(&DraftInput) -> bool) -> Option<DraftInput> {
+		let sent = self
+			.0
+			.get_untracked()
+			.filter(|sent| is_known(&sent.draft))?;
+		self.0.set(None);
+		Some(sent.draft)
+	}
+
+	/// Sends `save`, after the last one if that has no answer yet. What the server
+	/// says about that one goes to `keep` at once, so the form knows its version
+	/// even if the second then fails.
 	pub async fn send(
 		self,
 		save: SaveAction,
 		keep: impl Fn(DraftInput, DraftSaved) -> bool + Send,
 	) -> Result<DraftSaved, FnError> {
 		// It can have waited for the network, and its creator signed out meanwhile.
-		let Some(first) = self.0.try_get_untracked() else {
+		let Some(last) = self.0.try_get_untracked() else {
 			return Err(signed_out());
 		};
 		// Without an id of its own, the server can't know a first save again.
-		if save.draft.id.is_some() || save.new_id.is_none() {
+		if save.draft.id.is_none() && save.new_id.is_none() {
 			return call(save).await;
 		}
-		if let Some(first) = first.filter(|first| first.draft != save.draft) {
-			let answer = self.send_first(first.clone()).await;
+		// The form can have moved on to a version from elsewhere since.
+		let is_open = |last: &SaveAction| {
+			last.draft.revision == save.draft.revision && last.draft != save.draft
+		};
+		if let Some(last) = last.filter(is_open) {
+			let answer = self.send_known(last.clone()).await;
 			if self.0.try_get_untracked().is_none() {
 				return Err(signed_out());
 			}
@@ -160,25 +189,25 @@ impl FirstSave {
 						revision: Some(saved.revision),
 						..save.draft
 					};
-					keep(first.draft, saved);
+					keep(last.draft, saved);
 					let new_id = None;
-					return call(SaveAction { draft, new_id }).await;
+					return self.send_known(SaveAction { draft, new_id }).await;
 				}
 				// It was stored, and changed on another device since. So what the form
-				// says now is no first save any more.
+				// says now replaces another version than its creator knows.
 				Err(error) if error.message() == "revisionConflict" => return Err(error),
 				Err(error) if is_unanswered(&error) => return Err(error),
 				// Nothing was stored. What was wrong with it can be put right by now.
 				Err(_) => {}
 			}
 		}
-		self.send_first(save).await
+		self.send_known(save).await
 	}
 
-	/// Sends `first`, and remembers it until it's answered.
-	async fn send_first(self, first: SaveAction) -> Result<DraftSaved, FnError> {
-		self.0.set(Some(first.clone()));
-		let answer = call(first).await;
+	/// Sends `save`, and remembers it until it's answered.
+	async fn send_known(self, save: SaveAction) -> Result<DraftSaved, FnError> {
+		self.0.set(Some(save.clone()));
+		let answer = call(save).await;
 		// A refusal is an answer, too: the same words would be refused again,
 		// however often they're sent.
 		if !answer.as_ref().is_err_and(is_unanswered) {
@@ -186,6 +215,32 @@ impl FirstSave {
 		}
 		answer
 	}
+}
+
+/// What the server makes of a form when it stores it: no room around the words,
+/// and an amount without zeros that say nothing.
+fn as_stored(form: DraftInput) -> DraftInput {
+	let trim = |text: &mut String| *text = text.trim().to_owned();
+	let mut form = written(form);
+	for text in [
+		&mut form.title,
+		&mut form.summary,
+		&mut form.place_name,
+		&mut form.reward_amount,
+	] {
+		trim(text);
+	}
+	for rule in &mut form.proof_rules {
+		trim(&mut rule.title);
+		trim(&mut rule.instructions);
+		if let ProofCheck::Media { prompt, .. } = &mut rule.check {
+			trim(prompt);
+		}
+	}
+	if let Ok(atoms) = budget::payout(&form.reward_amount) {
+		form.reward_amount = atoms.to_string();
+	}
+	form
 }
 
 /// What a save comes to that isn't sent, because its creator has signed out. A new
@@ -201,6 +256,14 @@ fn is_unanswered(error: &FnError) -> bool {
 		FnError::Refused { code, .. } => matches!(code.as_str(), "rate_limited" | "timed_out"),
 		error => !is_final(error),
 	}
+}
+
+/// Whether a save of the form `key` is on its way.
+pub(super) fn is_saving(key: &str) -> bool {
+	let save = use_context::<Store>().and_then(|store| {
+		store.held::<MutationHandle<SaveAction, DraftSaved, FnError>>(&format!("{key}.save"))
+	});
+	save.is_some_and(|save| save.is_pending())
 }
 
 /// Whether the app knows that the new form `key` was saved. The answer to its
@@ -357,7 +420,7 @@ pub(super) mod tests {
 	use std::time::Duration;
 
 	use leptoskit::native::{NativeEvent, NativeKind, Role};
-	use leptoskit::query::{MutationScope, RetryPolicy, try_sleep, use_query_client};
+	use leptoskit::query::{FetchStatus, MutationScope, RetryPolicy, try_sleep, use_query_client};
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
 	use leptoskit::rpc::{Error, Operation};
@@ -1068,6 +1131,11 @@ pub(super) mod tests {
 		screen.later(action(DraftStatus::Draft));
 		assert_eq!(screen.title(), FILM);
 		assert_eq!([screen.shows(SAVED), screen.shows(NEWER)], [1, 0]);
+		// Whoever opens or copies the draft next shouldn't see that either.
+		assert!(screen.is_reading_again());
+		advance(Duration::from_millis(1));
+		screen.answer(action(DraftStatus::Draft));
+		assert!(!screen.is_reading_again(), "it asks once, not without end");
 		screen.type_title(PHOTO);
 		save(&mut screen, 3);
 		screen.settle();
@@ -1081,6 +1149,303 @@ pub(super) mod tests {
 		screen.press(LOAD);
 		assert_eq!(screen.shows("Opening your action…"), 1);
 		assert_eq!(screen.buttons(&[SAVE]), [0]);
+	}
+
+	/// What the page reads can know of a save before the save itself is answered.
+	#[test]
+	fn a_read_never_replaces_what_was_typed_during_a_save() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title(FILM);
+		server_answers_late::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		}));
+		screen.press(SAVE);
+		// What was there before is what they want after all.
+		screen.type_title(PHOTO);
+		advance(Duration::from_millis(500));
+		screen.answer(DraftInput {
+			title: FILM.into(),
+			..elsewhere(DraftStatus::Draft)
+		});
+		assert_eq!(screen.title(), PHOTO);
+
+		advance(Duration::from_millis(500));
+		screen.ui.pump();
+		assert_eq!(screen.title(), PHOTO);
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1), edit(PHOTO, 2)]);
+	}
+
+	/// The draft as the server has it, once it stored `title` without the room that
+	/// was typed around it.
+	fn stored(title: &str) -> DraftInput {
+		DraftInput {
+			title: title.trim().into(),
+			..elsewhere(DraftStatus::Draft)
+		}
+	}
+
+	/// The server stored it, and nobody else changed anything.
+	#[test]
+	fn a_save_whose_answer_got_lost_is_found_by_the_next_read() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		for sent in [FILM, "Film the river "] {
+			// What was there before can be what they want after all.
+			for typed in [None, Some(PHOTO), Some("Film the river twice")] {
+				let mut screen = Screen::editing(action(DraftStatus::Draft));
+				screen.settle();
+				screen.type_title(sent);
+				lose_the_answer(&mut screen);
+				assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [0, 1]);
+				if let Some(typed) = typed {
+					screen.type_title(typed);
+				}
+				screen.later(stored(sent));
+				assert_eq!(screen.title(), typed.unwrap_or(sent));
+				assert_eq!([screen.shows(NEWER), screen.shows(FAILED)], [0, 0]);
+				assert_eq!(screen.shows(SAVED), usize::from(typed.is_none()));
+
+				let before = saves().len();
+				screen.type_title("Film the lake");
+				save(&mut screen, 3);
+				screen.settle();
+				assert_eq!(saves()[before..], [edit("Film the lake", 2)]);
+				assert_eq!(screen.shows(SAVED), 1);
+			}
+		}
+	}
+
+	/// A read can come back before the save itself does.
+	#[test]
+	fn a_save_that_was_read_before_its_answer_got_lost_is_known_too() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title(FILM);
+		server_answers_late::<SaveAction>(Err(FnError::Network("offline".into())));
+		screen.press(SAVE);
+		advance(Duration::from_millis(500));
+		screen.answer(stored(FILM));
+		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [0, 0]);
+		advance(Duration::from_millis(500));
+		screen.settle();
+		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [1, 0]);
+		screen.type_title(PHOTO);
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1), edit(PHOTO, 2)]);
+	}
+
+	/// The server would refuse the new words, because it has another version by
+	/// now: their own.
+	#[test]
+	fn a_save_whose_answer_got_lost_goes_out_again_before_the_next_one() {
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title(FILM);
+		lose_the_answer(&mut screen);
+		screen.type_title(PHOTO);
+		save(&mut screen, 2);
+		save_answered(3);
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1), edit(FILM, 1), edit(PHOTO, 2)]);
+		assert_eq!([screen.shows(SAVED), screen.shows(CHANGED)], [1, 0]);
+
+		// Somebody else changed it after that, so that's what they hear.
+		screen.type_title(FILM);
+		lose_the_answer(&mut screen);
+		screen.type_title(PHOTO);
+		server_answers::<SaveAction>(Err(refused("revisionConflict")));
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(saves()[3..], [edit(FILM, 3), edit(FILM, 3)]);
+		assert_eq!([screen.shows(SAVED), screen.shows(CHANGED)], [0, 1]);
+		assert_eq!(screen.title(), PHOTO);
+	}
+
+	/// A rewarded draft that can be saved: its reward ends soon enough.
+	fn payable() -> DraftInput {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut draft = rewarded(DraftFunding::Editable);
+		draft.schedule.as_mut().unwrap().expires_at = Some("2027-02-10T18:30:00+00:00".into());
+		draft
+	}
+
+	/// The server keeps an amount without zeros that say nothing, and only spaces
+	/// are no reward.
+	#[test]
+	fn a_lost_save_is_known_by_what_its_amount_comes_to() {
+		let amount = L10n::new(&[]).editor_reward_amount_label();
+		for (typed, reads, kept) in [
+			("  ", "", action(DraftStatus::Draft)),
+			("2.50", "2.5", payable()),
+			(" 2.50 ", "2.5", payable()),
+		] {
+			let mut screen = Screen::editing(kept.clone());
+			screen.settle();
+			let field = Finder::aria_role(Role::TextBox, amount);
+			screen.ui.enter_text(&field, typed).unwrap();
+			screen.ui.pump();
+			screen.type_title(FILM);
+			lose_the_answer(&mut screen);
+			assert_eq!(screen.shows(FAILED), 1, "{typed:?}");
+			screen.later(DraftInput {
+				revision: Some(2),
+				title: FILM.into(),
+				reward_amount: reads.into(),
+				..kept
+			});
+			assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [1, 0]);
+		}
+	}
+
+	/// What was there before is typed again, and it's still not what the server
+	/// has: that's what got lost. So what goes live is always what the page shows.
+	#[test]
+	fn what_was_there_before_a_lost_save_is_saved_before_it_goes_live() {
+		let l10n = L10n::new(&[]);
+		let save_first = l10n.editor_save_before_publishing();
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title(FILM);
+		lose_the_answer(&mut screen);
+		screen.type_title(PHOTO);
+		screen.press(PUBLISH);
+		assert_eq!([screen.shows(save_first), screen.shows(CONFIRM)], [1, 0]);
+
+		screen.later(stored(FILM));
+		assert_eq!(screen.title(), PHOTO);
+		assert_eq!(screen.shows(CONFIRM), 0);
+		screen.press(PUBLISH);
+		assert_eq!([screen.shows(save_first), screen.shows(CONFIRM)], [1, 0]);
+
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1), edit(PHOTO, 2)]);
+		screen.publish();
+		assert_eq!(sent::<PublishAction>().revision, 3);
+	}
+
+	/// Both times the draft went out as it was already stored. What was typed in
+	/// between never left the form.
+	#[test]
+	fn what_was_there_before_is_still_saved_when_only_that_was_sent() {
+		let l10n = L10n::new(&[]);
+		for draft in [action(DraftStatus::Draft), payable()] {
+			let rewarded = !draft.reward_amount.is_empty();
+			let before = saves().len();
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			lose_the_answer(&mut screen);
+			screen.type_title(FILM);
+			lose_the_answer(&mut screen);
+			assert_eq!(saves()[before..], [edit(PHOTO, 1), edit(PHOTO, 1)]);
+			screen.type_title(PHOTO);
+			if rewarded {
+				screen.press(l10n.hub_fund());
+				let (_, revision, _) = FUNDING.take().expect("a wallet to open");
+				assert_eq!(revision, 1);
+			} else {
+				screen.press(PUBLISH);
+				assert_eq!(screen.shows(CONFIRM), 1);
+			}
+		}
+	}
+
+	/// Funding fixes the draft that's stored, whatever the page shows.
+	#[test]
+	fn what_was_there_before_a_lost_save_is_saved_before_it_is_funded() {
+		let l10n = L10n::new(&[]);
+		let save_first = l10n.editor_save_before_funding();
+		let mut screen = Screen::editing(payable());
+		screen.settle();
+		screen.type_title(FILM);
+		lose_the_answer(&mut screen);
+		screen.type_title(PHOTO);
+		assert_eq!(screen.shows(save_first), 1);
+		assert!(screen.ui.tap(&button(l10n.hub_fund())).is_err());
+
+		save(&mut screen, 2);
+		save_answered(3);
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1), edit(FILM, 1), edit(PHOTO, 2)]);
+		assert_eq!(screen.shows(save_first), 0);
+		screen.press(l10n.hub_fund());
+		let (_, revision, _) = FUNDING.take().expect("a wallet to open");
+		assert_eq!(revision, 3);
+	}
+
+	/// Other words, or a version further on, are somebody else's. They replace
+	/// nothing that was typed, not even what was there before.
+	#[test]
+	fn a_newer_version_from_elsewhere_is_no_lost_answer() {
+		for newer in [
+			elsewhere(DraftStatus::Draft),
+			DraftInput {
+				revision: Some(3),
+				..stored(FILM)
+			},
+		] {
+			// It can be read before the next press on Save, or only after that.
+			for is_read_first in [true, false] {
+				let before = saves().len();
+				let mut screen = Screen::editing(action(DraftStatus::Draft));
+				screen.settle();
+				screen.type_title(FILM);
+				lose_the_answer(&mut screen);
+				screen.type_title(PHOTO);
+				if is_read_first {
+					screen.later(newer.clone());
+					assert_eq!(screen.title(), PHOTO);
+					assert_eq!([screen.shows(NEWER), screen.shows(CHANGED)], [0, 0]);
+				}
+				server_answers::<SaveAction>(Err(refused("revisionConflict")));
+				screen.press(SAVE);
+				screen.settle();
+				assert_eq!(saves()[before..], [edit(FILM, 1), edit(FILM, 1)]);
+				assert_eq!(screen.shows(CHANGED), 1);
+				screen.later(newer.clone());
+				assert_eq!(screen.title(), PHOTO);
+				assert_eq!([screen.shows(NEWER), screen.shows(CHANGED)], [0, 1]);
+
+				screen.press(LOAD);
+				screen.later(newer.clone());
+				assert_eq!(screen.title(), newer.title);
+				assert_eq!(screen.shows(CHANGED), 0);
+				screen.press(PUBLISH);
+				assert_eq!(screen.buttons(&["Publish now"]), [1]);
+			}
+		}
+	}
+
+	/// The card about the newer version stays until it's pressed, too. Whoever
+	/// changed nothing has nothing to lose, and just sees that version.
+	#[test]
+	fn a_refused_save_leaves_what_is_typed_after_it_alone() {
+		for typed in [Some(FILM), None] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			if let Some(typed) = typed {
+				screen.type_title(typed);
+			}
+			server_answers::<SaveAction>(Err(refused("revisionConflict")));
+			screen.press(SAVE);
+			screen.settle();
+			assert_eq!(screen.shows(CHANGED), 1);
+			screen.type_title(PHOTO);
+			let newer = elsewhere(DraftStatus::Draft);
+			screen.later(newer.clone());
+			let (title, news) = match typed {
+				Some(_) => (PHOTO, [0, 1]),
+				None => (newer.title.as_str(), [1, 0]),
+			};
+			assert_eq!(screen.title(), title);
+			assert_eq!([screen.shows(NEWER), screen.shows(CHANGED)], news);
+		}
 	}
 
 	/// Whether the second save failed or only its answer got lost: the server
@@ -2359,7 +2724,7 @@ pub(super) mod tests {
 		"This draft was changed somewhere else. You're looking at the newer version now.";
 
 	/// What somebody saved or published on another device.
-	fn elsewhere(status: DraftStatus) -> DraftInput {
+	pub(in crate::editor) fn elsewhere(status: DraftStatus) -> DraftInput {
 		DraftInput {
 			revision: Some(2),
 			title: "Photograph the river at noon".into(),
@@ -2378,6 +2743,21 @@ pub(super) mod tests {
 			let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 			self.ui.enter_text(&title, text).unwrap();
 			self.ui.pump();
+		}
+
+		/// Whether what the app knows of the draft is out of date, and the page is
+		/// asking the server for it.
+		fn is_reading_again(&self) -> bool {
+			let read = GetDraft {
+				action_id: "river".into(),
+			};
+			self.owner.with(|| {
+				use_query_client()
+					.get_query_state(&query_scope::<GetDraft>(), &read.into())
+					.is_some_and(|draft| {
+						draft.meta.is_invalidated && draft.fetch_status == FetchStatus::Fetching
+					})
+			})
 		}
 
 		/// The server's next answer about the action, some time after the last.
@@ -2632,7 +3012,7 @@ pub(super) mod tests {
 			screen.ui.tap(&app).unwrap();
 			screen.later(later);
 			assert_eq!(screen.shows(CHANGED), 1);
-			assert_eq!(screen.shows(l10n.editor_proof_phone_only()), 1);
+			assert_eq!(screen.shows(l10n.editor_proof_app_only()), 1);
 			assert_eq!(screen.title(), "Film the river");
 		}
 	}
