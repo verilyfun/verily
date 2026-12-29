@@ -578,7 +578,7 @@ for case in cargo-mismatch lock-mismatch bad-build missing-build wrong-package w
 		;;
 	missing-build)
 		rm "$repo/build.json"
-		needle="build.json is missing"
+		needle="build.json can't be read"
 		;;
 	wrong-package)
 		rm -rf "$repo"; EXPECTED_SHA="$(make_repo "$repo" 42 com.example.wrong)"

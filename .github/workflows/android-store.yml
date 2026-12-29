@@ -413,7 +413,7 @@ jobs:
             exit 1
           fi
           monosecret --file tool/store/android/monosecret.toml \
-            --reason "Verily signed Play AAB $EXPECTED_VERSION build $BUILD_NUMBER from immutable main commit $EXPECTED_SHA" \
+            --reason "Verily signed Play AAB $EXPECTED_VERSION build $BUILD_NUMBER from immutable release commit $EXPECTED_SHA" \
             run --profile play_aab \
             --include PLAY_KEYSTORE_BASE64 \
             --include PLAY_KEYSTORE_PASSWORD \

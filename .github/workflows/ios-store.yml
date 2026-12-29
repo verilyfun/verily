@@ -302,7 +302,7 @@ jobs:
             printf 'bundle_id=%s\n' "$bundle_id"
             printf 'is_release=%s\n' "$is_release"
           } >> "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
-          printf 'Verified immutable main commit %s (stable version %s, build %s, release tag: %s).\n' \
+          printf 'Verified immutable release commit %s (stable version %s, build %s, release tag: %s).\n' \
             "$sha" "$app_version" "$build_number" "$is_release"
 
   dry-run:
@@ -504,7 +504,7 @@ jobs:
             exit 1
           fi
           monosecret --file tool/store/ios/monosecret.toml \
-            --reason "Verily signed iOS IPA build $EXPECTED_VERSION from immutable main commit $EXPECTED_SHA" \
+            --reason "Verily signed iOS IPA build $EXPECTED_VERSION from immutable release commit $EXPECTED_SHA" \
             run --profile ios_store \
             --include IOS_TEAM_ID \
             --include IOS_DISTRIBUTION_CERTIFICATE_P12 \
