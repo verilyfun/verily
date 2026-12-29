@@ -1576,7 +1576,6 @@ fn staging_deploys_only_the_checked_tip_of_main() {
 				"lk cloud domain",
 				"lk cloud rollback",
 				"lk cloud db",
-				"lk cloud env update",
 				"lk cloud status",
 				"lk cloud logs",
 				"lk cloud deployments",

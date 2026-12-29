@@ -5,11 +5,14 @@ use leptoskit::native::Role;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
+use leptoskit::query::QueryClient;
 use leptoskit::query::QueryFilter;
+use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 
@@ -21,6 +24,7 @@ use crate::ops::GetAction;
 use crate::ops::GetCreatorName;
 use crate::ops::ListAvailableActions;
 use crate::ops::SetCreatorName;
+use crate::state::is_final;
 use crate::state::mutation;
 use crate::state::query_scope;
 use crate::state::remember;
@@ -48,33 +52,9 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 	// What they typed since the last save, also after they looked elsewhere.
 	let typed = remember("settings.name", || None::<String>);
 	let answer = remember("settings.name_answer", || None::<Answer>);
-	// An answer belongs to the visit that asked for it.
+	// An answer belongs to the visit that got it.
 	remember_keyed("settings.name", || answer.set(None));
-	// Someone can type on while it's being saved, and would take an answer about
-	// what they sent for one about what they see.
-	let still_there = move |sent: String| typed.get_untracked().is_none_or(|now| now == sent);
-	let save = mutation(
-		"settings.save_name",
-		scope
-			.with_on_success(move |args| {
-				if still_there(args.variables.name) {
-					typed.set(None);
-					answer.set(Some(Answer::Saved));
-				}
-				let client = args.client;
-				let (name, own) = (query_scope::<GetCreatorName>(), GetCreatorName {}.into());
-				// A read that began before the save can still bring the old name.
-				client.cancel_queries(QueryFilter::key(&name, &own));
-				client.set_query_data(&name, own, args.data);
-				drop(client.invalidate_scope(&query_scope::<GetAction>()));
-				drop(client.invalidate_scope(&query_scope::<ListAvailableActions>()));
-			})
-			.with_on_error(move |args| {
-				if still_there(args.variables.name) {
-					answer.set(Some(Answer::Refused(refusal(&args.error, l10n))));
-				}
-			}),
-	);
+	let save = mutation("settings.save_name", saving(scope, typed, answer, l10n));
 	let Some(current) = query.data() else {
 		return if query.is_error() {
 			View()
@@ -149,6 +129,61 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 		)
 }
 
+/// `scope`, with what its answers change on the screen: the `typed` name, and
+/// the `answer` under it.
+fn saving(
+	scope: MutationScope<SetCreatorName, CreatorName, FnError>,
+	typed: RwSignal<Option<String>>,
+	answer: RwSignal<Option<Answer>>,
+	l10n: L10n,
+) -> MutationScope<SetCreatorName, CreatorName, FnError> {
+	// Someone can type on while it's being saved, and would take an answer about
+	// what they sent for one about what they see. Or they've signed out.
+	let still_there = move |sent: String| {
+		typed
+			.try_get_untracked()
+			.is_some_and(|typed| typed.is_none_or(|now| now == sent))
+	};
+	let saved = move |sent: String, client: &QueryClient| {
+		if still_there(sent) {
+			typed.set(None);
+			answer.set(Some(Answer::Saved));
+		}
+		drop(client.invalidate_scope(&query_scope::<GetAction>()));
+		drop(client.invalidate_scope(&query_scope::<ListAvailableActions>()));
+	};
+	scope
+		.with_on_success(move |args| {
+			let client = args.client;
+			let (name, own) = (query_scope::<GetCreatorName>(), GetCreatorName {}.into());
+			// A read that began before the save can still bring the old name.
+			client.cancel_queries(QueryFilter::key(&name, &own));
+			client.set_query_data(&name, own, args.data);
+			saved(args.variables.name, &client);
+		})
+		.with_on_error(move |args| {
+			let (sent, client) = (args.variables.name, args.client);
+			if still_there(sent.clone()) {
+				answer.set(Some(Answer::Refused(refusal(&args.error, l10n))));
+			}
+			let signed_out = typed.try_get_untracked().is_none();
+			if signed_out || is_final(&args.error) {
+				return;
+			}
+			// The server can have saved it, and only its answer got lost.
+			Executor::spawn_local(async move {
+				let (name, own) = (query_scope::<GetCreatorName>(), GetCreatorName {}.into());
+				// Or this would wait for a read that began before the save.
+				client.cancel_queries(QueryFilter::key(&name, &own));
+				drop(client.invalidate_query(&name, &own));
+				let now = client.fetch_query(&name, own).await;
+				if now.is_ok_and(|now| !now.placeholder && now.name == sent.trim()) {
+					saved(sent, &client);
+				}
+			});
+		})
+}
+
 /// What to change about a name before the server sees it, if anything.
 fn problem(name: &str, l10n: L10n) -> Option<&'static str> {
 	let name = name.trim();
@@ -185,6 +220,7 @@ mod tests {
 	use leptoskit::query::QueryScope;
 	use leptoskit::query::sleep;
 	use leptoskit::query::use_query_client;
+	use leptoskit::reactive::Owner;
 	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
@@ -195,6 +231,7 @@ mod tests {
 	use crate::partner_test::any_action;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
+	use crate::session_tests::signed_in;
 	use crate::test_runtime::advance;
 	use crate::test_runtime::set_clock;
 	use crate::test_runtime::settle;
@@ -202,6 +239,8 @@ mod tests {
 	const SAVE: &str = "Save name";
 	const SAVED: &str = "Saved. Actions you've already posted show it too.";
 	const FAILED: &str = "We couldn't save your name. Try again.";
+	const RESERVED: &str =
+		"People could think that name is Verily's own. Choose one without the word “Verily”.";
 
 	fn field() -> Finder {
 		Finder::aria_role(Role::TextBox, "Your public name")
@@ -326,11 +365,9 @@ mod tests {
 	#[test]
 	fn an_answer_only_shows_while_the_field_holds_what_was_sent() {
 		let refused = || Err(FnError::Invalid("nameReserved".into()));
-		let why =
-			"People could think that name is Verily's own. Choose one without the word “Verily”.";
 		for (answer, role, words, shown) in [
 			(Ok(named("Bea")), Role::Status, SAVED, "people see “Bea”."),
-			(refused(), Role::Alert, why, "people see “Ada”."),
+			(refused(), Role::Alert, RESERVED, "people see “Ada”."),
 		] {
 			for (typed, said) in [("Beatrice", false), ("Bea", true)] {
 				set_clock(1_800_000_000_000);
@@ -352,6 +389,227 @@ mod tests {
 				assert_eq!(value(&ui), typed);
 				assert!(ui.tree().contains(shown), "{typed}: {}", ui.tree());
 			}
+		}
+	}
+
+	#[test]
+	fn a_save_whose_answer_got_lost_shows_what_the_server_has() {
+		let lost = || FnError::Network("private diagnostic".into());
+		let broke = FnError::Server("backendUnavailable".into());
+		let refused = FnError::Invalid("nameReserved".into());
+		let page = || GetAction {
+			action_id: "river".into(),
+		};
+		for (error, before, sent, now, typed, reads, answer) in [
+			(lost(), "Ada", " Bea ", "Bea", None, 1, Some(SAVED)),
+			(broke, "Ada", "Bea", "Bea", None, 1, Some(SAVED)),
+			(lost(), "Ada", "Bea", "Ada", None, 1, Some(FAILED)),
+			(lost(), "Ada", "Bea", "Bea", Some("Beatrice"), 1, None),
+			// Only an account without a name of its own has this one.
+			(
+				lost(),
+				"Verily member",
+				"Verily member",
+				"Verily member",
+				None,
+				1,
+				Some(FAILED),
+			),
+			(refused, "Ada", "Bea", "Ada", None, 0, Some(RESERVED)),
+		] {
+			set_clock(1_800_000_000_000);
+			let asked = Arc::new(Mutex::new(0));
+			let count = asked.clone();
+			let server = QueryScope::new(move |_: Args<GetCreatorName>| {
+				*count.lock().unwrap() += 1;
+				async move {
+					sleep(Duration::from_secs(1)).await;
+					Ok::<_, FnError>(named(now))
+				}
+			})
+			.with_name(query_scope::<GetCreatorName>().name());
+			let queries = Arc::new(Mutex::new(None));
+			let (known, scope) = (queries.clone(), slow_to_save(Err(error)));
+			let mut ui = tester(move || {
+				known.lock().unwrap().get_or_insert_with(|| {
+					let client = use_query_client();
+					client.set_query_data(&server, GetCreatorName {}.into(), named(before));
+					let action = query_scope::<GetAction>();
+					client.set_query_data(&action, page().into(), any_action());
+					client
+				});
+				form(scope.clone())
+			});
+			ui.enter_text(&field(), sent).unwrap();
+			ui.tap(&button(SAVE)).unwrap();
+			advance(Duration::from_secs(1));
+			ui.pump();
+			let first = if reads == 0 { RESERVED } else { FAILED };
+			assert!(says(&ui, Role::Alert, first), "{}", ui.tree());
+			if let Some(typed) = typed {
+				ui.enter_text(&field(), typed).unwrap();
+			}
+			advance(Duration::from_secs(1));
+			ui.pump();
+			assert_eq!(*asked.lock().unwrap(), reads, "{sent}, now {now}");
+			assert!(ui.tree().contains(&format!("people see “{now}”.")));
+			for (role, words) in [
+				(Role::Status, SAVED),
+				(Role::Alert, FAILED),
+				(Role::Alert, RESERVED),
+			] {
+				let said = says(&ui, role, words);
+				assert_eq!(said, answer == Some(words), "{sent}, now {now}: {words}");
+			}
+			let saved = now == "Bea";
+			let kept = if saved { now } else { sent };
+			assert_eq!(value(&ui), typed.unwrap_or(kept));
+			let client = queries.lock().unwrap().clone().unwrap();
+			let action = client.get_query_state(&query_scope::<GetAction>(), &page().into());
+			assert_eq!(action.unwrap().meta.is_invalidated, saved);
+		}
+	}
+
+	#[test]
+	fn an_older_read_does_not_bring_the_old_name_back_after_a_lost_answer() {
+		set_clock(1_800_000_000_000);
+		let asked = Arc::new(Mutex::new(0));
+		let count = asked.clone();
+		// The first read began before the save, and takes longer than the next.
+		let server = QueryScope::new(move |_: Args<GetCreatorName>| {
+			let mut asked = count.lock().unwrap();
+			*asked += 1;
+			let (seconds, name) = if *asked == 1 { (5, "Ada") } else { (1, "Bea") };
+			async move {
+				sleep(Duration::from_secs(seconds)).await;
+				Ok::<_, FnError>(named(name))
+			}
+		})
+		.with_name(query_scope::<GetCreatorName>().name());
+		let owner = Owner::new();
+		let here = owner.with(|| RwSignal::new(true));
+		let lost = Err(FnError::Network("private diagnostic".into()));
+		let (mut server, scope) = (Some(server), slow_to_save(lost));
+		let mut ui = tester(move || {
+			if let Some(server) = server.take() {
+				let client = use_query_client();
+				client.set_query_data(&server, GetCreatorName {}.into(), named("Ada"));
+				drop(client.invalidate_scope(&server));
+			}
+			if here.get() {
+				form(scope.clone())
+			} else {
+				chrome::Body("Create")
+			}
+		});
+		settle();
+		assert_eq!(*asked.lock().unwrap(), 1);
+		ui.enter_text(&field(), "Bea").unwrap();
+		ui.tap(&button(SAVE)).unwrap();
+		here.set(false);
+		ui.pump();
+		for seconds in [1, 1, 10] {
+			advance(Duration::from_secs(seconds));
+			ui.pump();
+		}
+		assert_eq!(*asked.lock().unwrap(), 2);
+		here.set(true);
+		ui.pump();
+		assert!(ui.tree().contains("people see “Bea”."), "{}", ui.tree());
+		assert_eq!(value(&ui), "Bea");
+	}
+
+	#[test]
+	fn an_answer_shows_to_someone_who_left_settings_and_came_back() {
+		let refused = Err(FnError::Invalid("nameReserved".into()));
+		for (answer, role, words, shown) in [
+			(Ok(named("Bea")), Role::Status, SAVED, "people see “Bea”."),
+			(refused, Role::Alert, RESERVED, "people see “Ada”."),
+		] {
+			set_clock(1_800_000_000_000);
+			let owner = Owner::new();
+			let here = owner.with(|| RwSignal::new(true));
+			let (mut known, scope) = (Some(named("Ada")), slow_to_save(answer));
+			let mut ui = tester(move || {
+				if let Some(known) = known.take() {
+					let own = query_scope::<GetCreatorName>();
+					use_query_client().set_query_data(&own, GetCreatorName {}.into(), known);
+				}
+				if here.get() {
+					form(scope.clone())
+				} else {
+					chrome::Body("Create")
+				}
+			});
+			let visit = |ui: &mut WidgetTester| {
+				for shown in [false, true] {
+					here.set(shown);
+					ui.pump();
+					assert_eq!(ui.find(&field()).is_ok(), shown);
+				}
+			};
+			ui.enter_text(&field(), "Bea").unwrap();
+			ui.tap(&button(SAVE)).unwrap();
+			visit(&mut ui);
+			// It's still on its way, with what they typed.
+			let waiting = ui.find(&button(SAVE)).unwrap();
+			assert_eq!(ButtonState::of(&waiting), ButtonState::BUSY);
+			assert_eq!(value(&ui), "Bea");
+			assert!(ui.tree().contains("people see “Ada”."));
+			assert!(!says(&ui, role, words));
+
+			advance(Duration::from_secs(1));
+			ui.pump();
+			assert!(says(&ui, role, words), "{}", ui.tree());
+			assert!(ui.tree().contains(shown), "{}", ui.tree());
+			assert_eq!(value(&ui), "Bea");
+			let ready = ui.find(&button(SAVE)).unwrap();
+			assert_eq!(ButtonState::of(&ready), ButtonState::Ready);
+			visit(&mut ui);
+			assert!(!says(&ui, role, words), "that was the last visit");
+		}
+	}
+
+	#[test]
+	fn an_answer_after_signing_out_changes_nothing() {
+		for answer in [
+			Ok(named("Bea")),
+			Err(FnError::Network("private diagnostic".into())),
+		] {
+			set_clock(1_800_000_000_000);
+			let owner = Owner::new();
+			let shared = crate::Shared::new();
+			let session = shared.clone();
+			let asked = Arc::new(Mutex::new(0));
+			let count = asked.clone();
+			let server = QueryScope::new(move |_: Args<GetCreatorName>| {
+				*count.lock().unwrap() += 1;
+				std::future::ready(Ok::<_, FnError>(named("Bea")))
+			})
+			.with_name(query_scope::<GetCreatorName>().name());
+			let (mut known, scope) = (Some(named("Ada")), slow_to_save(answer));
+			let screen = owner.clone();
+			let render = move || {
+				screen.cleanup();
+				screen.with(|| {
+					shared.provide();
+					if let Some(known) = known.take() {
+						let own = GetCreatorName {}.into();
+						use_query_client().set_query_data(&server, own, known);
+					}
+					form(scope.clone())
+				})
+			};
+			let mut ui = WidgetTester::new(render, 390.0, 1000.0).unwrap();
+			ui.enter_text(&field(), "Bea").unwrap();
+			ui.tap(&button(SAVE)).unwrap();
+			let other = signed_in("00000000-0000-4000-8000-000000000001");
+			owner.with(|| session.synchronize_session(Some(other)));
+			ui.pump();
+			advance(Duration::from_secs(60));
+			ui.pump();
+			assert!(!says(&ui, Role::Status, SAVED) && !says(&ui, Role::Alert, FAILED));
+			assert_eq!(*asked.lock().unwrap(), 0, "nobody is left to read it for");
 		}
 	}
 
@@ -422,10 +680,7 @@ mod tests {
 				refused("nameUnsafe"),
 				"Part of that name can't be shown. Type it yourself instead of pasting it.",
 			),
-			(
-				refused("nameReserved"),
-				"People could think that name is Verily's own. Choose one without the word “Verily”.",
-			),
+			(refused("nameReserved"), RESERVED),
 			(
 				limited,
 				"That's a lot of changes in a short time. Wait a few minutes, then save it again.",

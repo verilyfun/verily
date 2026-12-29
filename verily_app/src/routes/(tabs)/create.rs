@@ -328,6 +328,12 @@ fn draft_card(
 			chrome::Body(l10n.hub_reward_needs_funding())
 		}
 	});
+	// The chip reads as if all was done, but the money waits for this.
+	let publish_next = (row.rewarded
+		&& row.funded
+		&& state(&row) == ActionAvailability::Draft
+		&& !row.closed_for_good)
+		.then(|| chrome::Body(l10n.hub_reward_ready()));
 	let uptake = row.uptake.map(|uptake| {
 		let line = if uptake.people_started > 0 {
 			l10n.hub_uptake(uptake.people_started, uptake.verified)
@@ -344,7 +350,7 @@ fn draft_card(
 				View()
 					.class(theme::ROW)
 					.child(Text(status).class(format!("{} {}", theme::LABEL, theme::muted())))
-					.children(Fragment::new().with(reward)),
+					.children(Fragment::new().with(reward).with(publish_next)),
 			)
 			.with(uptake)
 			.with(
@@ -705,6 +711,57 @@ mod tests {
 					action: "bridge".into(),
 				};
 				assert_eq!(navigation.current(), copy.into(), "{case}");
+			}
+		}
+	}
+
+	/// The money is there and nobody can start, so publishing is what's left. It
+	/// isn't once the reward has ended or the action closed, or under review.
+	#[test]
+	fn a_draft_whose_reward_is_paid_for_says_to_publish_it() {
+		use ActionAvailability::{Closed, Draft, Held, Open, Paused};
+		const READY: &str = "Your reward is ready. Publish the action so that people can start.";
+		const NEEDS_FUNDING: &str = "The reward needs funding before this action can go live.";
+		const FUNDED: &str = "Locked in escrow";
+
+		for (stands, rewarded, funded, closed_for_good, says) in [
+			(Draft, true, true, false, [1, 1, 0]),
+			(Draft, true, false, false, [0, 0, 1]),
+			(Draft, false, false, false, [0, 0, 0]),
+			// It ended, or its escrow was closed: the server says neither.
+			(Draft, false, false, true, [0, 0, 0]),
+			(Draft, true, true, true, [0, 1, 0]),
+			(Held, true, true, false, [0, 1, 0]),
+			(Open, true, true, false, [0, 1, 0]),
+			(Paused, true, true, false, [0, 1, 0]),
+			(Closed, true, true, false, [0, 1, 0]),
+		] {
+			let (mut ui, _) = screen(vec![DraftRow {
+				rewarded,
+				funded,
+				has_escrow: true,
+				live: matches!(stands, Open | Closed),
+				paused: stands == Paused,
+				availability: Some(stands),
+				closed_for_good,
+				..row("bridge", None)
+			}]);
+			let shown =
+				[READY, FUNDED, NEEDS_FUNDING].map(|text| ui.find_all(&Finder::text(text)).len());
+			assert_eq!(
+				shown, says,
+				"{stands:?}, {rewarded}, {funded}, {closed_for_good}"
+			);
+			if says[0] == 0 {
+				continue;
+			}
+			for width in [320.0, 390.0, 1200.0] {
+				ui.resize(width, 2400.0).unwrap();
+				ui.pump();
+				let chip = ui.find(&Finder::text(FUNDED)).unwrap().frame;
+				let line = ui.find(&Finder::text(READY)).unwrap().frame;
+				assert!(chip.y + chip.height <= line.y, "{line:?}");
+				assert!(line.x >= 16.0 && line.x + line.width <= width - 16.0);
 			}
 		}
 	}

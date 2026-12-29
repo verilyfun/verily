@@ -288,7 +288,10 @@ openssl rand -base64 32 | tr -d '\n' |
 ### Settings the cloud provides
 
 The cloud sets `DATABASE_URL`, `PORT` and its own `LEPTOSKIT_` names, and
-refuses an attempt to set them. `verily_backend::Hosting` reads them:
+refuses an attempt to set them. The server listens on the image's `VERILY_PORT`,
+not on `PORT`, while the cloud sends traffic to `[serve].port` in
+[`leptoskit.toml`](../leptoskit.toml). Keep the two the same, or the deployment
+never becomes ready. `verily_backend::Hosting` reads these:
 
 | Name                           | What Verily uses it for                                                               |
 | ------------------------------ | ------------------------------------------------------------------------------------- |
