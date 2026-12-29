@@ -212,7 +212,7 @@ pub enum ActionAvailability {
 	/// Verily has hidden it for safety, during a review or for good. Only its
 	/// creator is told: for everyone else it isn't found.
 	Held,
-	/// The App that confirms it is turned off, or can't be asked.
+	/// Nobody can start it, because its App can't confirm it.
 	AppUnavailable,
 }
 

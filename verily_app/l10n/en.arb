@@ -1525,7 +1525,7 @@
   },
   "hubStatusAppUnavailable": "Its App can't confirm it",
   "@hubStatusAppUnavailable": {
-    "description": "Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do."
+    "description": "Action status: published, but nobody can start it because its App can't confirm it. The action's page says what to do."
   },
   "hubStatusHeld": "We've hidden this action for safety. Its page says why.",
   "@hubStatusHeld": {

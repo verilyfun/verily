@@ -4371,7 +4371,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your reward is ready. Publish the action so that people can start.`
 	fn hub_reward_ready(&self) -> &'static str;
-	/// Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do.
+	/// Action status: published, but nobody can start it because its App can't confirm it. The action's page says what to do.
 	///
 	/// `Its App can't confirm it`
 	fn hub_status_app_unavailable(&self) -> &'static str;
