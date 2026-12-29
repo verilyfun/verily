@@ -1762,6 +1762,7 @@ mod tests {
 
 	use crate::editor::server_answers;
 	use crate::handoff::Device;
+	use crate::handoff::Phone;
 	use crate::model::NoReward;
 	use crate::model::PayoutRow;
 	use crate::model::PayoutStatus;
@@ -3857,7 +3858,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_leads_to_the_app_and_offers_no_capture() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		for phase in [Phase::Ready, Phase::PluginMissing] {
 			let row = attempt_row(AttemptStatus::CollectingEvidence);
 			let (mut ui, navigation) = in_a_browser(phase, row);
@@ -3877,7 +3878,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_says_that_an_attempt_which_cannot_go_on_is_not_finished() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		let app = Finder::aria_role(AriaRole::Button, "Open the Verily app");
 		let stuck = AttemptRow {
 			can_continue: false,
@@ -3913,7 +3914,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_still_shows_how_a_finished_attempt_went() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		for (status, title) in [
 			(AttemptStatus::Verifying, "Checking your proof"),
 			(AttemptStatus::PendingReview, "With a reviewer"),

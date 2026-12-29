@@ -6435,7 +6435,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Sign in to Verily`
 	fn sign_in_title(&self) -> &'static str;
-	/// Sign-in title when another app opened a verification request.
+	/// Sign-in title when another app opened a verification request, or when a change that an agent prepared waits to be confirmed.
 	///
 	/// `Sign in to answer this request`
 	fn sign_in_title_answer_request(&self) -> &'static str;

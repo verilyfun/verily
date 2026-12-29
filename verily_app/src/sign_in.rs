@@ -142,6 +142,12 @@ pub fn SignIn() -> Element {
 	form(None)
 }
 
+/// The form on a page that has a header of its own and goes on once somebody is
+/// signed in.
+pub(crate) fn on_page(navigation: &Navigation) -> Element {
+	form(Some(navigation))
+}
+
 #[derive(Clone)]
 enum Notice {
 	Resent,
@@ -245,6 +251,7 @@ fn provider_return(route: Option<Route>) -> String {
 		.filter(|route| match route {
 			Route::Link(link) => *link == crate::Link::default() || link.request().is_some(),
 			Route::VerifyRequest(request) => request.valid(),
+			Route::Approve(request) => request.valid(),
 			Route::Action(page) => valid_id(&page.action),
 			Route::EditAction(page) => valid_id(&page.action),
 			Route::CopyAction(page) => valid_id(&page.action),
@@ -268,7 +275,7 @@ fn purpose(route: &Route, l10n: &L10n) -> Option<&'static str> {
 		}
 		Route::Me | Route::Appeals => l10n.sign_in_title_private_history(),
 		Route::Apps | Route::AppDetail(_) => l10n.sign_in_title_manage_apps(),
-		Route::VerifyRequest(_) => l10n.sign_in_title_answer_request(),
+		Route::VerifyRequest(_) | Route::Approve(_) => l10n.sign_in_title_answer_request(),
 		Route::Link(_) => l10n.sign_in_title_link_app(),
 		_ => return None,
 	})
@@ -571,6 +578,7 @@ mod tests {
 
 	use super::*;
 	use crate::handoff::Device;
+	use crate::handoff::Phone;
 	use crate::partner_test::went_to;
 
 	fn signed_out(
@@ -654,7 +662,7 @@ mod tests {
 
 	#[test]
 	fn a_phones_browser_offers_the_app_above_the_form() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Iphone, Device::Browser);
 		for (path, link) in [
 			("/actions/river", "verily://actions/river"),
 			("/actions/river/edit", "verily://actions/river/edit"),
@@ -687,17 +695,26 @@ mod tests {
 
 	#[test]
 	fn only_a_link_that_opens_in_the_app_is_offered_there() {
-		let offered = |device, route: &Route, step, width| {
-			let _device = handoff::on(device);
+		const ANDROID: Option<Phone> = Some(Phone::Android);
+		let offered = |device, phone: Option<Phone>, route: &Route, step| {
+			let _device = match phone {
+				Some(phone) => handoff::on_phone(phone, device),
+				None => handoff::on(device),
+			};
 			let mut ui = signed_out(Navigation::new(route.clone()), step, send_code());
-			ui.resize(width, 900.0).unwrap();
-			ui.pump();
 			let submit = match step {
 				Step::Email => "Email me a code",
 				Step::Code | Step::SecondFactor => "Sign in",
 			};
-			ui.find(&button(submit)).unwrap();
-			ui.find(&button(OPEN_APP)).is_ok()
+			// Held sideways, it's still the same phone.
+			let [upright, sideways] = [390.0, 844.0].map(|width| {
+				ui.resize(width, 900.0).unwrap();
+				ui.pump();
+				ui.find(&button(submit)).unwrap();
+				ui.find(&button(OPEN_APP)).is_ok()
+			});
+			assert_eq!(upright, sideways);
+			upright
 		};
 		let linked = [
 			crate::initial_route("/actions/river"),
@@ -705,12 +722,17 @@ mod tests {
 			crate::initial_route("/r/req_99"),
 		];
 		for route in &linked {
-			assert!(offered(Device::Browser, route, Step::Email, 390.0));
-			assert!(!offered(Device::Browser, route, Step::Email, 1200.0));
-			assert!(!offered(Device::Browser, route, Step::Code, 390.0));
-			assert!(!offered(Device::Browser, route, Step::SecondFactor, 390.0));
-			assert!(!offered(Device::Phone, route, Step::Email, 390.0));
-			assert!(!offered(Device::Desktop, route, Step::Email, 390.0));
+			assert!(offered(Device::Browser, ANDROID, route, Step::Email));
+			assert!(!offered(Device::Browser, None, route, Step::Email));
+			assert!(!offered(Device::Browser, ANDROID, route, Step::Code));
+			assert!(!offered(
+				Device::Browser,
+				ANDROID,
+				route,
+				Step::SecondFactor
+			));
+			assert!(!offered(Device::Phone, ANDROID, route, Step::Email));
+			assert!(!offered(Device::Desktop, None, route, Step::Email));
 		}
 		for path in [
 			"/do",
@@ -726,7 +748,7 @@ mod tests {
 		] {
 			let route = crate::initial_route(path);
 			assert!(
-				!offered(Device::Browser, &route, Step::Email, 390.0),
+				!offered(Device::Browser, ANDROID, &route, Step::Email),
 				"{path}"
 			);
 		}
@@ -736,7 +758,7 @@ mod tests {
 			let request = crate::VerifyRequest { request: id.into() };
 			for route in [action.into(), editor.into(), request.into()] {
 				assert!(
-					!offered(Device::Browser, &route, Step::Email, 390.0),
+					!offered(Device::Browser, ANDROID, &route, Step::Email),
 					"{id}"
 				);
 			}
@@ -1026,12 +1048,18 @@ mod tests {
 			"/appeals",
 			"/apps",
 			"/apps/hiker",
+			"/approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
 		] {
 			let there = format!("{path}?return_to=//elsewhere.test");
 			assert_eq!(provider_return(Some(crate::initial_route(&there))), path);
 		}
 		// A capture belongs to the phone that opened it.
-		for path in ["/capture/walk/photo", "/reviews", "/nowhere"] {
+		for path in [
+			"/capture/walk/photo",
+			"/reviews",
+			"/nowhere",
+			"/approve/one",
+		] {
 			assert_eq!(provider_return(Some(crate::initial_route(path))), "/do");
 		}
 		for action in ["../outside", "id?next=x", "//elsewhere.test", ""] {

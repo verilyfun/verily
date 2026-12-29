@@ -700,6 +700,7 @@ fn next_step(
 mod tests {
 	use super::*;
 	use crate::handoff::Device;
+	use crate::handoff::Phone;
 	use crate::partner_test::{button, tester};
 
 	fn view(state: VerificationRequestState) -> VerificationRequestView {
@@ -964,7 +965,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_leads_to_the_app_and_still_takes_a_no() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		for (state, refuse) in [
 			(VerificationRequestState::Open, "Decline"),
 			(VerificationRequestState::Accepted, "Cancel this request"),
