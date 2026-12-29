@@ -140,14 +140,20 @@ impl FirstSave {
 		save: SaveAction,
 		keep: impl Fn(DraftInput, DraftSaved) -> bool + Send,
 	) -> Result<DraftSaved, FnError> {
+		// It can have waited for the network, and its creator signed out meanwhile.
+		let Some(first) = self.0.try_get_untracked() else {
+			return Err(signed_out());
+		};
 		// Without an id of its own, the server can't know a first save again.
 		if save.draft.id.is_some() || save.new_id.is_none() {
 			return call(save).await;
 		}
-		// It can have waited for the network, and its creator signed out meanwhile.
-		let first = self.0.try_get_untracked().flatten();
 		if let Some(first) = first.filter(|first| first.draft != save.draft) {
-			match self.send_first(first.clone()).await {
+			let answer = self.send_first(first.clone()).await;
+			if self.0.try_get_untracked().is_none() {
+				return Err(signed_out());
+			}
+			match answer {
 				Ok(saved) => {
 					let draft = DraftInput {
 						id: Some(saved.id.clone()),
@@ -180,6 +186,12 @@ impl FirstSave {
 		}
 		answer
 	}
+}
+
+/// What a save comes to that isn't sent, because its creator has signed out. A new
+/// draft would go to whoever is signed in by now.
+fn signed_out() -> FnError {
+	FnError::Invalid("signedOut".into())
 }
 
 /// Whether a failed save leaves open what becomes of it: the answer got lost, or
@@ -582,14 +594,20 @@ pub(super) mod tests {
 			self.press("Post an action");
 		}
 
-		/// Somebody else signs in, and nothing of what the creator had stays.
+		/// The creator leaves the page, and somebody else signs in.
 		pub fn sign_out(&mut self) {
+			self.navigation.navigate(Route::Create);
+			self.switch_account();
+		}
+
+		/// Somebody else signs in while the page is open, for example in another
+		/// tab, and nothing of what the creator had stays.
+		pub fn switch_account(&mut self) {
 			let kept = self.owner.with(|| remember("editor.kept", || ()));
 			self.owner.with(|| {
 				let other = signed_in("00000000-0000-4000-8000-000000000001");
 				self.shared.synchronize_session(Some(other));
 			});
-			self.navigation.navigate(Route::Create);
 			self.ui.pump();
 			assert!(
 				kept.try_get_untracked().is_none(),
@@ -1403,21 +1421,45 @@ pub(super) mod tests {
 				screen.press(PAUSE);
 			});
 		}
+	}
 
-		// A new form looks at what it sent first, before and after that's answered.
-		// Without a network, a save only starts later.
-		for has_started in [true, false] {
+	/// It would make a draft for whoever is signed in by then.
+	#[test]
+	fn a_new_draft_is_never_sent_after_signing_out() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let stored = DraftSaved {
+			id: "river".into(),
+			revision: 1,
+		};
+		// What was typed since the first save waits until that's answered.
+		for answer in [Ok(stored), Err(refused("invalidRequest"))] {
 			let mut screen = new_form();
 			lose_the_answer(&mut screen);
 			screen.type_title(FILM);
-			server_answers_late::<SaveAction>(Ok(stored(1)));
+			let before = saves().len();
+			server_answers_late::<SaveAction>(answer);
 			screen.press(SAVE);
-			if has_started {
-				screen.settle();
-			}
+			screen.settle();
 			screen.sign_out();
 			advance(Duration::from_secs(1));
 			screen.ui.pump();
+			assert_eq!(saves()[before..], [first(PHOTO)]);
+		}
+
+		// Without a network, a save only starts later.
+		for has_id in [true, false] {
+			let mut screen = new_form();
+			if !has_id {
+				screen.owner.with(|| {
+					let id = remember("editor.new.0.new_id", || RwSignal::new(None::<String>));
+					id.get().set(None);
+				});
+			}
+			let before = saves().len();
+			screen.press(SAVE);
+			screen.sign_out();
+			screen.settle();
+			assert_eq!(saves()[before..], [], "with an id: {has_id}");
 		}
 	}
 

@@ -290,13 +290,14 @@ impl Funding {
 	}
 
 	/// Whether the page is there and its draft waits for an escrow, while no
-	/// wallet is open and nothing looks for it.
+	/// wallet is open and nothing looks for it. The page can still be there when its
+	/// creator has signed out, but not what they typed.
 	fn is_left_waiting(&self) -> bool {
 		self.progress
 			.try_get_untracked()
 			.is_some_and(|progress| !progress.holds())
-			&& !self.schedule.pending.get_untracked()
-			&& self.schedule.funding.get_untracked() == DraftFunding::AwaitingFunding
+			&& self.schedule.pending.try_get_untracked() == Some(false)
+			&& self.schedule.funding.try_get_untracked() == Some(DraftFunding::AwaitingFunding)
 	}
 
 	fn settle(&self, seen: Seen) {
@@ -698,6 +699,13 @@ mod tests {
 			wait(&mut screen, 3_600);
 			assert_eq!(asked(), [0], "{code}");
 		}
+		// The page can stay open, and its later look is still to come.
+		server(&["draft"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(unsent(LinkFault::Cancelled));
+		screen.switch_account();
+		wait(&mut screen, 3_600);
+		assert!(asked().is_empty(), "nobody is left to ask for");
 	}
 
 	#[test]
