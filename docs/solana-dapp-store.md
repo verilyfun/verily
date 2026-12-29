@@ -103,9 +103,11 @@ to a guess.
 ## Unknown changes
 
 A pull request with a path `route.jq` can't place fails the
-`Verify release version and build counter drift` check. Add a rule for it to
-`route.jq` in that pull request. A release that still meets one publishes
-nothing until `route.jq` on `main` places it; then re-run the release.
+`Verify release version and build counter drift` check. The base commit's rules
+decide, so a rule added in that pull request doesn't help it. Add the rule in a
+pull request of its own, merge it, and take `main` into the first one. A release
+that still meets such a path publishes nothing until `route.jq` on `main` places
+it; then re-run the release.
 
 ## Declaring native changes
 
