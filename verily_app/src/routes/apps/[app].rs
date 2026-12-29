@@ -698,6 +698,7 @@ fn webhook(
 				held,
 				755,
 				None,
+				None,
 			))
 			.with(chrome::Field(
 				l10n.apps_webhook_label(),
@@ -706,6 +707,7 @@ fn webhook(
 				Some(l10n.apps_webhook_hint().into()),
 				held,
 				757,
+				None,
 				None,
 			))
 			.with(save)
@@ -989,6 +991,7 @@ fn redirects(
 				now.holds(&Place::NewAddress),
 				771,
 				error,
+				None,
 			))
 			.with(duplicate.then(|| chrome::Body(l10n.apps_redirect_duplicate())))
 			.with(said.filter(|_| !refused))

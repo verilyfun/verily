@@ -83,7 +83,7 @@ impl Replacing {
 			question: remember(&format!("{key}.question"), || None),
 			asker: remember(&format!("{key}.asker"), String::new),
 			reveal: remember(&format!("{key}.question.reveal"), Reveal::new).get(),
-			back: remember(&format!("{key}.question.back"), FocusRequest::new).get(),
+			back: remember(&format!("{key}.question.back"), || FocusRequest::new()).get(),
 		}
 	}
 

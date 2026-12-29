@@ -2337,4 +2337,32 @@ mod tests {
 		assert_eq!(typed(&screen).as_deref(), Some("Film the river"));
 		assert_eq!(screen.shows(l10n.editor_save_before_funding()), 1);
 	}
+
+	/// The server stores the number, so another way to write it is no change.
+	#[test]
+	fn an_amount_written_another_way_can_be_funded_as_it_was_saved() {
+		let l10n = L10n::new(&[]);
+		let amount = field(l10n.editor_reward_amount_label());
+		let saved = DraftInput {
+			reward_amount: "1.25".into(),
+			..rewarded(DraftFunding::Editable)
+		};
+		let mut screen = Screen::editing(saved);
+		for (typed, same) in [
+			("1.250", true),
+			("1.25 ", true),
+			("1.2", false),
+			("1.25x", false),
+			("", false),
+		] {
+			screen.ui.enter_text(&amount, typed).unwrap();
+			screen.ui.pump();
+			let off = !typed.is_empty() && !same;
+			let says = screen.shows(l10n.editor_save_before_funding());
+			assert_eq!(says, usize::from(off), "{typed:?}");
+			let fund = screen.ui.find_all(&button(l10n.hub_fund()));
+			let on = fund.iter().any(|fund| fund.props.enabled != Some(false));
+			assert_eq!(on, same, "{typed:?}");
+		}
+	}
 }

@@ -196,14 +196,15 @@ impl Schedule {
 		self.closing().is_some_and(has_passed)
 	}
 
+	/// Whether the reward of `amount` is the one that was saved, however it's
+	/// written, and can still be funded.
 	pub fn can_fund(self, amount: &str) -> bool {
 		!self.pending.get()
 			&& !self.funding.get().was_funded()
 			&& !self.has_ended()
 			&& !self.has_closed()
 			&& self.saved.get().is_some_and(|(saved, terms)| {
-				!saved.is_empty()
-					&& amount == saved
+				budget::payout(amount).is_ok_and(|atoms| budget::payout(&saved) == Ok(atoms))
 					&& self.terms(amount, false).as_ref() == Ok(&terms)
 			})
 	}

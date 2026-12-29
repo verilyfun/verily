@@ -441,17 +441,22 @@ pub fn Field(
 	#[prop(optional)] disabled: bool,
 	#[prop(default = 1)] seed: i64,
 	#[prop(optional_no_strip)] error: Option<FieldError>,
+	#[prop(optional_no_strip)] focus: Option<FocusRequest>,
 ) -> Element {
 	let _ = seed;
+	let input = TextInput()
+		.class(format!("{} {}", theme::INPUT, theme::ink()))
+		.value(value)
+		.placeholder(placeholder.unwrap_or_default())
+		.enabled(!disabled)
+		.on_change(on_change);
 	framed(
 		label.into(),
 		View().class(if disabled { "opacity-70" } else { "" }),
-		TextInput()
-			.class(format!("{} {}", theme::INPUT, theme::ink()))
-			.value(value)
-			.placeholder(placeholder.unwrap_or_default())
-			.enabled(!disabled)
-			.on_change(on_change),
+		match focus {
+			Some(focus) => input.focus_on(focus),
+			None => input,
+		},
 		error,
 	)
 }
@@ -624,14 +629,15 @@ pub(crate) mod tests {
 		ui.pump();
 	}
 
-	/// Which of the radio buttons `names` Tab stops at, and which is chosen.
+	/// Which of the radio buttons `names` Tab stops at, and which is chosen. Tab
+	/// passes the others only when they say so.
 	pub(crate) fn radios(ui: &WidgetTester, names: &[String]) -> (Vec<usize>, Option<usize>) {
 		let all = names.iter().map(|name| {
 			let radio = Finder::aria_role(AccessibilityRole::Radio, name.as_str());
 			ui.find(&radio).unwrap().props.aria().clone()
 		});
 		let all: Vec<_> = all.collect();
-		let stops = (0..all.len()).filter(|&index| all[index].tab_index == Some(0));
+		let stops = (0..all.len()).filter(|&index| all[index].tab_index != Some(-1));
 		let chosen = all
 			.iter()
 			.position(|aria| aria.checked == Some(Tristate::True));

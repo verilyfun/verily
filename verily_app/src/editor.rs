@@ -168,6 +168,16 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let saved_venue = remember(&format!("{key}.saved_venue"), || None::<String>);
 	let status = remember(&format!("{key}.status"), DraftStatus::default);
 	let confirming = remember(&format!("{key}.confirming"), || false);
+	// The buttons, the question before it goes live, and how it's doing take each
+	// other's place. What was pressed is gone then, and the focus with it.
+	let steps_focus = remember(&format!("{key}.steps"), || status::StepsFocus {
+		news: FocusRequest::new(),
+		button: FocusRequest::new(),
+	})
+	.get();
+	// Whether the focus went back to a button because of a failure. The next read
+	// can say that it went through after all, and take that button away.
+	let went_back = remember(&format!("{key}.went_back"), || false);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let reread = remember(&format!("{key}.reread"), || None::<i64>);
@@ -341,6 +351,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&& synced.get() != answered
 	{
 		synced.set(answered);
+		let at_button = went_back.get();
+		went_back.set(false);
 		let shown = revision.get();
 		// A save on its way changes what's stored, not what was typed since.
 		let unsaved = shown.is_some()
@@ -391,7 +403,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			}
 			revision.set(loaded.revision);
 			outdated.set(false);
+			let asked = confirming.get();
 			confirming.set(false);
+			if (asked || at_button) && status.get() != loaded.status {
+				steps_focus.news.request();
+			} else if asked {
+				steps_focus.button.request();
+			}
 			status.set(loaded.status);
 			title.set(loaded.title);
 			summary.set(loaded.summary);
@@ -655,13 +673,17 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		};
 		notice.set_with(text, ways);
 	};
-	// The buttons, the question before it goes live, and how it's doing take each
-	// other's place. The one that was pressed is gone then, so the focus goes to
-	// what came instead.
-	let steps_focus = remember(&format!("{key}.steps"), || FocusRequest::new()).get();
+	// Takes the question away, and says whether it was still there. A read can have
+	// closed it. Its creator may be typing by now, so the focus stays where it is.
 	let close_question = move || {
+		let asked = confirming.get();
 		confirming.set(false);
-		steps_focus.request();
+		asked
+	};
+	let cancel = move || {
+		if close_question() {
+			steps_focus.button.request();
+		}
 	};
 	let publish = crate::state::mutation(
 		&format!("{key}.publish"),
@@ -670,11 +692,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				confirming.set(false);
+				let asked = close_question();
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
 				show_error(&args.error, sent.as_ref());
-				if !problems.focus() {
-					steps_focus.request();
+				if asked && !problems.focus() {
+					steps_focus.button.request();
+					went_back.set(true);
 				}
 				status::refresh(&args.client);
 			})
@@ -682,12 +705,17 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				close_question();
-				if args.data.is_live() {
+				let asked = close_question();
+				let focus = if args.data.is_live() {
 					status.set(DraftStatus::Live);
 					notice.set(String::new());
+					steps_focus.news
 				} else {
 					notice.set(l10n.editor_fund_first().to_owned());
+					steps_focus.button
+				};
+				if asked {
+					focus.request();
 				}
 				status::refresh(&args.client);
 			}),
@@ -748,7 +776,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				close_question();
+				// Pause is off while it's on its way, so it lost the focus, too.
+				if close_question() || args.variables.paused {
+					steps_focus.button.request();
+					went_back.set(true);
+				}
 				show_error(&args.error, None);
 				status::refresh(&args.client);
 			})
@@ -756,7 +788,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				close_question();
+				if close_question() || args.data.paused {
+					steps_focus.news.request();
+				}
 				status.set(if args.data.paused {
 					DraftStatus::Paused
 				} else {
@@ -783,7 +817,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
-		steps_focus.request();
+		steps_focus.news.request();
 	};
 
 	let action = saved_id.get().unwrap_or_default();
@@ -823,18 +857,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		})
 	} else if confirming.get() {
 		status::confirmation(
-			steps_focus,
+			steps_focus.news,
 			&title.get(),
 			status.get().is_draft().then(|| schedule.funding.get()),
 			unnamed,
 			publishing(),
-			close_question,
+			cancel,
 			move || {
 				if status.get() == DraftStatus::Paused {
 					set_paused(false);
 				} else if !publishing() && is_over() {
 					// It closed while the page asked.
-					close_question();
+					cancel();
 					show_over();
 				} else if !publishing()
 					&& let Some((action_id, revision)) = saved_id.get().zip(revision.get())
@@ -933,7 +967,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		} else {
 			chrome::Quiet(going_live, on_publish, publish_off, 225)
 		}
-		.focus_on(steps_focus);
+		.focus_on(steps_focus.button);
 		let main = |button| View().class("grow shrink basis-36 min-w-0").child(button);
 		let other = |button| View().class("min-w-0 max-w-full").child(button);
 		View().class(theme::ROW).children(if funded {

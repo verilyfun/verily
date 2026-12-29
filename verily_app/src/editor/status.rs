@@ -343,6 +343,16 @@ pub(super) fn outdated(on_load: impl Fn() + Send + Sync + 'static) -> Element {
 	.role(Role::Alert)
 }
 
+/// Where the focus goes when the buttons, the question before an action goes live,
+/// and how it's doing take each other's place.
+#[derive(Clone, Copy)]
+pub(super) struct StepsFocus {
+	/// The question, or how it's doing.
+	pub news: FocusRequest,
+	/// The button to go back to: Publish, or Pause.
+	pub button: FocusRequest,
+}
+
 /// Asks once before an action goes live, in place of the buttons. A draft that
 /// was funded says whether its reward is still on offer. `unnamed` says that its
 /// creator has no name yet.
@@ -381,7 +391,7 @@ pub(super) fn confirmation(
 /// How a published action is doing, in place of Save and Publish. The way
 /// forward comes first: see it while it's live, bring it back when it's paused.
 pub(super) fn published(
-	focus: FocusRequest,
+	focus: StepsFocus,
 	status: DraftStatus,
 	title: &str,
 	busy: bool,
@@ -399,13 +409,13 @@ pub(super) fn published(
 	let view = l10n.hub_view();
 	let buttons = match status {
 		DraftStatus::Paused => vec![
-			first(chrome::Primary(l10n.hub_publish(), on_resume, busy, 236)),
+			first(chrome::Primary(l10n.hub_publish(), on_resume, busy, 236).focus_on(focus.button)),
 			chrome::Quiet(view, on_view, false, 237),
 		],
 		DraftStatus::Completed => vec![first(chrome::Primary(view, on_view, false, 237))],
 		DraftStatus::Live | DraftStatus::Draft => vec![
 			first(chrome::Primary(view, on_view, false, 237)),
-			chrome::Quiet(l10n.hub_pause(), on_pause, busy, 236),
+			chrome::Quiet(l10n.hub_pause(), on_pause, busy, 236).focus_on(focus.button),
 		],
 	};
 	chrome::Card(
@@ -414,7 +424,7 @@ pub(super) fn published(
 			.with(
 				View()
 					.aria_live(Live::Polite)
-					.child(chrome::Title(line).focus_on(focus)),
+					.child(chrome::Title(line).focus_on(focus.news)),
 			)
 			.with(View().class(theme::ROW).children(buttons)),
 	)
@@ -794,6 +804,22 @@ pub(super) mod tests {
 		}
 	}
 
+	const PAUSED: &str = "It's paused, so nobody can start it.";
+
+	/// The answer to Pause, or to Publish on a paused action.
+	fn says_paused(paused: bool) -> DraftRow {
+		let status = if paused {
+			DraftStatus::Paused
+		} else {
+			DraftStatus::Live
+		};
+		DraftRow {
+			paused,
+			live: !paused,
+			..row("river", status)
+		}
+	}
+
 	/// The button that was pressed is gone each time, and the focus with it.
 	#[test]
 	fn the_focus_goes_to_what_takes_the_place_of_the_buttons() {
@@ -809,40 +835,140 @@ pub(super) mod tests {
 
 		// Nothing listens here, so this one fails. Why is said above the button.
 		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, kept);
 		screen.press("Publish now");
 		screen.settle();
 		assert_eq!(screen.shows(FAILED), 1);
-		let failed = screen.focuses(&publish, kept);
+		let failed = screen.focuses(&publish, asked);
 		// The server refuses its proof, so that's where to go.
 		server_answers::<PublishAction>(Err(FnError::Invalid("invalidProofRule".into())));
 		screen.press(PUBLISH);
 		let asked = screen.focuses(&question, failed);
 		screen.press("Publish now");
 		screen.settle();
-		assert!(screen.focus() > asked);
-		let button = screen.ui.find(&publish).unwrap();
-		assert!(button.props.focus_request < screen.focus());
+		let proofs = L10n::new(&[]).editor_proof_heading();
+		let refused = screen.focuses(&Finder::aria_role(Role::Group, proofs), asked);
 
-		screen.publish();
-		let live = Finder::text("Photograph the river is live.");
-		let live = screen.focuses(&live, screen.focus().map(|last| last - 1));
-		server_answers::<PauseAction>(Ok(DraftRow {
-			id: "river".into(),
-			title: "Photograph the river".into(),
+		server_answers::<PublishAction>(Ok(PublishOutcome {
+			published: true,
 			rewarded: false,
 			funded: false,
-			has_escrow: false,
-			live: false,
-			paused: true,
-			availability: None,
-			closed_for_good: false,
-			opens_at_unix: None,
-			uptake: None,
 		}));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, refused);
+		screen.press("Publish now");
+		screen.settle();
+		screen.focuses(&Finder::text("Photograph the river is live."), asked);
+	}
+
+	#[test]
+	fn the_focus_of_a_published_action_goes_to_what_is_new_or_back_to_its_button() {
+		let question = Finder::text(CONFIRM);
+		let live = Finder::text("Photograph the river is live.");
+		let (pause, publish) = (button(PAUSE), button(PUBLISH));
+		let mut screen = Screen::editing(action(DraftStatus::Live));
+		screen.settle();
+		let opened = screen.focus();
 		screen.press(PAUSE);
 		screen.settle();
-		let paused = Finder::text("It's paused, so nobody can start it.");
-		screen.focuses(&paused, live);
+		assert_eq!(screen.shows(FAILED), 1);
+		let failed = screen.focuses(&pause, opened);
+		server_answers::<PauseAction>(Ok(says_paused(true)));
+		screen.press(PAUSE);
+		screen.settle();
+		let paused = screen.focuses(&Finder::text(PAUSED), failed);
+
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, paused);
+		screen.press("Cancel");
+		let kept = screen.focuses(&publish, asked);
+		server_answers::<PauseAction>(Err(FnError::Invalid("safetyHold".into())));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, kept);
+		screen.press("Publish now");
+		screen.settle();
+		let refused = screen.focuses(&publish, asked);
+		server_answers::<PauseAction>(Ok(says_paused(false)));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, refused);
+		screen.press("Publish now");
+		screen.settle();
+		screen.focuses(&live, asked);
+	}
+
+	/// What the page reads can take away what has the focus. Otherwise it leaves the
+	/// focus alone.
+	#[test]
+	fn the_focus_moves_with_a_read_only_when_the_read_took_its_place() {
+		let live = Finder::text("Photograph the river at noon is live.");
+		let publish = button(PUBLISH);
+		let published = DraftInput {
+			revision: Some(3),
+			..elsewhere(DraftStatus::Live)
+		};
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&Finder::text(CONFIRM), None);
+		screen.later(elsewhere(DraftStatus::Draft));
+		let kept = screen.focuses(&publish, asked);
+		screen.press(PUBLISH);
+		let newer = Finder::text("Publish “Photograph the river at noon”?");
+		let asked = screen.focuses(&newer, kept);
+		screen.later(published.clone());
+		screen.focuses(&live, asked);
+
+		// Somebody else published it while nothing was asked here.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		let before = screen.focus();
+		screen.later(published.clone());
+		assert_eq!((screen.shows(PAUSE), screen.focus()), (1, before));
+
+		// It went live, and only the answer got lost.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		let failed = screen.focuses(&publish, None);
+		screen.later(published.clone());
+		screen.focuses(&live, failed);
+
+		// Once a read has found it as it was, the next one is about something else.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		screen.later(action(DraftStatus::Draft));
+		let before = screen.focus();
+		screen.later(published);
+		assert_eq!((screen.shows(PAUSE), screen.focus()), (1, before));
+	}
+
+	/// The form can be edited again once a read has closed the question.
+	#[test]
+	fn a_late_answer_leaves_the_focus_to_somebody_who_is_typing() {
+		for answer in [
+			Err(FnError::Invalid("invalidProofRule".into())),
+			Err(FnError::Server("down".into())),
+			Ok(PublishOutcome {
+				published: false,
+				rewarded: true,
+				funded: false,
+			}),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			server_answers::<PublishAction>(answer.clone());
+			screen.press(PUBLISH);
+			screen.press("Publish now");
+			screen.later(elsewhere(DraftStatus::Draft));
+			assert_eq!(screen.shows(NEWER), 1);
+			screen.type_title("Film the river");
+			let typing = screen.focus();
+			screen.settle();
+			assert_eq!(screen.shows(NEWER), 0, "{answer:?}");
+			assert_eq!(screen.focus(), typing, "{answer:?}");
+			assert_eq!(screen.title(), "Film the river");
+		}
 	}
 
 	#[test]

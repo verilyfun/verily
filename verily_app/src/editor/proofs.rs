@@ -44,7 +44,7 @@ impl Proofs {
 			chosen: remember(&format!("{key}.proofs"), || vec![ProofKind::Photo]),
 			refused: remember(&format!("{key}.proofs.refused"), || None),
 			reveal: remember(&format!("{key}.proofs.reveal"), Reveal::new).get(),
-			switched: remember(&format!("{key}.proofs.switched"), FocusRequest::new).get(),
+			switched: remember(&format!("{key}.proofs.switched"), || FocusRequest::new()).get(),
 		}
 	}
 
