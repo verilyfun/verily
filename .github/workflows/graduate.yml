@@ -74,11 +74,11 @@ jobs:
               --jq '[.[] | select(.context == "staging")][0].state // ""')" = success ]
           }
           if [ -n "$COMMIT" ]; then
-            commit="$(git rev-parse --verify --quiet --end-of-options "$COMMIT^{commit}")" &&
-              git merge-base --is-ancestor "$commit" origin/main || {
+            if ! commit="$(git rev-parse --verify --quiet --end-of-options "$COMMIT^{commit}")" ||
+              ! git merge-base --is-ancestor "$commit" origin/main; then
               echo "::error::$COMMIT is not a commit of main."
               exit 1
-            }
+            fi
             ran "$commit" || { echo "::error::staging never ran $commit, so it can't be released."; exit 1; }
           else
             commit=""

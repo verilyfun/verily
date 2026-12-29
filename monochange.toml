@@ -63,11 +63,11 @@ auto_merge = false
 [cli.graduate]
 help_text = "Release a commit that staging ran, in a pull request of its own"
 inputs = [
-	{ name = "from", type = "string" },
-	{ name = "refresh", type = "boolean", default = false },
+  { name = "from", type = "string" },
+  { name = "refresh", type = "boolean", default = false },
 ]
 steps = [
-	{ type = "PrepareRelease", inputs = ["from", "refresh"] },
-	{ type = "CommitRelease", inputs = ["from", "refresh"] },
-	{ type = "OpenReleaseRequest", inputs = ["from", "refresh"] },
+  { type = "PrepareRelease", inputs = ["from", "refresh"] },
+  { type = "CommitRelease", inputs = ["from", "refresh"] },
+  { type = "OpenReleaseRequest", inputs = ["from", "refresh"] },
 ]
