@@ -312,7 +312,7 @@ mod tests {
 			..river_club()
 		};
 		let choose = "Choose the App that confirms this.";
-		let none = "You have no active Apps yet. Create one under Apps first.";
+		let none = "You have no active Apps yet. Create one first.";
 		for (apps, says) in [
 			(vec![club, other.clone()], [0, 0]),
 			(vec![revoked.clone(), other], [1, 0]),

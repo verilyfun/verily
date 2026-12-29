@@ -25,6 +25,8 @@ use crate::model::QuickCheck;
 use crate::model::QuickTask;
 use crate::model::VerilyAppRow;
 use crate::ops::ListMyApps;
+use crate::routes::Navigation;
+use crate::routes::Route;
 use crate::state::use_visit_query;
 use crate::theme;
 
@@ -178,7 +180,12 @@ impl Forms {
 		}
 	}
 
-	pub(super) fn fields(self, kind: ProofKind, problems: Problems) -> Element {
+	pub(super) fn fields(
+		self,
+		kind: ProofKind,
+		problems: Problems,
+		navigation: &Navigation,
+	) -> Element {
 		let l = use_l10n();
 		let edit = Edit {
 			forms: self,
@@ -212,8 +219,10 @@ impl Forms {
 		}
 		match &rule.check {
 			ProofCheck::Standard {} => panel,
-			ProofCheck::Partner { app_id, mode } => panel
-				.child(problems.choices(Spot::Proof(kind, Part::App), edit.partner(app_id, *mode))),
+			ProofCheck::Partner { app_id, mode } => panel.child(problems.choices(
+				Spot::Proof(kind, Part::App),
+				edit.partner(app_id, *mode, navigation),
+			)),
 			ProofCheck::Repetitions { movement, .. } => {
 				panel.child(edit.reps(*movement, &form.count))
 			}
@@ -249,6 +258,23 @@ impl Forms {
 			}
 		}
 	}
+}
+
+/// Apps are registered on a page of their own. What's typed here is still here
+/// when its creator comes back.
+fn no_apps(navigation: Navigation) -> Element {
+	let l = use_l10n();
+	View()
+		.class(theme::STACK)
+		.role(Role::Group)
+		.aria_label(l.editor_app_picker_label())
+		.child(chrome::Muted(l.editor_app_none()))
+		.child(View().class(theme::ROW).child(chrome::Quiet(
+			l.hub_apps_open(),
+			move || navigation.navigate(Route::Apps),
+			false,
+			251,
+		)))
 }
 
 /// The heading of a proof's part of the form.
@@ -396,7 +422,7 @@ impl Edit {
 			}))
 	}
 
-	fn partner(self, selected: &str, mode: ConfirmationMode) -> Element {
+	fn partner(self, selected: &str, mode: ConfirmationMode, navigation: &Navigation) -> Element {
 		let l = use_l10n();
 		let spot = Spot::Proof(self.kind, Part::App);
 		let apps = use_visit_query(ListMyApps {});
@@ -408,7 +434,7 @@ impl Edit {
 		};
 		let active: Vec<_> = apps.iter().filter(|app| app.active).collect();
 		if active.is_empty() {
-			return chrome::Muted(l.editor_app_none());
+			return no_apps(navigation.clone());
 		}
 		// The words that a new proof starts with name its App. The creator's own stay.
 		let named = |app: &VerilyAppRow| {
@@ -692,15 +718,20 @@ mod tests {
 			webhook_url: Some("https://lake.example.com/verily".into()),
 			..river_club()
 		};
+		lists(&mut screen, vec![river_club(), lake]);
+		screen
+	}
+
+	/// The server lists these `apps` as the creator's.
+	fn lists(screen: &mut Screen, apps: Vec<VerilyAppRow>) {
 		screen.owner.with(|| {
 			use_query_client().set_query_data(
 				&query_scope::<ListMyApps>(),
 				ListMyApps {}.into(),
-				vec![river_club(), lake],
+				apps,
 			);
 		});
 		screen.ui.pump();
-		screen
 	}
 
 	fn confirmed_by_an_app() -> Screen {
@@ -708,6 +739,40 @@ mod tests {
 		tick(&mut screen, "Photo");
 		tick(&mut screen, "App confirms");
 		screen
+	}
+
+	/// The App they register there is listed when they come back, beside all that
+	/// they had written.
+	#[test]
+	fn a_creator_without_an_app_can_go_and_register_one() {
+		const NONE: &str = "You have no active Apps yet. Create one first.";
+		const APPS: &str = "Manage Apps";
+		let mut screen = Screen::open(Route::NewAction);
+		tick(&mut screen, "Photo");
+		tick(&mut screen, "App confirms");
+		let revoked = VerilyAppRow {
+			active: false,
+			..river_club()
+		};
+		lists(&mut screen, vec![revoked.clone()]);
+		assert_eq!(screen.shows(NONE), 1);
+		screen.type_title("Join a guided walk");
+		enter(&mut screen, TODO, "Come on the walk.");
+
+		screen.press(APPS);
+		assert_eq!(screen.navigation.current(), Route::Apps);
+		let lake = VerilyAppRow {
+			id: "lake".into(),
+			name: LAKE.into(),
+			..river_club()
+		};
+		lists(&mut screen, vec![revoked, lake]);
+		screen.back();
+		assert_eq!(screen.navigation.current(), Route::NewAction);
+		assert_eq!(screen.shows(NONE), 0);
+		assert_eq!(screen.buttons(&[APPS, LAKE, RIVER]), [0, 1, 0]);
+		assert_eq!(screen.title(), "Join a guided walk");
+		assert_eq!(todo(&screen), "Come on the walk.");
 	}
 
 	/// People read this before they start, and nothing else names the App there.
@@ -829,7 +894,13 @@ mod tests {
 	#[test]
 	fn a_creator_reads_that_people_see_what_a_quick_check_looks_for() {
 		let mut ui = tester_with_height(
-			|| Forms::remember("seen").fields(ProofKind::Photo, Problems::new("seen")),
+			|| {
+				Forms::remember("seen").fields(
+					ProofKind::Photo,
+					Problems::new("seen"),
+					&Navigation::new(Route::NewAction),
+				)
+			},
 			4000.0,
 		);
 		let l = L10n::new(&[]);

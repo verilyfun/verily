@@ -2,8 +2,8 @@
 //! be saved: once it's published, the server keeps the details as they are.
 
 use leptoskit::native::{Live, Role};
-use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, RwSignal, Set, View};
-use leptoskit::query::{MutationHandle, QueryClient};
+use leptoskit::prelude::{Element, FocusRequest, Fragment, Get, GetUntracked, RwSignal, Set, View};
+use leptoskit::query::{MutationHandle, QueryClient, QueryData};
 use leptoskit::reactive::{Executor, use_context};
 use leptoskit::rpc::FnError;
 #[cfg(not(test))]
@@ -14,8 +14,10 @@ use self::tests::call;
 use super::budget;
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
-use crate::model::{DraftFunding, DraftInput, DraftSaved, DraftStatus, ProofCheck};
-use crate::ops::{GetAction, GetDraft, ListMyActions, SaveAction};
+use crate::model::{
+	DraftFunding, DraftInput, DraftRow, DraftSaved, DraftStatus, ProofCheck, PublishOutcome,
+};
+use crate::ops::{GetAction, GetDraft, ListMyActions, PauseAction, PublishAction, SaveAction};
 use crate::state::{Store, is_final, query_scope, remember};
 use crate::theme;
 
@@ -31,19 +33,13 @@ impl Saved {
 	}
 
 	pub fn set(self, form: Option<DraftInput>) {
-		self.0.set(form.map(written));
+		self.0.set(form.map(as_stored));
 	}
 
+	/// Whether saving `form` would change anything. A space at the end of a title
+	/// wouldn't.
 	pub fn matches(self, form: &DraftInput) -> bool {
-		self.0.get() == Some(written(form.clone()))
-	}
-
-	/// Whether the server would store `form` as it was last saved, so that it makes
-	/// no difference whether it did.
-	pub fn is_stored_as(self, form: DraftInput) -> bool {
-		self.0
-			.get_untracked()
-			.is_some_and(|saved| as_stored(saved) == as_stored(form))
+		self.0.get() == Some(as_stored(form.clone()))
 	}
 }
 
@@ -268,10 +264,20 @@ fn is_unanswered(error: &FnError) -> bool {
 
 /// Whether a save of the form `key` is on its way.
 pub(super) fn is_saving(key: &str) -> bool {
-	let save = use_context::<Store>().and_then(|store| {
-		store.held::<MutationHandle<SaveAction, DraftSaved, FnError>>(&format!("{key}.save"))
-	});
-	save.is_some_and(|save| save.is_pending())
+	is_sending::<SaveAction, DraftSaved>(&format!("{key}.save"))
+}
+
+/// Whether the action of the form `key` is on its way to be published, paused, or
+/// brought back.
+pub(super) fn is_publishing(key: &str) -> bool {
+	is_sending::<PublishAction, PublishOutcome>(&format!("{key}.publish"))
+		|| is_sending::<PauseAction, DraftRow>(&format!("{key}.pause"))
+}
+
+fn is_sending<V: QueryData, T: QueryData>(key: &str) -> bool {
+	use_context::<Store>()
+		.and_then(|store| store.held::<MutationHandle<V, T, FnError>>(key))
+		.is_some_and(|change| change.is_pending())
 }
 
 /// Whether the app knows that the new form `key` was saved. The answer to its
@@ -349,10 +355,21 @@ pub(super) fn outdated(on_load: impl Fn() + Send + Sync + 'static) -> Element {
 	.role(Role::Alert)
 }
 
+/// Where the focus goes when the buttons, the question before an action goes live,
+/// and how it's doing take each other's place.
+#[derive(Clone, Copy)]
+pub(super) struct StepsFocus {
+	/// The question, or how it's doing.
+	pub news: FocusRequest,
+	/// The button to go back to: Publish, or Pause.
+	pub button: FocusRequest,
+}
+
 /// Asks once before an action goes live, in place of the buttons. A draft that
 /// was funded says whether its reward is still on offer. `unnamed` says that its
 /// creator has no name yet.
 pub(super) fn confirmation(
+	focus: FocusRequest,
 	title: &str,
 	funding: Option<DraftFunding>,
 	unnamed: Option<Element>,
@@ -369,23 +386,23 @@ pub(super) fn confirmation(
 	chrome::Card(
 		232,
 		Fragment::new()
-			.with(chrome::Title(l10n.editor_publish_confirm_title(title)))
+			.with(chrome::Title(l10n.editor_publish_confirm_title(title)).focus_on(focus))
 			.with(reward.map(chrome::Body))
 			.with(chrome::Body(l10n.editor_publish_confirm_body()))
 			.with(unnamed)
 			.with(chrome::Quiet(l10n.dialog_cancel(), on_cancel, busy, 233))
-			.with(chrome::Primary(
-				l10n.editor_publish_confirm(),
-				on_publish,
-				busy,
-				234,
-			)),
+			.with(if busy {
+				chrome::Waiting(l10n.editor_publish_confirm(), true)
+			} else {
+				chrome::Primary(l10n.editor_publish_confirm(), on_publish, false, 234)
+			}),
 	)
 }
 
 /// How a published action is doing, in place of Save and Publish. The way
 /// forward comes first: see it while it's live, bring it back when it's paused.
 pub(super) fn published(
+	focus: StepsFocus,
 	status: DraftStatus,
 	title: &str,
 	busy: bool,
@@ -402,20 +419,38 @@ pub(super) fn published(
 	let first = |button| View().class("grow shrink basis-36 min-w-0").child(button);
 	let view = l10n.hub_view();
 	let buttons = match status {
-		DraftStatus::Paused => vec![
-			first(chrome::Primary(l10n.hub_publish(), on_resume, busy, 236)),
-			chrome::Quiet(view, on_view, false, 237),
-		],
+		DraftStatus::Paused => {
+			let publish = if busy {
+				chrome::Waiting(l10n.hub_publish(), true)
+			} else {
+				chrome::Primary(l10n.hub_publish(), on_resume, false, 236)
+			};
+			vec![
+				first(publish.focus_on(focus.button)),
+				chrome::Quiet(view, on_view, false, 237),
+			]
+		}
 		DraftStatus::Completed => vec![first(chrome::Primary(view, on_view, false, 237))],
-		DraftStatus::Live | DraftStatus::Draft => vec![
-			first(chrome::Primary(view, on_view, false, 237)),
-			chrome::Quiet(l10n.hub_pause(), on_pause, busy, 236),
-		],
+		DraftStatus::Live | DraftStatus::Draft => {
+			let pause = if busy {
+				chrome::Waiting(l10n.hub_pause(), false)
+			} else {
+				chrome::Quiet(l10n.hub_pause(), on_pause, false, 236)
+			};
+			vec![
+				first(chrome::Primary(view, on_view, false, 237)),
+				pause.focus_on(focus.button),
+			]
+		}
 	};
 	chrome::Card(
 		235,
 		Fragment::new()
-			.with(View().aria_live(Live::Polite).child(chrome::Title(line)))
+			.with(
+				View()
+					.aria_live(Live::Polite)
+					.child(chrome::Title(line).focus_on(focus.news)),
+			)
 			.with(View().class(theme::ROW).children(buttons)),
 	)
 }
@@ -437,8 +472,7 @@ pub(super) mod tests {
 	use super::*;
 	use crate::editor::problems::tests::{CLOSED, NO_TIME, PASSED};
 	use crate::editor::schedule::dates::tests::at;
-	use crate::model::{DraftRow, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
-	use crate::ops::{PauseAction, PublishAction};
+	use crate::model::{DraftSchedule, ProofKind, ProofRule};
 	use crate::partner_test::{ButtonState, button};
 	use crate::session_tests::signed_in;
 	use crate::test_runtime::{advance, install, set_clock, settle};
@@ -772,6 +806,281 @@ pub(super) mod tests {
 			}
 			serials
 		}
+
+		/// Asserts that what `finder` finds asked for the focus after `before`, and
+		/// nothing else since. Returns that request.
+		fn focuses(&self, finder: &Finder, before: Option<u64>) -> Option<u64> {
+			let found = self.ui.find(finder).unwrap();
+			let asked = found.props.focus_request;
+			assert_eq!(asked, self.focus(), "{finder:?}");
+			assert!(asked > before, "{finder:?}");
+			// A browser gives a disabled button no focus. A phone does.
+			let takes_it = ButtonState::of(&found) != ButtonState::Disabled;
+			assert!(takes_it || cfg!(feature = "native"), "{finder:?}");
+			asked
+		}
+
+		/// The last request for the focus, wherever it is on the page.
+		fn focus(&self) -> Option<u64> {
+			let page = self.ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			let mut last = None;
+			while let Some(id) = left.pop() {
+				last = last.max(page.props(id).focus_request);
+				left.extend(page.children(id));
+			}
+			last
+		}
+	}
+
+	const PAUSED: &str = "It's paused, so nobody can start it.";
+
+	/// The answer to Pause, or to Publish on a paused action.
+	fn says_paused(paused: bool) -> DraftRow {
+		let status = if paused {
+			DraftStatus::Paused
+		} else {
+			DraftStatus::Live
+		};
+		DraftRow {
+			paused,
+			live: !paused,
+			..row("river", status)
+		}
+	}
+
+	/// The button that was pressed is gone each time, and the focus with it.
+	#[test]
+	fn the_focus_goes_to_what_takes_the_place_of_the_buttons() {
+		let question = Finder::text(CONFIRM);
+		let publish = button(PUBLISH);
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		let opened = screen.focus();
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, opened);
+		screen.press("Cancel");
+		let kept = screen.focuses(&publish, asked);
+
+		// Nothing listens here, so this one fails. Why is said above the button.
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, kept);
+		screen.press("Publish now");
+		screen.settle();
+		assert_eq!(screen.shows(FAILED), 1);
+		let failed = screen.focuses(&publish, asked);
+		// The server refuses its proof, so that's where to go.
+		server_answers::<PublishAction>(Err(FnError::Invalid("invalidProofRule".into())));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, failed);
+		screen.press("Publish now");
+		screen.settle();
+		let proofs = L10n::new(&[]).editor_proof_heading();
+		let refused = screen.focuses(&Finder::aria_role(Role::Group, proofs), asked);
+
+		server_answers::<PublishAction>(Ok(PublishOutcome {
+			published: true,
+			rewarded: false,
+			funded: false,
+		}));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, refused);
+		screen.press("Publish now");
+		screen.settle();
+		screen.focuses(&Finder::text("Photograph the river is live."), asked);
+	}
+
+	#[test]
+	fn the_focus_of_a_published_action_goes_to_what_is_new_or_back_to_its_button() {
+		let question = Finder::text(CONFIRM);
+		let live = Finder::text("Photograph the river is live.");
+		let (pause, publish) = (button(PAUSE), button(PUBLISH));
+		let mut screen = Screen::editing(action(DraftStatus::Live));
+		screen.settle();
+		let opened = screen.focus();
+		screen.press(PAUSE);
+		screen.settle();
+		assert_eq!(screen.shows(FAILED), 1);
+		let failed = screen.focuses(&pause, opened);
+		server_answers::<PauseAction>(Ok(says_paused(true)));
+		screen.press(PAUSE);
+		screen.settle();
+		let paused = screen.focuses(&Finder::text(PAUSED), failed);
+
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, paused);
+		screen.press("Cancel");
+		let kept = screen.focuses(&publish, asked);
+		server_answers::<PauseAction>(Err(FnError::Invalid("safetyHold".into())));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, kept);
+		screen.press("Publish now");
+		screen.settle();
+		let refused = screen.focuses(&publish, asked);
+		server_answers::<PauseAction>(Ok(says_paused(false)));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, refused);
+		screen.press("Publish now");
+		screen.settle();
+		screen.focuses(&live, asked);
+	}
+
+	/// What the page reads can take away what has the focus. Otherwise it leaves the
+	/// focus alone.
+	#[test]
+	fn the_focus_moves_with_a_read_only_when_the_read_took_its_place() {
+		let live = Finder::text("Photograph the river at noon is live.");
+		let publish = button(PUBLISH);
+		let published = DraftInput {
+			revision: Some(3),
+			..elsewhere(DraftStatus::Live)
+		};
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&Finder::text(CONFIRM), None);
+		screen.later(elsewhere(DraftStatus::Draft));
+		let kept = screen.focuses(&publish, asked);
+		screen.press(PUBLISH);
+		let newer = Finder::text("Publish “Photograph the river at noon”?");
+		let asked = screen.focuses(&newer, kept);
+		screen.later(published.clone());
+		screen.focuses(&live, asked);
+
+		// Somebody else published it while nothing was asked here.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		let before = screen.focus();
+		screen.later(published.clone());
+		assert_eq!((screen.shows(PAUSE), screen.focus()), (1, before));
+
+		// It went live, and only the answer got lost.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		let failed = screen.focuses(&publish, None);
+		screen.later(published.clone());
+		screen.focuses(&live, failed);
+
+		// Once a read has found it as it was, the next one is about something else.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		screen.later(action(DraftStatus::Draft));
+		let before = screen.focus();
+		screen.later(published.clone());
+		assert_eq!((screen.shows(PAUSE), screen.focus()), (1, before));
+
+		// One from before the last save says nothing about it.
+		let mut screen = Screen::editing(elsewhere(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		let failed = screen.focuses(&publish, None);
+		screen.later(action(DraftStatus::Draft));
+		screen.later(published.clone());
+		screen.focuses(&live, failed);
+
+		// The creator left the page in between, and comes back to its heading.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		screen.focuses(&publish, None);
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.back();
+		let before = screen.focus();
+		screen.later(published);
+		assert_eq!((screen.shows(PAUSE), screen.focus()), (1, before));
+	}
+
+	/// A read closes the question while "Publish now" is on its way. The focus goes
+	/// to the button, which the answer can take away.
+	#[test]
+	fn a_late_answer_takes_the_focus_along_from_the_button() {
+		let live = Finder::text("Photograph the river at noon is live.");
+		let publish = button(PUBLISH);
+		let proof = Finder::aria_role(Role::Group, L10n::new(&[]).editor_proof_heading());
+		let published = PublishOutcome {
+			published: true,
+			rewarded: false,
+			funded: false,
+		};
+		for (status, answer, goes_to) in [
+			(DraftStatus::Draft, Ok(()), &live),
+			(DraftStatus::Paused, Ok(()), &live),
+			(DraftStatus::Draft, Err("invalidProofRule"), &proof),
+			(DraftStatus::Draft, Err("safetyHold"), &publish),
+			(DraftStatus::Paused, Err("safetyHold"), &publish),
+		] {
+			let mut screen = Screen::editing(action(status));
+			screen.settle();
+			let answer = answer.map_err(|code| FnError::Invalid(code.into()));
+			if status.is_draft() {
+				server_answers::<PublishAction>(answer.map(|()| published.clone()));
+			} else {
+				server_answers::<PauseAction>(answer.map(|()| says_paused(false)));
+			}
+			screen.press(PUBLISH);
+			let asked = screen.focuses(&Finder::text(CONFIRM), None);
+			screen.press("Publish now");
+			let going = screen.ui.find(&button("Publish now")).unwrap();
+			assert_eq!(ButtonState::of(&going), ButtonState::BUSY);
+			screen.later(elsewhere(status));
+			let back = screen.focuses(&publish, asked);
+			let waiting = screen.ui.find(&publish).unwrap();
+			assert_eq!(ButtonState::of(&waiting), ButtonState::BUSY, "{status:?}");
+			// Another read changes nothing about that.
+			screen.later(elsewhere(status));
+			screen.settle();
+			screen.focuses(goes_to, back);
+		}
+	}
+
+	#[test]
+	fn pause_keeps_the_focus_while_it_is_on_its_way() {
+		let paused = Finder::text(PAUSED);
+		let pause = button(PAUSE);
+		let mut screen = Screen::editing(action(DraftStatus::Live));
+		screen.settle();
+		screen.press(PAUSE);
+		let waiting = screen.ui.find(&pause).unwrap();
+		assert_eq!(ButtonState::of(&waiting), ButtonState::BUSY);
+		// It went through, a read knows, and then the answer gets lost.
+		let before = screen.focus();
+		screen.later(action(DraftStatus::Paused));
+		let read = screen.focuses(&paused, before);
+		screen.settle();
+		assert_eq!((screen.shows(FAILED), screen.focus()), (1, read));
+	}
+
+	/// The form can be edited again once a read has closed the question.
+	#[test]
+	fn a_late_answer_leaves_the_focus_to_somebody_who_is_typing() {
+		for answer in [
+			Err(FnError::Invalid("invalidProofRule".into())),
+			Err(FnError::Server("down".into())),
+			Ok(PublishOutcome {
+				published: false,
+				rewarded: true,
+				funded: false,
+			}),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			server_answers::<PublishAction>(answer.clone());
+			screen.press(PUBLISH);
+			screen.press("Publish now");
+			screen.later(elsewhere(DraftStatus::Draft));
+			assert_eq!(screen.shows(NEWER), 1);
+			screen.type_title("Film the river");
+			let typing = screen.focus();
+			screen.settle();
+			assert_eq!(screen.shows(NEWER), 0, "{answer:?}");
+			assert_eq!(screen.focus(), typing, "{answer:?}");
+			assert_eq!(screen.title(), "Film the river");
+		}
 	}
 
 	#[test]
@@ -918,7 +1227,8 @@ pub(super) mod tests {
 		screen.press("Publish now");
 		// It keeps asking, without a second press, until the server answers.
 		assert_eq!(screen.shows(CONFIRM), 1);
-		assert!(screen.ui.tap(&button("Publish now")).is_err());
+		let going = screen.ui.find(&button("Publish now")).unwrap();
+		assert_eq!(ButtonState::of(&going), ButtonState::BUSY);
 		assert!(screen.ui.tap(&button("Cancel")).is_err());
 		screen.settle();
 		assert_eq!(screen.shows(CONFIRM), 0);
@@ -1375,6 +1685,13 @@ pub(super) mod tests {
 		screen.type_title(PHOTO);
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(CONFIRM), 1);
+		screen.press("Cancel");
+
+		// The next read finds that save, which is no reason to save once more.
+		screen.later(stored(PHOTO));
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(CONFIRM), 1);
+		assert_eq!(saves().len(), 1);
 	}
 
 	/// Funding fixes the draft that's stored, whatever the page shows.

@@ -943,9 +943,9 @@
   "@editorAppUnavailable": {
     "description": "Shown when an action can't go live because of its App, and the action can't be changed any more."
   },
-  "editorAppNone": "You have no active Apps yet. Create one under Apps first.",
+  "editorAppNone": "You have no active Apps yet. Create one first.",
   "@editorAppNone": {
-    "description": "Shown when the creator has no active Apps."
+    "description": "Shown when the creator has no active Apps. hubAppsOpen is under it."
   },
   "editorAppsLoading": "Loading your Apps…",
   "@editorAppsLoading": {

@@ -6,7 +6,6 @@
 
 use leptoskit::component;
 use leptoskit::native::Live;
-use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::Fragment;
@@ -21,7 +20,6 @@ use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit_skribble::WiredRadio;
 
 use crate::chrome;
 use crate::l10n::L10n;
@@ -155,28 +153,26 @@ fn report_refusal(l10n: &L10n, code: &str) -> &'static str {
 
 /// One reason to choose from the list that the server knows.
 fn reasons(l10n: &L10n, category: RwSignal<Option<ReportCategory>>, disabled: bool) -> Element {
-	View()
-		.role(AriaRole::RadioGroup)
-		.aria_label(l10n.report_title())
-		.class("w-full min-w-0 flex-row flex-wrap gap-x-4 gap-y-1")
-		.children(
-			ReportCategory::ALL
-				.into_iter()
-				.zip(340..)
-				.map(|(reason, seed)| {
-					WiredRadio::builder()
-						.theme(theme::PEN)
-						.label(l10n.moderation_reason(reason.as_str()))
-						.selected(category.get() == Some(reason))
-						.seed(seed)
-						.on_select(move || {
-							if !disabled {
-								category.set(Some(reason));
-							}
-						})
-						.build()
-				}),
+	let all = ReportCategory::ALL;
+	chrome::Radios::builder()
+		.label(l10n.report_title())
+		.options(
+			all.iter()
+				.map(|reason| l10n.moderation_reason(reason.as_str()))
+				.collect::<Vec<_>>(),
 		)
+		.chosen(
+			all.iter()
+				.position(|&reason| category.get() == Some(reason)),
+		)
+		.on_choose(move |index| {
+			if !disabled {
+				category.set(Some(all[index]));
+			}
+		})
+		.seed(340)
+		.build()
+		.class("w-full min-w-0 flex-row flex-wrap gap-x-4 gap-y-1")
 }
 
 /// What is out of use for safety, or was appealed, among the viewer's own
@@ -390,11 +386,14 @@ mod tests {
 	use std::time::Duration;
 	use std::time::Instant;
 
+	use leptoskit::native::KeyPress;
+	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::use_query_client;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
+	use crate::chrome::tests::{press_key, radios};
 	use crate::partner_test::button;
 	use crate::partner_test::tester_with_height;
 
@@ -478,6 +477,23 @@ mod tests {
 		ui.tap(&button("Send report")).unwrap();
 		crate::test_runtime::settle();
 		assert_eq!(sent.lock().unwrap().len(), 1);
+	}
+
+	#[test]
+	fn the_keyboard_goes_through_the_reasons_and_past_them() {
+		let (mut ui, _) = reporting(|| Ok(case("open", false)));
+		ui.tap(&button("Report this action")).unwrap();
+		ui.pump();
+		let reasons = ReportCategory::ALL.map(|reason| {
+			let l10n = L10n::new(&[]);
+			l10n.moderation_reason(reason.as_str())
+		});
+		// Nothing is chosen for them, and Tab still finds the first.
+		assert_eq!(radios(&ui, &reasons), (vec![0], None));
+		press_key(&mut ui, &reasons[0], KeyPress::new("ArrowDown"));
+		assert_eq!(radios(&ui, &reasons), (vec![1], Some(1)));
+		press_key(&mut ui, &reasons[1], KeyPress::new("ArrowUp"));
+		assert_eq!(radios(&ui, &reasons), (vec![0], Some(0)));
 	}
 
 	#[test]

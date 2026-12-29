@@ -196,14 +196,15 @@ impl Schedule {
 		self.closing().is_some_and(has_passed)
 	}
 
+	/// Whether the reward of `amount` is the one that was saved, however it's
+	/// written, and can still be funded.
 	pub fn can_fund(self, amount: &str) -> bool {
 		!self.pending.get()
 			&& !self.funding.get().was_funded()
 			&& !self.has_ended()
 			&& !self.has_closed()
 			&& self.saved.get().is_some_and(|(saved, terms)| {
-				!saved.is_empty()
-					&& amount == saved
+				budget::payout(amount).is_ok_and(|atoms| budget::payout(&saved) == Ok(atoms))
 					&& self.terms(amount, false).as_ref() == Ok(&terms)
 			})
 	}
@@ -917,6 +918,21 @@ mod tests {
 			assert_offers(&screen, Some(LAST_PAYOUT), "emptied");
 			assert_eq!(focus(&screen), asked, "{says}");
 		}
+
+		// That date can be the first problem, which leads there as well. The latest
+		// request counts.
+		let mut screen = Screen::editing(paying(None, SOON));
+		screen.owner.with(|| {
+			let problems = Problems::new("editor.river");
+			problems.refuse(vec![Problem::new(Spot::Ends, Issue::EndsBeforeOpening)]);
+			problems.focus();
+		});
+		screen.ui.pump();
+		let focus = |screen: &Screen| group(screen, ENDS).props.focus_request;
+		let refused = focus(&screen);
+		assert!(refused.is_some());
+		screen.press(STOP);
+		assert!(focus(&screen) > refused);
 	}
 
 	#[test]

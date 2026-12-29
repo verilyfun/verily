@@ -286,6 +286,7 @@ pub(super) fn refused(code: &str, sent: Option<&DraftSchedule>) -> Vec<Problem> 
 pub(super) struct Problems {
 	shown: RwSignal<Shown>,
 	reveal: Reveal,
+	focus: FocusRequest,
 }
 
 #[derive(Clone, Default)]
@@ -303,6 +304,7 @@ impl Problems {
 			shown: remember(&format!("{key}.problems"), Shown::default),
 			// The server can answer after the screen that asked was rebuilt.
 			reveal: remember(&format!("{key}.reveal"), Reveal::new).get(),
+			focus: remember(&format!("{key}.first"), || FocusRequest::new()).get(),
 		}
 	}
 
@@ -326,6 +328,16 @@ impl Problems {
 		if first.is_some() {
 			self.reveal.request();
 		}
+	}
+
+	/// Takes the focus to the first problem, from a button that went away. Returns
+	/// whether there is one.
+	pub fn focus(self) -> bool {
+		let is_wrong = !self.shown.get().problems.is_empty();
+		if is_wrong {
+			self.focus.request();
+		}
+		is_wrong
 	}
 
 	/// Drops a problem once its field changes, until the next check.
@@ -424,6 +436,7 @@ impl Problems {
 				.value(value)
 				.disabled(disabled)
 				.error(self.at(spot))
+				.focus(self.focus_at(spot))
 				.on_change(move |next| {
 					self.clear(spot);
 					on_change(next);
@@ -440,7 +453,8 @@ impl Problems {
 		value: String,
 		on_change: impl Fn(&str) + Send + Sync + 'static,
 	) -> Element {
-		let focus = FocusRequest::new();
+		let tapped = FocusRequest::new();
+		let focus = self.focus_at(spot).unwrap_or(tapped);
 		self.found(
 			spot,
 			chrome::framed(
@@ -469,16 +483,30 @@ impl Problems {
 			Some(error) => choices.aria_described_by([error.id.clone()]),
 			None => choices,
 		};
+		let choices = match self.focus_at(spot) {
+			Some(focus) => choices.focus_on(focus),
+			None => choices,
+		};
 		self.found(spot, chrome::FieldError::under(error, choices))
 	}
 
 	/// Scrolls to `element` when it holds the first problem.
 	fn found(self, spot: Spot, element: Element) -> Element {
-		if self.shown.get().first == Some(spot) {
+		if self.is_first(spot) {
 			element.reveal_on(self.reveal, ScrollAlign::Center)
 		} else {
 			element
 		}
+	}
+
+	/// What takes the focus to `spot` when it has the first problem. It belongs on
+	/// what has the name: around that, typing does nothing.
+	fn focus_at(self, spot: Spot) -> Option<FocusRequest> {
+		self.is_first(spot).then_some(self.focus)
+	}
+
+	fn is_first(self, spot: Spot) -> bool {
+		self.shown.get().first == Some(spot)
 	}
 }
 
@@ -498,6 +526,7 @@ pub(super) mod tests {
 		ActionTemplateItem, DraftInput, DraftRecurrence, DraftStatus, VerilyAppRow,
 	};
 	use crate::ops::{GetDraft, ListMyApps, ListTemplates, PublishAction, SaveAction};
+	use crate::partner_test::{button, tester};
 	use crate::state::query_scope;
 	use crate::test_runtime::set_clock;
 
@@ -604,6 +633,51 @@ pub(super) mod tests {
 		}
 	}
 
+	/// Around it, typing would do nothing, and a screen reader wouldn't say which
+	/// field it is.
+	#[test]
+	fn the_focus_goes_to_the_field_that_has_the_name() {
+		for (spot, role, kind) in [
+			(Spot::Capacity, Role::TextBox, NativeKind::TextInput),
+			(Spot::Description, Role::TextBox, NativeKind::TextArea),
+			(Spot::Proofs, Role::Group, NativeKind::View),
+		] {
+			let mut ui = tester(move || {
+				let problems = Problems::new("editor");
+				let field = match kind {
+					NativeKind::TextInput => problems.field(spot, "", false, |_| {}),
+					NativeKind::TextArea => problems.text_area(spot, String::new(), |_| {}),
+					_ => {
+						let choices = View().role(Role::Group).child(chrome::Muted("Photo"));
+						problems.choices(spot, choices.aria_label(spot.label(&use_l10n())))
+					}
+				};
+				let refuse = move || {
+					problems.refuse(vec![Problem::new(spot, Issue::Empty)]);
+					assert!(problems.focus());
+				};
+				View()
+					.child(chrome::Quiet("Publish", refuse, false, 1))
+					.child(field)
+			});
+			ui.tap(&button("Publish")).unwrap();
+			let label = spot.label(&L10n::new(&[]));
+			let named = ui.find(&Finder::aria_role(role, label)).unwrap();
+			assert_eq!(named.kind, kind);
+			assert!(named.props.focus_request.is_some(), "{label}");
+			assert_eq!(named.props.aria().description.as_deref(), Some(EMPTY));
+
+			let page = ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			let mut asked = 0;
+			while let Some(id) = left.pop() {
+				asked += usize::from(page.props(id).focus_request.is_some());
+				left.extend(page.children(id));
+			}
+			assert_eq!(asked, 1, "{label}");
+		}
+	}
+
 	/// The line by the buttons, as a screen reader announces it.
 	fn summary(screen: &Screen) -> Option<String> {
 		screen
@@ -614,7 +688,7 @@ pub(super) mod tests {
 			.map(|line| line.split('"').nth(1).unwrap().to_owned())
 			.next()
 			.inspect(|text| {
-				let save = screen.ui.find(&crate::partner_test::button(SAVE)).unwrap();
+				let save = screen.ui.find(&button(SAVE)).unwrap();
 				let line = screen.ui.find(&Finder::text(text.as_str())).unwrap().frame;
 				assert!(line.y < save.frame.y && line.y > save.frame.y - 120.0);
 			})
@@ -747,7 +821,7 @@ pub(super) mod tests {
 				draft.schedule.as_mut().unwrap().recurrence = recurrence;
 				let mut screen = Screen::editing(draft);
 				assert_eq!(summary(&screen), None, "{when}");
-				let fund = crate::partner_test::button(l10n.hub_fund());
+				let fund = button(l10n.hub_fund());
 				let fund = screen.ui.find(&fund).unwrap();
 				assert_eq!(fund.props.enabled.unwrap_or(true), funds, "{when}");
 
@@ -804,7 +878,7 @@ pub(super) mod tests {
 
 	/// Whether the button that funds the reward can be pressed.
 	fn can_fund(screen: &Screen) -> bool {
-		let fund = crate::partner_test::button(L10n::new(&[]).hub_fund());
+		let fund = button(L10n::new(&[]).hub_fund());
 		let fund = screen.ui.find(&fund).unwrap();
 		fund.props.enabled.unwrap_or(true)
 	}
@@ -1194,6 +1268,38 @@ pub(super) mod tests {
 			screen.ui.pump();
 			assert_eq!(summary(&screen), None, "{code}");
 		}
+	}
+
+	/// The last App can go while the form is open. The way to register one takes the
+	/// place of the choices then, and their name.
+	#[test]
+	fn a_refused_app_is_pointed_out_without_any_app_to_choose() {
+		let mut draft = action(DraftStatus::Draft);
+		draft.proofs = vec![ProofKind::App];
+		draft.proof_rules = vec![crate::model::ProofRule::new(
+			ProofKind::App,
+			"Proof",
+			"Come along.",
+		)];
+		let mut screen = Screen::editing(draft);
+		screen.owner.with(|| {
+			let mut off = river_club();
+			off.active = false;
+			use_query_client().set_query_data(
+				&query_scope::<ListMyApps>(),
+				ListMyApps {}.into(),
+				vec![off],
+			);
+		});
+		refuse(&mut screen, "appUnavailable", None);
+		screen.owner.with(|| Problems::new("editor.river").focus());
+		screen.ui.pump();
+		let group = Finder::aria_role(Role::Group, "Your App");
+		let group = screen.ui.find(&group).unwrap();
+		assert!(group.props.focus_request.is_some());
+		let says = group.props.aria().description.clone();
+		assert_eq!(says.as_deref(), Some("Choose the App that confirms this."));
+		assert_eq!(screen.buttons(&["Manage Apps"]), [1]);
 	}
 
 	#[test]

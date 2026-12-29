@@ -385,11 +385,8 @@ async fn a_creator_can_ask_what_rewards_are_like_before_writing_one() {
 	let mut real = planted_rewards();
 	real.cluster = RewardCluster::Mainnet;
 
-	// A draft from when rewards worked, which each server below has too.
 	let before = world().await;
-	let ada = before.person("ada@example.com").await;
-	let draft = save_draft(rewarded_draft("Find the oak"));
-	let draft = before.call(&ada.identity, draft).await.unwrap();
+	let author = before.person("ada@example.com").await;
 	for (rewards, support, answer) in [
 		(Rewards::closed().unwrap(), RewardSupport::Off, "off"),
 		(
@@ -416,7 +413,14 @@ async fn a_creator_can_ask_what_rewards_are_like_before_writing_one() {
 		assert_eq!(serde_json::to_value(said).unwrap(), answer);
 		assert_unauthorized(world.call(&world.anonymous(), GetRewardSupport {}).await);
 
-		// What it says is what somebody who funds a reward here finds.
+		// What it says is what somebody finds who funds a reward here. A server
+		// without them saves none, so there it's from when rewards worked.
+		let (server, author) = match support {
+			RewardSupport::Off => (&before, &author),
+			_ => (&world, &ada),
+		};
+		let draft = save_draft(rewarded_draft("Find the oak"));
+		let draft = server.call(&author.identity, draft).await.unwrap();
 		let fund = PrepareRewardFunding {
 			action_id: draft.id.clone(),
 			creator_wallet: Address::from_bytes(WALLET).to_string(),
@@ -426,7 +430,7 @@ async fn a_creator_can_ask_what_rewards_are_like_before_writing_one() {
 			(RewardSupport::Off, Err(leptoskit_rpc::Error::Retry(code))) => {
 				assert_eq!(code, "rewardsUnavailable");
 			}
-			(RewardSupport::TestMoney, Ok(_)) | (RewardSupport::RealMoney, _) => {}
+			(RewardSupport::TestMoney | RewardSupport::RealMoney, Ok(_)) => {}
 			(_, other) => panic!("{support:?}: {other:?}"),
 		}
 	}

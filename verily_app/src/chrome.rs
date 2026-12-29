@@ -5,13 +5,17 @@
 //! washes behind the colour roles, ink for the one filled button,
 //! and vermilion only on a verified tick or stamp.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use leptoskit::component;
+use leptoskit::native::EventOutcome;
+use leptoskit::native::KeyPress;
 use leptoskit::native::Live;
 use leptoskit::native::Role as AccessibilityRole;
 use leptoskit::prelude::Children;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
@@ -25,6 +29,7 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::sleep;
 use leptoskit::reactive::Executor;
+use leptoskit_skribble::WiredRadio;
 use verily_ink::sketches;
 
 use crate::l10n::use_l10n;
@@ -330,6 +335,74 @@ pub fn Choice(
 	button(label.into(), on_press, false, selected).aria_pressed(selected)
 }
 
+/// One choice of several, as radio buttons named `label` together. Tab stops
+/// once, at the chosen one, or at the first while none is. The arrow keys, Home
+/// and End choose another and take the focus there, as a browser's own do.
+#[component]
+pub(crate) fn Radios(
+	label: impl Into<String>,
+	options: Vec<String>,
+	chosen: Option<usize>,
+	on_choose: impl Fn(usize) + Send + Sync + 'static,
+	seed: i64,
+	#[prop(default = "")] class: &'static str,
+) -> Element {
+	let focus = FocusRequest::new();
+	let count = options.len();
+	let stop = chosen.unwrap_or_default();
+	let on_choose = Arc::new(on_choose);
+	let choose = Arc::clone(&on_choose);
+	View()
+		.role(AccessibilityRole::RadioGroup)
+		.aria_label(label)
+		.on_key(move |key| {
+			let Some(next) = option_at(key, stop, count) else {
+				return EventOutcome::Unhandled;
+			};
+			choose(next);
+			focus.request();
+			EventOutcome::Handled
+		})
+		.children(
+			options
+				.into_iter()
+				.enumerate()
+				.zip(seed..)
+				.map(|((index, label), seed)| {
+					let on_choose = Arc::clone(&on_choose);
+					let radio = WiredRadio::builder()
+						.theme(theme::PEN)
+						.class(class)
+						.label(label)
+						.selected(chosen == Some(index))
+						.seed(seed)
+						.on_select(move || on_choose(index))
+						.build();
+					if index == stop {
+						radio.tab_index(0).focus_on(focus)
+					} else {
+						radio.tab_index(-1)
+					}
+				}),
+		)
+}
+
+/// The option that `key` leads to from the one `at` the Tab stop, round and
+/// round. A key held with another is the browser's, such as the one to go back.
+fn option_at(key: &KeyPress, at: usize, count: usize) -> Option<usize> {
+	let last = count.checked_sub(1)?;
+	if key.ctrl || key.alt || key.shift || key.meta {
+		return None;
+	}
+	match key.key.as_str() {
+		"ArrowRight" | "ArrowDown" => Some((at + 1) % count),
+		"ArrowLeft" | "ArrowUp" => Some((at + last) % count),
+		"Home" => Some(0),
+		"End" => Some(last),
+		_ => None,
+	}
+}
+
 fn button(
 	label: String,
 	on_press: impl Fn() + Send + Sync + 'static,
@@ -368,17 +441,22 @@ pub fn Field(
 	#[prop(optional)] disabled: bool,
 	#[prop(default = 1)] seed: i64,
 	#[prop(optional_no_strip)] error: Option<FieldError>,
+	#[prop(optional_no_strip)] focus: Option<FocusRequest>,
 ) -> Element {
 	let _ = seed;
+	let input = TextInput()
+		.class(format!("{} {}", theme::INPUT, theme::ink()))
+		.value(value)
+		.placeholder(placeholder.unwrap_or_default())
+		.enabled(!disabled)
+		.on_change(on_change);
 	framed(
 		label.into(),
 		View().class(if disabled { "opacity-70" } else { "" }),
-		TextInput()
-			.class(format!("{} {}", theme::INPUT, theme::ink()))
-			.value(value)
-			.placeholder(placeholder.unwrap_or_default())
-			.enabled(!disabled)
-			.on_change(on_change),
+		match focus {
+			Some(focus) => input.focus_on(focus),
+			None => input,
+		},
 		error,
 	)
 }
@@ -528,10 +606,11 @@ pub fn seed_for(id: &str) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-	use std::sync::Arc;
+pub(crate) mod tests {
 	use std::sync::Mutex;
 
+	use leptoskit::native::Tristate;
+	use leptoskit::prelude::remember;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -542,6 +621,28 @@ mod tests {
 	use crate::test_runtime::advance;
 	use crate::test_runtime::set_clock;
 	use crate::test_runtime::settle;
+
+	/// Presses `key` on the radio button `name`.
+	pub(crate) fn press_key(ui: &mut WidgetTester, name: &str, key: KeyPress) {
+		let radio = Finder::aria_role(AccessibilityRole::Radio, name);
+		ui.press_key(&radio, key).unwrap();
+		ui.pump();
+	}
+
+	/// Which of the radio buttons `names` Tab stops at, and which is chosen. Tab
+	/// passes the others only when they say so.
+	pub(crate) fn radios(ui: &WidgetTester, names: &[String]) -> (Vec<usize>, Option<usize>) {
+		let all = names.iter().map(|name| {
+			let radio = Finder::aria_role(AccessibilityRole::Radio, name.as_str());
+			ui.find(&radio).unwrap().props.aria().clone()
+		});
+		let all: Vec<_> = all.collect();
+		let stops = (0..all.len()).filter(|&index| all[index].tab_index != Some(-1));
+		let chosen = all
+			.iter()
+			.position(|aria| aria.checked == Some(Tristate::True));
+		(stops.collect(), chosen)
+	}
 
 	const COPIED: &str = "Copied";
 	const FAILED: &str = "That didn't copy. Select the text instead.";
@@ -597,6 +698,46 @@ mod tests {
 			let (rule, _) = rule.split_once('}').unwrap();
 			assert!(rule.contains("\tclip-path: none;\n"), "{start}{rule}");
 		}
+	}
+
+	/// The focus goes along, or the next key would start from the last one again.
+	#[test]
+	fn radio_buttons_are_one_tab_stop_and_the_keys_choose_among_them() {
+		let mut ui = tester(|| {
+			let chosen = remember(|| Some(1));
+			Radios::builder()
+				.label("Radius")
+				.options(vec!["10 m".into(), "25 m".into(), "50 m".into()])
+				.chosen(chosen.get())
+				.on_choose(move |index| chosen.set(Some(index)))
+				.seed(1)
+				.build()
+		});
+		let names = ["10 m", "25 m", "50 m"].map(str::to_owned);
+		assert_eq!(radios(&ui, &names), (vec![1], Some(1)));
+		let mut at = 1;
+		let mut asked = None;
+		for (key, next) in [
+			("ArrowRight", 2),
+			("ArrowDown", 0),
+			("ArrowLeft", 2),
+			("ArrowUp", 1),
+			("Home", 0),
+			("End", 2),
+		] {
+			press_key(&mut ui, &names[at], KeyPress::new(key));
+			assert_eq!(radios(&ui, &names), (vec![next], Some(next)), "{key}");
+			let radio = Finder::aria_role(AccessibilityRole::Radio, names[next].as_str());
+			let focus = ui.find(&radio).unwrap().props.focus_request;
+			assert!(focus > asked, "{key}");
+			(at, asked) = (next, focus);
+		}
+		// The browser's own: on a Mac the first goes back a page.
+		let radio = Finder::aria_role(AccessibilityRole::Radio, names[at].as_str());
+		for key in [KeyPress::new("ArrowLeft").meta(), KeyPress::new("Tab")] {
+			assert!(ui.press_key(&radio, key).is_err());
+		}
+		assert_eq!(radios(&ui, &names), (vec![2], Some(2)));
 	}
 
 	#[test]

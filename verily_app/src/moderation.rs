@@ -75,7 +75,7 @@ impl Decided {
 			outcome: remember(&key, || None),
 			writing: remember(&format!("{key}.writing"), || false),
 			// A card asks for these, and a browser builds it after the page.
-			focus: remember(&format!("{key}.focus"), FocusRequest::new).get(),
+			focus: remember(&format!("{key}.focus"), || FocusRequest::new()).get(),
 			reveal: remember(&format!("{key}.reveal"), Reveal::new).get(),
 		}
 	}

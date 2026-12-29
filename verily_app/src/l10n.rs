@@ -2863,9 +2863,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `People link {appName} and press “Start” in Verily first. {appName}'s server can only confirm what they do after that.`
 	fn editor_app_mode_push_body(&self, app_name: &str) -> String;
-	/// Shown when the creator has no active Apps.
+	/// Shown when the creator has no active Apps. hubAppsOpen is under it.
 	///
-	/// `You have no active Apps yet. Create one under Apps first.`
+	/// `You have no active Apps yet. Create one first.`
 	fn editor_app_none(&self) -> &'static str;
 	/// Label of the App picker for App-confirmed proof.
 	///
@@ -9270,7 +9270,7 @@ impl Messages for En {
 		)
 	}
 	fn editor_app_none(&self) -> &'static str {
-		"You have no active Apps yet. Create one under Apps first."
+		"You have no active Apps yet. Create one first."
 	}
 	fn editor_app_picker_label(&self) -> &'static str {
 		"Your App"

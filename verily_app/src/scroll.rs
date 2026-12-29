@@ -1,9 +1,12 @@
-//! Where each page is scrolled to.
+//! Where each page is scrolled to, and whether it takes the keyboard's focus.
 //!
 //! A rebuild matches views by their position, and every page scrolls inside
 //! a view in the same position. A page that took over the last page's view
 //! would open wherever that one was left, with its heading out of sight. So
 //! each page that opens starts with a view of its own.
+//!
+//! The button that opened it is gone by then, and the focus with it. So the
+//! page's heading takes it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,11 +14,13 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
+use leptoskit::native::Arrival;
 use leptoskit::native::EventOutcome;
 use leptoskit::native::NativeEvent;
 use leptoskit::native::NativeEventSlot;
 use leptoskit::native::ScrollOffset;
 use leptoskit::prelude::Element;
+use leptoskit::reactive::provide_context;
 use leptoskit::reactive::use_context;
 use leptoskit_router::Routable as _;
 
@@ -45,20 +50,38 @@ struct Seen {
 	/// How far down the page opened, if it is a tab. It stays the same while
 	/// the page is on screen, or a rebuild would pull the page back to it.
 	opened_at: Option<f32>,
+	/// How somebody came to the page, for its heading.
+	arrival: Arrival,
 	tabs: HashMap<String, f32>,
 }
 
 impl Places {
-	/// Notes that `route` is on screen. A tab opens where it was left, and
-	/// any other page at its top.
+	/// Notes that `route` is on screen, and tells its heading. A tab opens where
+	/// it was left, and any other page at its top.
 	pub(crate) fn show(&self, route: &Route) {
+		self.open(route);
+		// In the phone apps the router tells it something else after this. In a
+		// browser it leaves it to the page.
+		provide_context(self.seen().arrival);
+	}
+
+	fn open(&self, route: &Route) {
 		let path = path(route);
 		let mut seen = self.seen();
 		if seen.path == path {
 			return;
 		}
 		let tab = matches!(route, Route::Do | Route::Create | Route::Me);
+		// Whoever goes from tab to tab stays on the bar. The browser would scroll to
+		// the heading, so a tab that was left further down does without.
+		let switches = tab && seen.opened_at.is_some();
 		seen.opened_at = tab.then(|| seen.tabs.get(&path).copied().unwrap_or_default());
+		let is_lower = seen.opened_at.is_some_and(|offset| offset > 0.0);
+		seen.arrival = if seen.page == 0 || switches || is_lower {
+			Arrival::default()
+		} else {
+			Arrival::now()
+		};
 		seen.path = path;
 		seen.page += 1;
 	}
@@ -222,6 +245,41 @@ mod tests {
 			tester.pump();
 			assert_eq!(page(&tester).1, Some(500.0));
 		});
+	}
+
+	/// Whether the heading of the page at `route` takes the focus, and which
+	/// request that is.
+	fn heading(places: &Places, route: &Route) -> Option<u64> {
+		Owner::new().with(|| {
+			places.show(route);
+			let heading = crate::chrome::Heading("Post an action", None);
+			heading.children[0].props.focus_request
+		})
+	}
+
+	#[test]
+	fn the_heading_of_a_page_takes_the_focus_once_when_it_opens() {
+		let places = Places::default();
+		assert_eq!(heading(&places, &Route::Create), None, "the app opens");
+		let new = heading(&places, &Route::NewAction);
+		assert!(new.is_some());
+		assert_eq!(heading(&places, &Route::NewAction), new, "a rebuild");
+		// Its first save gives it another address, and somebody is still on it.
+		let saved: Route = crate::EditAction {
+			action: "river".into(),
+		}
+		.into();
+		places.seen().path = path(&saved);
+		assert_eq!(heading(&places, &saved), new);
+		assert!(heading(&places, &Route::Apps) > new);
+
+		// Back to a tab. From there to another, the focus stays on the bar.
+		assert!(heading(&places, &Route::Create).is_some());
+		assert_eq!(heading(&places, &Route::Do), None);
+		// It would scroll the page away from where it was left.
+		places.leave("/do", 420.0);
+		assert!(heading(&places, &Route::Apps).is_some());
+		assert_eq!(heading(&places, &Route::Do), None);
 	}
 
 	#[test]
