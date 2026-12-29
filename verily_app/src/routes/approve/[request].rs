@@ -36,6 +36,7 @@ use verily_ink::sketches;
 use crate::agent_change;
 use crate::chrome;
 use crate::handoff::PHONE;
+use crate::handoff::in_a_phones_browser;
 use crate::handoff::open_app;
 use crate::handoff::scan;
 use crate::host::ApprovalFault;
@@ -99,7 +100,7 @@ pub fn Page(route: &Approve, navigation: &Navigation) -> Element {
 	} else if account.data().flatten().is_some() {
 		load(query_scope::<GetAgentRequest>(), route, navigation)
 	} else {
-		signed_out(route)
+		signed_out(route, navigation)
 	};
 	let back = navigation.clone();
 	chrome::Page(
@@ -134,12 +135,12 @@ fn unavailable() -> Element {
 }
 
 /// A phone's camera opens the code in the browser, which is rarely signed in.
-/// Offer the app first, and tell a stranger nothing about the request.
-fn signed_out(route: &Approve) -> Element {
+/// Offer the app there first, and tell a stranger nothing about the request.
+fn signed_out(route: &Approve, navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
 	let here = remember("approve.sign_in", || false);
-	if PHONE || here.get() {
-		return crate::sign_in::SignIn();
+	if !in_a_phones_browser() || here.get() {
+		return crate::sign_in::on_page(navigation);
 	}
 	chrome::Card(
 		927,
@@ -717,7 +718,7 @@ fn elsewhere(visit: Visit, item: &AgentRequestView, origin: Option<&str>) -> Ele
 				.with(chrome::Title(l10n.approve_scan_title()))
 				.with(chrome::Body(l10n.approve_scan_body()))
 				// A phone can't scan its own screen, so it gets a way across first.
-				.with(View().class("sm:hidden").child(open_app(route.app_link())))
+				.with(in_a_phones_browser().then(|| open_app(route.app_link())))
 				.with(scan(address, l10n.approve_code())),
 		))
 		.children(problem(step))
@@ -856,6 +857,9 @@ mod tests {
 	use leptoskit_testing::Finder;
 
 	use super::*;
+	use crate::handoff;
+	use crate::handoff::Device;
+	use crate::handoff::Phone;
 	use crate::partner_test::button;
 	use crate::partner_test::tester_with_height;
 
@@ -935,14 +939,55 @@ mod tests {
 		assert!(ui.tree().contains("Declining…"));
 	}
 
+	/// A phone's browser is held either way, and a computer has no app to open.
+	#[test]
+	fn only_a_phones_browser_leads_to_the_app() {
+		let leads = |phone: Option<Phone>| {
+			let _browser = match phone {
+				Some(phone) => handoff::on_phone(phone, Device::Browser),
+				None => handoff::on(Device::Browser),
+			};
+			let mut ui = tester(|| {
+				let origin = Some("https://app.example.com");
+				elsewhere(Visit::current(&route()), &waiting(), origin)
+			});
+			[390.0, 844.0, 1200.0].map(|width| {
+				ui.resize(width, 4000.0).unwrap();
+				ui.pump();
+				ui.find(&button("Open the Verily app")).is_ok()
+			})
+		};
+		assert_eq!(leads(Some(Phone::Android)), [true; 3]);
+		assert_eq!(leads(Some(Phone::Iphone)), [true; 3]);
+		assert_eq!(leads(None), [false; 3]);
+	}
+
 	#[test]
 	fn a_signed_out_visitor_learns_nothing_about_the_request() {
-		let nav = Navigation::new(route());
-		let ui = tester(move || Page(&route(), &nav));
-		let tree = ui.tree();
-		assert!(!tree.contains("Claude") && !tree.contains("litter"));
-		assert_eq!(ui.find(&button("Open the Verily app")).is_ok(), !PHONE);
 		assert_eq!(route().app_link(), format!("verily://approve/{ID}"));
+		for on_a_phone in [true, false] {
+			let _browser = if on_a_phone {
+				handoff::on_phone(Phone::Android, Device::Browser)
+			} else {
+				handoff::on(Device::Browser)
+			};
+			let nav = Navigation::new(route());
+			let mut ui = tester(move || Page(&route(), &nav));
+			let tree = ui.tree();
+			assert!(!tree.contains("Claude") && !tree.contains("litter"));
+			assert_eq!(ui.find(&button("Open the Verily app")).is_ok(), on_a_phone);
+			// There's no app to open on a computer, so it starts with the form.
+			let form =
+				|ui: &leptoskit_testing::WidgetTester| ui.find(&button("Email me a code")).is_ok();
+			let title = Finder::text("Sign in to answer this request");
+			assert_eq!(form(&ui), !on_a_phone);
+			assert_eq!(ui.find(&title).is_ok(), !on_a_phone);
+			if on_a_phone {
+				ui.tap(&button("Sign in here instead")).unwrap();
+				ui.pump();
+				assert!(form(&ui));
+			}
+		}
 	}
 
 	#[test]

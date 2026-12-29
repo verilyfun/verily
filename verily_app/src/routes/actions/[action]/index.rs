@@ -769,6 +769,7 @@ mod tests {
 	use std::time::Duration;
 
 	use crate::handoff::Device;
+	use crate::handoff::Phone;
 	use crate::model::AppealStatus;
 	use crate::model::AttemptRow;
 	use crate::model::ModerationCaseRow;
@@ -2902,7 +2903,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_leads_to_the_app_and_makes_no_attempt() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		for kind in [
 			ProofKind::Photo,
 			ProofKind::Video,
@@ -2926,7 +2927,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_still_starts_what_the_creators_app_confirms() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		let (mut ui, navigation, sent) = counted(proven_by(&[ProofKind::App]));
 		assert!(!leads_to_the_app(&ui));
 		assert!(enabled(&ui));
@@ -2939,7 +2940,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_leads_an_unfinished_attempt_to_where_it_can_go_on() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		let unfinished = |mut item: ActionDetail| {
 			item.mine = Some(mine(AttemptStatus::CollectingEvidence));
 			item
@@ -2969,7 +2970,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_shows_how_a_finished_attempt_went_and_no_way_to_the_app() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		for (status, words) in [
 			(AttemptStatus::Verifying, "Checking your proof"),
 			(AttemptStatus::PendingReview, "With a reviewer"),
@@ -2996,7 +2997,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_gives_the_reason_and_no_way_to_what_nobody_can_do() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		for (availability, reason) in [
 			(
 				ActionAvailability::NotYetOpen,
@@ -3031,7 +3032,7 @@ mod tests {
 
 	#[test]
 	fn a_browser_leads_to_the_app_once_the_action_opens() {
-		let _browser = handoff::on(Device::Browser);
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
 		let mut page = Dated::open("2026-12-24T08:59:40Z", 0);
 		assert!(!leads_to_the_app(&page.ui));
 		page.pass(20);

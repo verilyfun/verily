@@ -129,6 +129,12 @@ fn phone_of(user_agent: &str) -> Option<Phone> {
 	}
 }
 
+/// Whether this is a phone's own browser. The app is on that phone too, and it
+/// can't scan its own screen, so it gets a button wherever a computer gets a code.
+pub(crate) fn in_a_phones_browser() -> bool {
+	device() == Device::Browser && phone().is_some()
+}
+
 /// What takes the place of Start where the proof can't be captured. An App
 /// confirms from anywhere, so its actions keep Start.
 pub(crate) fn instead_of_start(item: &ActionDetail) -> Option<Element> {
@@ -200,27 +206,20 @@ pub(crate) fn LiveProof(route: Route) -> Element {
 	live_proof(&route, page_origin().as_deref())
 }
 
-/// A phone can't scan its own screen, so a narrow page has a button instead of
-/// the code. No app on a computer can open the one on the phone.
 fn live_proof(route: &Route, origin: Option<&str>) -> Element {
 	let l10n = use_l10n();
-	let words = || chrome::Body(l10n.live_proof_in_app());
-	let button = (device() == Device::Browser).then(|| {
-		View()
+	let words = chrome::Body(l10n.live_proof_in_app());
+	if in_a_phones_browser() {
+		return View()
 			.class("w-full gap-2")
-			.child(words())
-			.child(open_app(app_link(route)))
-	});
+			.child(words)
+			.child(open_app(app_link(route)));
+	}
 	let page = route.href();
 	let address = origin.map(|origin| format!("{origin}{page}"));
-	let code = scan(address, l10n.live_proof_code())
-		.map(|code| chrome::Card(941, Fragment::new().with(words()).with(code)));
-	match (button, code) {
-		(Some(button), Some(code)) => View()
-			.class("w-full")
-			.child(button.class("sm:hidden"))
-			.child(code.class("max-sm:hidden")),
-		(button, code) => button.or(code).unwrap_or_else(words),
+	match scan(address, l10n.live_proof_code()) {
+		Some(code) => chrome::Card(941, Fragment::new().with(words).with(code)),
+		None => words,
 	}
 }
 
@@ -266,9 +265,9 @@ pub(crate) fn open_app(link: String) -> Element {
 /// quieter than the form.
 pub(crate) fn offer_app(route: &Route) -> Option<Element> {
 	let l10n = use_l10n();
-	(device() == Device::Browser).then(|| {
+	in_a_phones_browser().then(|| {
 		View()
-			.class("w-full gap-2 sm:hidden")
+			.class("w-full gap-2")
 			.child(chrome::Muted(l10n.sign_in_have_app()))
 			.child(chrome::Quiet(
 				l10n.approve_open_app(),
@@ -389,15 +388,21 @@ mod tests {
 
 	#[test]
 	fn a_phones_browser_gets_a_button_and_a_computers_a_code() {
-		let _browser = on(Device::Browser);
-		let mut ui = tester(|| live_proof(&action(), Some("https://app.example.com")));
-		for (width, on_a_phone) in [(320.0, true), (390.0, true), (1200.0, false)] {
-			ui.resize(width, 900.0).unwrap();
-			ui.pump();
-			let way = ui.find(&button("Open the Verily app"));
-			assert_eq!(way.is_ok(), on_a_phone, "{width}");
-			let code = ui.find(&leptoskit_testing::Finder::label(CODE));
-			assert_eq!(code.is_ok(), !on_a_phone, "{width}");
+		for phone in [Some(Phone::Android), Some(Phone::Iphone), None] {
+			let _browser = match phone {
+				Some(phone) => on_phone(phone, Device::Browser),
+				None => on(Device::Browser),
+			};
+			let mut ui = tester(|| live_proof(&action(), Some("https://app.example.com")));
+			// A phone can be held sideways, and a window on a computer can be narrow.
+			for width in [320.0, 390.0, 844.0, 1200.0] {
+				ui.resize(width, 900.0).unwrap();
+				ui.pump();
+				let way = ui.find(&button("Open the Verily app"));
+				assert_eq!(way.is_ok(), phone.is_some(), "{phone:?}, {width}");
+				let code = ui.find(&leptoskit_testing::Finder::label(CODE));
+				assert_eq!(code.is_ok(), phone.is_none(), "{phone:?}, {width}");
+			}
 		}
 	}
 

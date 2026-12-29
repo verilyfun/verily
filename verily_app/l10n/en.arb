@@ -7020,7 +7020,7 @@
   },
   "signInTitleAnswerRequest": "Sign in to answer this request",
   "@signInTitleAnswerRequest": {
-    "description": "Sign-in title when another app opened a verification request."
+    "description": "Sign-in title when another app opened a verification request, or when a change that an agent prepared waits to be confirmed."
   },
   "signInTitleLinkApp": "Sign in to link this app",
   "@signInTitleLinkApp": {
