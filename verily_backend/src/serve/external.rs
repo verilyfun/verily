@@ -409,6 +409,9 @@ pub async fn request_app_verification(
 			"pending" => {
 				// A replacement link cannot inherit the original request.
 				"failed".clone_into(&mut row.status);
+				if crate::jobs::never_asked(&row) {
+					row.failure = Some("withheld".to_owned());
+				}
 				row.save(cx.tx()).await?;
 			}
 			"failed" => {}

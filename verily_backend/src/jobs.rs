@@ -1333,14 +1333,17 @@ impl Heard {
 
 	/// Keeps it on the check, for the App's page, as call number `calls`. That's
 	/// for a call without a verdict. [`finish_pull`] keeps a verdict.
+	///
+	/// A check can be given up while a call is on its way. Then this is still what
+	/// came of the last one.
 	async fn record(
 		&self,
-		db: &Db,
+		db: &impl Connection,
 		check_id: Id<VerilyAppPullCheckRow>,
 		calls: i64,
 	) -> Result<(), DbError> {
 		VerilyAppPullCheckRow::update()
-			.filter(|r| r.id.eq(check_id) & r.status.eq("pending") & r.attempts.eq(0))
+			.filter(|r| r.id.eq(check_id) & r.attempts.eq(0))
 			.set(|r| r.calls, calls)
 			.set(|r| r.last_status_code, self.code.map(i64::from))
 			.set(|r| r.failure, self.failure.map(str::to_owned))
@@ -1438,6 +1441,12 @@ pub async fn ask_app<K: Send + Sync>(
 	finish_pull(db, backend, &row, calls, response).await
 }
 
+/// Whether nothing came of a call about this check, good or bad. One that ends
+/// like that is `withheld`, as the App has nothing to fix.
+pub(crate) fn never_asked(row: &VerilyAppPullCheckRow) -> bool {
+	row.attempts == 0 && row.failure.is_none() && row.last_status_code.is_none()
+}
+
 /// A positive call count on a still-pending row means the app acknowledged
 /// the request. The RPC job owns transport retry counts until that point.
 async fn finish_pull(
@@ -1508,18 +1517,21 @@ async fn finish_pull(
 			.set(|r| r.last_status_code, Some(200_i64))
 			.set(|r| r.failure, withheld().filter(|_| answer.is_none()))
 			.set(|r| r.answer, answer.map(str::to_owned))
-	} else if status == "failed"
-		&& !called
-		&& row.attempts == 0
-		&& row.failure.is_none()
-		&& row.last_status_code.is_none()
-	{
-		// Given up without a call that went wrong, so the App has nothing to fix.
+	} else if !called && never_asked(row) {
 		update.set(|r| r.failure, withheld())
 	} else {
 		update
 	};
 	let changed = update.run(&tx).await?;
+	if changed == 0 && verdict.is_some() {
+		// It was given up while the App was answering, so the answer didn't count.
+		let heard = Heard {
+			code: Some(200),
+			failure: Some("withheld"),
+			verdict: None,
+		};
+		heard.record(&tx, row.id, calls).await?;
+	}
 	if changed == 1
 		&& let Some((mut attempt, outcome)) = decision
 	{

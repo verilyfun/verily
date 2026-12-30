@@ -2642,6 +2642,54 @@ async fn an_answer_that_came_after_the_link_was_removed_does_not_count() {
 	);
 }
 
+/// Verily gives a question up by itself while a call is on its way, and the page
+/// still says what came of the last call.
+#[tokio::test]
+async fn a_question_given_up_during_a_call_says_what_came_of_that_call() {
+	let withheld = || Some("withheld".to_owned());
+	for (said, code, failure) in [
+		(ACCEPTED, Some(200), withheld()),
+		(PENDING, Some(200), withheld()),
+		(Ok((503, "")), Some(503), None),
+		(Err("timeout"), None, Some("timeout".to_owned())),
+	] {
+		for calls in [1, 2] {
+			let asked = asked().await;
+			if calls == 2 {
+				asked.call(1, Ok((500, ""))).await.unwrap_err();
+			}
+			let sweep = async || {
+				asked.unlink().await;
+				let (db, backend) = (&asked.world.db, &asked.world.backend);
+				let swept = verily_backend::jobs::run_pull_check_sweep(db, backend).await;
+				assert_eq!(swept.unwrap(), 1);
+			};
+			let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| {
+				sweep().await;
+				said.map(|(code, body)| (code, body.as_bytes().to_vec()))
+			};
+			let _ = verily_backend::jobs::ask_app(
+				&asked.world.db.system("ask the App"),
+				&asked.world.backend,
+				asked.check,
+				None,
+				calls,
+				|_| Ok(()),
+				&post,
+			)
+			.await;
+			let told = (calls, code, failure.clone(), None);
+			assert_eq!(asked.told().await, told, "{said:?}");
+			assert_eq!(asked.shown().await, ("failed".into(), None), "{said:?}");
+			assert_eq!(
+				asked.decided().await,
+				state("failed", 0, "collecting_evidence", &[]),
+				"{said:?}"
+			);
+		}
+	}
+}
+
 /// Verily waits a day, and the App took a little longer.
 #[tokio::test]
 async fn an_answer_that_came_after_the_day_was_over_does_not_count() {
@@ -2705,6 +2753,53 @@ async fn a_question_says_yes_only_once_that_is_decided() {
 		asked.decided().await,
 		state("verified", 3, "verified", &["partner_verified"])
 	);
+}
+
+/// The App's page says of each question what became of it, also when Verily never
+/// got to ask it.
+#[tokio::test]
+async fn a_question_that_ended_before_its_first_call_is_withheld() {
+	let asked = asked().await;
+	asked.a_day_later().await;
+	assert_eq!(asked.told().await, (0, None, Some("withheld".into()), None));
+	assert_eq!(asked.shown().await, ("failed".into(), None));
+	assert_eq!(
+		asked.decided().await,
+		state("rejected", 0, "rejected", &["app_verification_expired"])
+	);
+}
+
+/// Somebody who links again asks again, and the first question can't be asked
+/// for the old link any more.
+#[tokio::test]
+async fn a_question_that_a_new_link_replaced_says_what_became_of_it() {
+	let withheld = || Some("withheld".to_owned());
+	for (said, told) in [
+		(None, (0, None, withheld(), None)),
+		(Some(Ok((500, ""))), (1, Some(500), None, None)),
+		(Some(PENDING), (1, Some(200), None, Some("pending".into()))),
+	] {
+		let asked = asked().await;
+		if let Some(said) = said {
+			let answered = asked.call(1, said).await.is_ok();
+			assert_eq!(answered, said == PENDING);
+		}
+		asked.unlink().await;
+		link(&asked.world, &asked.walker, &asked.app, "member").await;
+		let again = ask(&asked.opened);
+		asked
+			.world
+			.call(&asked.walker.identity, again)
+			.await
+			.unwrap();
+		assert_eq!(asked.row().await.status, "failed");
+		assert_eq!(asked.told().await, told, "{said:?}");
+		// The list has both.
+		let listed = asked.listed().await;
+		let row = listed.iter().find(|row| row.id == asked.check.to_string());
+		assert_eq!(row.unwrap().failure, told.2, "{said:?}");
+		assert_eq!(listed.len(), 2, "{said:?}");
+	}
 }
 
 #[tokio::test]
