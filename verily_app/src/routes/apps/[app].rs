@@ -72,6 +72,7 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
 use crate::routes::link::Link;
+use crate::safety;
 use crate::state::query_scope;
 use crate::state::remember;
 use crate::state::use_rpc_query;
@@ -269,7 +270,7 @@ where
 						.children(current.as_ref().map(|app| {
 							View()
 								.class("flex flex-col gap-2")
-								.child(app_status(app.active))
+								.child(app_status(app))
 								.child(plain_code(app.slug.clone()))
 						}))
 						.child(chrome::Quiet(
@@ -336,6 +337,10 @@ where
 	let actions = actions(app.id.clone());
 	View()
 		.class(theme::STACK)
+		.children(
+			(app.active && app.stopped).then(|| safety::SafetyDecisions(Some(app.id.clone()))),
+		)
+		.children((app.active && app.stopped).then(|| chrome::Body(l10n.apps_stopped_notice())))
 		.child(controls(app, panel, redirect, submit))
 		.child(action_list(app.active, actions))
 		// A revoked App can't send anything.
@@ -1528,6 +1533,8 @@ mod tests {
 
 	use super::*;
 	use crate::model::ActionFilter;
+	use crate::model::ModerationCaseRow;
+	use crate::ops::ListMyModerationCases;
 	use crate::partner_test::{
 		ButtonState, Visit, any_action, button, copied, credential_count, serve_from, tester,
 	};
@@ -1550,6 +1557,7 @@ mod tests {
 			name: "Hiker".into(),
 			slug: "hiker".into(),
 			active,
+			stopped: false,
 			webhook_url: None,
 			webhook_signed: true,
 			signing_secret_state: None,
@@ -3156,7 +3164,7 @@ mod tests {
 			),
 			(
 				"safetyHold",
-				"We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.",
+				"We've stopped this App for safety, so it gets no calls. The top of this page says why.",
 			),
 			(
 				"webhooksUnavailable",
@@ -3269,6 +3277,103 @@ mod tests {
 			app: "first".into(),
 		});
 		Visit::open(route, list_apps)
+	}
+
+	const STOPPED: &str = "Stopped for safety";
+	const DECISION: &str = "We put this on hold for safety.";
+	const WHAT_STOPS: &str = "Its keys don't work, it gets no webhook calls, and nobody can start an action that it confirms.";
+
+	fn moderation_key() -> Args<ListMyModerationCases> {
+		ListMyModerationCases {
+			about: Some("first".into()),
+		}
+		.into()
+	}
+
+	/// The list, and the decision that stops its App.
+	fn list_stopped(client: &QueryClient) {
+		list_apps(client);
+		client.set_query_data(
+			&query_scope::<ListMyModerationCases>(),
+			moderation_key(),
+			vec![ModerationCaseRow {
+				id: "case".into(),
+				target_kind: "app".into(),
+				target_id: "first".into(),
+				reason: "privacy".into(),
+				status: "held".into(),
+				notes: None,
+				held: true,
+				can_appeal: true,
+				owned: true,
+				title: Some("Hiker".into()),
+			}],
+		);
+	}
+
+	/// The page of an App that is or isn't revoked and stopped.
+	fn stop_page(active: bool, stopped: bool, answers: fn(&QueryClient)) -> Visit {
+		LISTED.set(vec![VerilyAppRow {
+			stopped,
+			..app(active)
+		}]);
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let route = Route::AppDetail(AppDetail {
+			app: "first".into(),
+		});
+		Visit::open(route, answers)
+	}
+
+	#[test]
+	fn a_stopped_app_says_why_at_the_top_and_offers_the_appeal() {
+		let mut page = stop_page(true, true, list_stopped);
+		page.ui.pump();
+		assert_eq!(page.shows(STOPPED), 1);
+		assert_eq!(page.shows("Active"), 0);
+		assert_eq!(page.state("Appeal").len(), 1);
+		// Under the heading, and above everything that the page can change.
+		let lines = lines(&page.ui);
+		let at = |text: &str| {
+			let found = lines.iter().position(|line| line == text);
+			found.unwrap_or_else(|| panic!("{text:?} isn't in {lines:?}"))
+		};
+		let order = [
+			STOPPED,
+			"Back to your Apps",
+			DECISION,
+			"Reported for: Privacy",
+			WHAT_STOPS,
+			"Webhook",
+		]
+		.map(at);
+		assert!(order.is_sorted(), "{lines:?}");
+	}
+
+	#[test]
+	fn only_an_active_app_that_is_stopped_asks_why() {
+		for (active, stopped, status) in [
+			(true, false, "Active"),
+			(false, false, "Revoked"),
+			(false, true, "Revoked"),
+		] {
+			let page = stop_page(active, stopped, list_apps);
+			// The status stands between the App's name and its ID.
+			assert_eq!(between(&page.ui, "Hiker", "hiker"), [status]);
+			for text in [STOPPED, DECISION, WHAT_STOPS] {
+				assert_eq!(page.shows(text), 0, "{active} {stopped}: {text}");
+			}
+			assert!(page.state("Appeal").is_empty(), "{active} {stopped}");
+			let asked = page
+				.client
+				.get_query_state(&query_scope::<ListMyModerationCases>(), &moderation_key());
+			assert!(asked.is_none(), "{active} {stopped}");
+		}
+		// The same look finds the question of a stopped App.
+		let page = stop_page(true, true, list_apps);
+		let asked = page
+			.client
+			.get_query_state(&query_scope::<ListMyModerationCases>(), &moderation_key());
+		assert!(asked.is_some());
 	}
 
 	#[test]

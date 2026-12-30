@@ -33,6 +33,7 @@ use crate::state::query_scope;
 use crate::state::remember;
 use crate::state::use_visit_query;
 use crate::theme;
+use crate::theme::Role;
 
 /// The most characters the server takes for a name.
 const NAME_LENGTH: usize = 80;
@@ -375,6 +376,7 @@ fn AppCard(navigation: Navigation, row: VerilyAppRow) -> Element {
 	let seed = chrome::seed_for(&row.id);
 	let id = row.id.clone();
 	let label = l10n.apps_manage(&row.name);
+	let status = app_status(&row);
 	chrome::Card(
 		seed,
 		Fragment::new().with(
@@ -384,7 +386,7 @@ fn AppCard(navigation: Navigation, row: VerilyAppRow) -> Element {
 					View()
 						.class("grow shrink basis-40 min-w-0 gap-2")
 						.child(chrome::Title(row.name))
-						.child(app_status(row.active)),
+						.child(status),
 				)
 				// The button aligns itself to the top; this centres it.
 				.child(View().class("min-w-0 max-w-full").child(chrome::Quiet(
@@ -397,14 +399,21 @@ fn AppCard(navigation: Navigation, row: VerilyAppRow) -> Element {
 	)
 }
 
-/// Whether an App still works, as a word. A chip would read as one more
-/// button, and none of the colour roles means revoked.
-pub(super) fn app_status(active: bool) -> Element {
+/// Whether an App still works, in words. A chip would read as one more
+/// button, and none of the colour roles means revoked. An App that is stopped
+/// for safety needs its owner's attention, so that one has a review's chip.
+pub(super) fn app_status(app: &VerilyAppRow) -> Element {
 	let l10n = use_l10n();
-	if active {
-		chrome::Label(l10n.apps_status_active())
-	} else {
+	if !app.active {
 		chrome::Muted(l10n.apps_status_revoked())
+	} else if app.stopped {
+		chrome::Chip(
+			Role::Review,
+			l10n.apps_status_stopped(),
+			chrome::seed_for(&app.id),
+		)
+	} else {
+		chrome::Label(l10n.apps_status_active())
 	}
 }
 
@@ -728,6 +737,7 @@ mod tests {
 						signing_secret_version: None,
 						previous_secret_until_unix: None,
 						active: name == "Hiker",
+						stopped: false,
 						key_prefix: String::new(),
 						keys: Vec::new(),
 						redirect_uris: Vec::new(),
@@ -745,6 +755,39 @@ mod tests {
 				app: "sunrise-run-club".into()
 			})
 		);
+	}
+
+	#[test]
+	fn a_stopped_app_says_so_in_place_of_active_unless_it_is_revoked() {
+		const STOPPED: &str = "Stopped for safety";
+		test_runtime::install();
+		for (active, said) in [(true, STOPPED), (false, "Revoked")] {
+			let mut ui = tester(move || {
+				AppCard(
+					Navigation::new(Route::Apps),
+					VerilyAppRow {
+						id: "hiker".into(),
+						name: "Hiker".into(),
+						slug: "hiker".into(),
+						webhook_url: None,
+						webhook_signed: true,
+						signing_secret_state: None,
+						signing_secret_version: None,
+						previous_secret_until_unix: None,
+						active,
+						stopped: true,
+						key_prefix: String::new(),
+						keys: Vec::new(),
+						redirect_uris: Vec::new(),
+					},
+				)
+			});
+			ui.pump();
+			for status in ["Active", "Revoked", STOPPED] {
+				let shown = ui.find_all(&Finder::text(status)).len();
+				assert_eq!(shown, usize::from(status == said), "{active}: {status}");
+			}
+		}
 	}
 
 	/// This page keeps its own values, apart from the forms for actions.

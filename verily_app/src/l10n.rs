@@ -1859,6 +1859,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Revoked`
 	fn apps_status_revoked(&self) -> &'static str;
+	/// App status: Verily has stopped it for safety, so its keys don't work for now or for good.
+	///
+	/// `Stopped for safety`
+	fn apps_status_stopped(&self) -> &'static str;
+	/// On the page of an App that Verily has stopped for safety, under the decision about it.
+	///
+	/// `Its keys don't work, it gets no webhook calls, and nobody can start an action that it confirms.`
+	fn apps_stopped_notice(&self) -> &'static str;
 	/// Subtitle of the Verily Apps page.
 	///
 	/// `Software that confirms actions for you`
@@ -1867,9 +1875,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It works. Your server answered HTTP {code}.`
 	fn apps_test_delivered(&self, code: i64) -> String;
-	/// An App that is stopped for safety, during a review or for good, can't get a test event. The page behind hubAppealsOpen shows safetyState.
+	/// An App that is stopped for safety, during a review or for good, can't get a test event. The App's page shows safetyState above its settings.
 	///
-	/// `We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.`
+	/// `We've stopped this App for safety, so it gets no calls. The top of this page says why.`
 	fn apps_test_held(&self) -> &'static str;
 	/// No result of a test event after about 30 seconds.
 	///
@@ -8480,6 +8488,12 @@ impl Messages for En {
 	fn apps_status_revoked(&self) -> &'static str {
 		"Revoked"
 	}
+	fn apps_status_stopped(&self) -> &'static str {
+		"Stopped for safety"
+	}
+	fn apps_stopped_notice(&self) -> &'static str {
+		"Its keys don't work, it gets no webhook calls, and nobody can start an action that it confirms."
+	}
 	fn apps_subtitle(&self) -> &'static str {
 		"Software that confirms actions for you"
 	}
@@ -8487,7 +8501,7 @@ impl Messages for En {
 		format!("It works. Your server answered HTTP {code}.")
 	}
 	fn apps_test_held(&self) -> &'static str {
-		"We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create."
+		"We've stopped this App for safety, so it gets no calls. The top of this page says why."
 	}
 	fn apps_test_late(&self) -> &'static str {
 		"This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”."

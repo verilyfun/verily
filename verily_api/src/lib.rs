@@ -1850,6 +1850,9 @@ pub struct VerilyAppRow {
 	#[serde(default)]
 	pub previous_secret_until_unix: Option<i64>,
 	pub active: bool,
+	/// Whether Verily has stopped it for safety. An older server doesn't say.
+	#[serde(default)]
+	pub stopped: bool,
 	pub key_prefix: String,
 	#[serde(default)]
 	pub keys: Vec<VerilyAppKey>,
@@ -2110,6 +2113,7 @@ mod tests {
 		// That server can't send a test, so nothing offers one.
 		assert!(!app.webhook_signed);
 		assert_eq!(app.signing_secret_state, None);
+		assert!(!app.stopped);
 		let call: VerilyAppDeliveryRow = serde_json::from_value(serde_json::json!({
 			"id":"one", "event_type":"attempt.verified", "status":"failed", "attempts":12,
 			"last_status_code":null

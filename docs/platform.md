@@ -78,20 +78,20 @@ message tells a developer what to change. It can be reworded, and never repeats
 what you sent. Some answers have more fields, which are listed with their route.
 These codes mean the same on every route:
 
-| Status | `error`                  | What to do                                                                                                                               |
-| ------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| 401    | `invalid_credentials`    | Send a working key. This one is missing, wrong, or revoked, or its App is revoked, or the App's owner has no working account any more.   |
-| 401    | `invalid_timestamp`      | Send one `Verily-Timestamp` with the current time. Check your server's clock.                                                            |
-| 404    | `unknown_path`           | Check the address. The API has no such path, and none ends in a slash.                                                                   |
-| 405    | `method_not_allowed`     | Use a method from the `Allow` header.                                                                                                    |
-| 408    | `timed_out`              | Send the whole request again. For 30 seconds nothing more of its body arrived.                                                           |
-| 413    | `payload_too_large`      | Send a body of at most 16 KiB.                                                                                                           |
-| 415    | `unsupported_media_type` | Send the body as `Content-Type: application/json`.                                                                                       |
-| 422    | `invalid_json`           | Send one whole JSON object.                                                                                                              |
-| 422    | `invalid_field`          | Correct the field or query parameter that the message names. It says the rule, or lists what the route takes if you sent something else. |
-| 429    | `rate_limited`           | Wait for the number of seconds in `Retry-After`.                                                                                         |
-| 500    | `internal_error`         | Send the same request again later. Verily failed, and logged why.                                                                        |
-| 503    | `unavailable`            | Send the same request again. Verily is busy.                                                                                             |
+| Status | `error`                  | What to do                                                                                                                                                                                                |
+| ------ | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 401    | `invalid_credentials`    | Send a working key. This one is missing, wrong, or revoked, or its App is revoked, or Verily has stopped the App for safety (the App's page says so), or the App's owner has no working account any more. |
+| 401    | `invalid_timestamp`      | Send one `Verily-Timestamp` with the current time. Check your server's clock.                                                                                                                             |
+| 404    | `unknown_path`           | Check the address. The API has no such path, and none ends in a slash.                                                                                                                                    |
+| 405    | `method_not_allowed`     | Use a method from the `Allow` header.                                                                                                                                                                     |
+| 408    | `timed_out`              | Send the whole request again. For 30 seconds nothing more of its body arrived.                                                                                                                            |
+| 413    | `payload_too_large`      | Send a body of at most 16 KiB.                                                                                                                                                                            |
+| 415    | `unsupported_media_type` | Send the body as `Content-Type: application/json`.                                                                                                                                                        |
+| 422    | `invalid_json`           | Send one whole JSON object.                                                                                                                                                                               |
+| 422    | `invalid_field`          | Correct the field or query parameter that the message names. It says the rule, or lists what the route takes if you sent something else.                                                                  |
+| 429    | `rate_limited`           | Wait for the number of seconds in `Retry-After`.                                                                                                                                                          |
+| 500    | `internal_error`         | Send the same request again later. Verily failed, and logged why.                                                                                                                                         |
+| 503    | `unavailable`            | Send the same request again. Verily is busy.                                                                                                                                                              |
 
 Each route's own codes are listed with that route below. Only the search by
 `actionKey` checks query parameters. An App can make 120 requests a minute, over
