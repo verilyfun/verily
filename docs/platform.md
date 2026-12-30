@@ -190,7 +190,10 @@ Content-Type: application/json
 - Codes of these routes: 404 `not_found` for an action that is not this App's;
   409 `action_key_taken`, `revision_conflict`, `not_live`, `revision_completed`,
   or `invalid_state` (publishing an action that Verily has hidden for safety, or
-  posting the key of a published action); 422 `unsafe_text`, `app_unavailable`,
+  posting the key of a published action); 422 `unsafe_text`, `app_unavailable`
+  (this App can't confirm the action as it is: `pull` without a webhook secret or
+  without a webhook address that Verily allows, or an App name with a character
+  that isn't allowed any more),
   `reward_not_funded`, `reward_ended`, `reward_ends_before_opening`,
   `reward_after_closing`, `draft_closed`, `reward_terms_locked` (updating a draft
   whose reward funding has started: if no money was locked, it unlocks by itself
