@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use leptoskit::auth::ErrorResponse;
+use leptoskit::auth::{ErrorResponse, ProviderOutcome};
 use leptoskit::native::reactive::defer_regions_scope;
 use leptoskit::native::{NativeEvent, Role};
 use leptoskit::prelude::Element;
@@ -25,6 +25,7 @@ thread_local! {
 	static ORIGIN: Cell<Option<&'static str>> = const { Cell::new(None) };
 	static COPIED: RefCell<Option<String>> = const { RefCell::new(None) };
 	static WENT_TO: RefCell<Option<String>> = const { RefCell::new(None) };
+	static OUTCOME: RefCell<Option<ProviderOutcome>> = const { RefCell::new(None) };
 }
 
 /// Serves this thread's pages from `origin`. Until then they have no address,
@@ -57,6 +58,17 @@ pub(crate) fn go_to(address: &str) -> Result<(), ErrorResponse> {
 /// Where this thread's page tried to send the person last.
 pub(crate) fn went_to() -> Option<String> {
 	WENT_TO.take()
+}
+
+/// Ends this thread's last sign-in with a provider as `query` says.
+pub(crate) fn provider_answers(query: &str) {
+	OUTCOME.set(ProviderOutcome::from_query(query));
+}
+
+/// A test has no address and no provider. As in a phone app, what
+/// [`provider_answers`] said stays until the next answer.
+pub(crate) fn provider_outcome() -> Option<ProviderOutcome> {
+	OUTCOME.with_borrow(Clone::clone)
 }
 
 pub(crate) fn button(name: &str) -> Finder {

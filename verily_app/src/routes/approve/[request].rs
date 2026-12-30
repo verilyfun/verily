@@ -79,10 +79,10 @@ impl Approve {
 	/// A request id is a UUID. Anything else never reaches the server.
 	pub(crate) fn valid(&self) -> bool {
 		self.request.len() == 36
-			&& self
-				.request
-				.bytes()
-				.all(|b| b.is_ascii_hexdigit() || b == b'-')
+			&& self.request.bytes().enumerate().all(|(at, b)| match at {
+				8 | 13 | 18 | 23 => b == b'-',
+				_ => b.is_ascii_hexdigit(),
+			})
 	}
 
 	/// Opens this request in the installed app, from the phone's browser.
@@ -136,10 +136,13 @@ fn unavailable() -> Element {
 
 /// A phone's camera opens the code in the browser, which is rarely signed in.
 /// Offer the app there first, and tell a stranger nothing about the request.
+/// A computer never gets here: it has the sign-in page instead.
 fn signed_out(route: &Approve, navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let here = remember("approve.sign_in", || false);
-	if !in_a_phones_browser() || here.get() {
+	// Somebody who is back from a provider chose the form before they left.
+	let is_back = crate::sign_in::has_news();
+	let here = remember("approve.sign_in", || is_back);
+	if here.get() {
 		return crate::sign_in::on_page(navigation);
 	}
 	chrome::Card(
@@ -861,6 +864,7 @@ mod tests {
 	use crate::handoff::Device;
 	use crate::handoff::Phone;
 	use crate::partner_test::button;
+	use crate::partner_test::provider_answers;
 	use crate::partner_test::tester_with_height;
 
 	const ID: &str = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
@@ -962,32 +966,87 @@ mod tests {
 		assert_eq!(leads(None), [false; 3]);
 	}
 
+	/// Opens the request's link in a browser that is signed out, and that a
+	/// provider sent there if it `answers` something.
+	fn visited(answers: &str) -> (leptoskit_testing::WidgetTester, crate::Shared) {
+		crate::test_runtime::install();
+		provider_answers(answers);
+		let shared = crate::Shared::new();
+		let nav = Navigation::new(route());
+		crate::come_back(&shared, &nav);
+		questions(&shared).set_query_data(&session(), (), None);
+		let shown = shared.clone();
+		(tester(move || crate::screen(&shown, &nav)), shared)
+	}
+
+	fn questions(shared: &crate::Shared) -> QueryClient {
+		shared.cache.lock().unwrap().query.clone()
+	}
+
+	fn has_form(ui: &leptoskit_testing::WidgetTester) -> bool {
+		ui.find(&button("Email me a code")).is_ok()
+	}
+
 	#[test]
 	fn a_signed_out_visitor_learns_nothing_about_the_request() {
 		assert_eq!(route().app_link(), format!("verily://approve/{ID}"));
+		let asked = |shared: &crate::Shared| {
+			questions(shared).query_exists(
+				&query_scope::<GetAgentRequest>(),
+				&Args::new(GetAgentRequest {
+					request_id: ID.into(),
+				}),
+			)
+		};
 		for on_a_phone in [true, false] {
 			let _browser = if on_a_phone {
 				handoff::on_phone(Phone::Android, Device::Browser)
 			} else {
 				handoff::on(Device::Browser)
 			};
-			let nav = Navigation::new(route());
-			let mut ui = tester(move || Page(&route(), &nav));
-			let tree = ui.tree();
-			assert!(!tree.contains("Claude") && !tree.contains("litter"));
+			let (mut ui, shared) = visited("");
 			assert_eq!(ui.find(&button("Open the Verily app")).is_ok(), on_a_phone);
-			// There's no app to open on a computer, so it starts with the form.
-			let form =
-				|ui: &leptoskit_testing::WidgetTester| ui.find(&button("Email me a code")).is_ok();
+			// There's no app to open on a computer, so it has the sign-in page.
 			let title = Finder::text("Sign in to answer this request");
-			assert_eq!(form(&ui), !on_a_phone);
+			assert_eq!(has_form(&ui), !on_a_phone);
 			assert_eq!(ui.find(&title).is_ok(), !on_a_phone);
+			assert_eq!(ui.semantics().matches("heading(1)").count(), 1);
 			if on_a_phone {
 				ui.tap(&button("Sign in here instead")).unwrap();
 				ui.pump();
-				assert!(form(&ui));
+				assert!(has_form(&ui));
 			}
+			crate::test_runtime::settle();
+			ui.pump();
+			assert!(!asked(&shared), "on a phone: {on_a_phone}");
+
+			// The same page asks once it knows who they are.
+			let person = crate::session_tests::signed_in("00000000-0000-4000-8000-000000000001");
+			questions(&shared).set_query_data(&session(), (), Some(person));
+			ui.pump();
+			assert!(asked(&shared), "on a phone: {on_a_phone}");
 		}
+	}
+
+	#[test]
+	fn a_phone_that_is_back_from_a_provider_sees_the_form_at_once() {
+		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
+		let says = "You already have a Verily account";
+		let (mut ui, _) = visited("auth=email_in_use");
+		assert!(has_form(&ui) && ui.tree().contains(says));
+		assert!(ui.find(&button("Sign in here instead")).is_err());
+		// The form stays when what it said goes.
+		ui.enter_text(&Finder::aria_role(AriaRole::TextBox, "Email"), "r")
+			.unwrap();
+		ui.pump();
+		assert!(has_form(&ui) && !ui.tree().contains(says));
+
+		let (ui, _) = visited("auth=second_factor");
+		ui.find(&Finder::aria_role(AriaRole::TextBox, "Authenticator code"))
+			.unwrap();
+		// Without anything to say, the app comes first as always.
+		let (ui, _) = visited("auth=signed_in");
+		ui.find(&button("Sign in here instead")).unwrap();
 	}
 
 	#[test]
@@ -1028,7 +1087,18 @@ mod tests {
 
 	#[test]
 	fn a_malformed_request_is_never_looked_up() {
-		for request in ["", "one", "../settings", &"a".repeat(37), &"g".repeat(36)] {
+		for request in [
+			"",
+			"one",
+			"../settings",
+			&"a".repeat(36),
+			&"a".repeat(37),
+			&"g".repeat(36),
+			&"-".repeat(36),
+			"6f9619ff-8b86-4d01-b42d-00cf4fc964f-",
+			"6f9619ff8-b86-4d01-b42d-00cf4fc964ff",
+			"6f9619ff-8b86-4d01-b42da00cf4fc964ff",
+		] {
 			let route = Approve {
 				request: request.into(),
 			};

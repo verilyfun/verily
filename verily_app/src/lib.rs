@@ -201,15 +201,31 @@ impl Default for Shared {
 #[must_use]
 pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 	shared.provide();
-	let current_route = navigation.current();
-	// The IdP sign-in screen owns the session transition through the final
-	// redirect, including reauthentication and a provider's second step.
-	if cfg!(feature = "web")
-		&& matches!(&current_route, Route::SignIn(page) if page.authorize_target().is_some())
-	{
+	if signs_in_for_an_agent(&navigation.current()) {
 		return route(shared, navigation);
 	}
 	gate(shared, navigation, leptoskit::auth::client::use_auth())
+}
+
+/// Whether the IdP's sign-in screen shows. It owns the session transition
+/// through the final redirect, including reauthentication, how a provider's
+/// sign-in ended, and its second step.
+fn signs_in_for_an_agent(route: &Route) -> bool {
+	cfg!(feature = "web")
+		&& matches!(route, Route::SignIn(page) if page.authorize_target().is_some())
+}
+
+/// Takes in how signing in with a provider ended, once, as the page arrives.
+#[cfg(any(test, feature = "web"))]
+fn come_back(shared: &Shared, navigation: &Navigation) {
+	if signs_in_for_an_agent(&navigation.current()) {
+		return;
+	}
+	let session = {
+		let cache = shared.cache.lock().unwrap_or_else(PoisonError::into_inner);
+		cache.state.clone()
+	};
+	sign_in::come_back(&session, navigation);
 }
 
 /// Every screen is someone's: their attempts, drafts, and payouts. Until the
@@ -223,10 +239,22 @@ fn gate(
 	>,
 ) -> Element {
 	let current_route = navigation.current();
-	// A phone's camera opens an agent's code in the browser. That page offers
-	// the app before it asks anyone to sign in.
-	let public = matches!(current_route, Route::Index | Route::Consent(_))
-		|| (cfg!(feature = "web") && matches!(current_route, Route::Approve(_)));
+	let public = match current_route {
+		Route::Index | Route::Consent(_) => true,
+		// A phone's camera opens an agent's code in the browser. That page
+		// offers the app before it asks anyone to sign in.
+		Route::Approve(_) => handoff::in_a_phones_browser(),
+		_ => false,
+	};
+	let stranger = || {
+		// The welcome page has no place for what a provider left to say.
+		if current_route == Route::Index && sign_in::has_news() {
+			navigation.replace(SignIn::default());
+		} else if public {
+			return route(shared, navigation);
+		}
+		sign_in::page(navigation)
+	};
 	match session.data() {
 		Some(current) => {
 			let signed_in = current.is_some();
@@ -237,18 +265,17 @@ fn gate(
 					navigation.replace(Route::Do);
 				}
 				route(shared, navigation)
-			} else if public {
-				route(shared, navigation)
 			} else {
-				sign_in::page(navigation)
+				stranger()
 			}
 		}
 		None => match session.error() {
 			None => sign_in::checking(),
-			// The device may well be signed in, so don't greet a stranger. The
-			// other public pages say themselves that they got no answer.
+			// The device may well be signed in, so don't greet a stranger. Only
+			// the consent page says itself that it got no answer.
 			Some(error)
-				if sign_in::is_unanswered(&error) && (!public || current_route == Route::Index) =>
+				if sign_in::is_unanswered(&error)
+					&& !matches!(current_route, Route::Consent(_)) =>
 			{
 				sign_in::unreachable(move || {
 					// The fetch runs without its handle, and the answer rebuilds
@@ -258,11 +285,7 @@ fn gate(
 			}
 			Some(_) => {
 				shared.synchronize_session(None);
-				if public {
-					route(shared, navigation)
-				} else {
-					sign_in::page(navigation)
-				}
+				stranger()
 			}
 		},
 	}
@@ -366,6 +389,7 @@ pub fn web_app(path: &str) -> impl Fn() -> Element + Send + Sync + 'static {
 	let navigation = Navigation::new(initial_route(path));
 	connect();
 	let shared = Shared::new();
+	come_back(&shared, &navigation);
 	move || screen(&shared, &navigation)
 }
 
@@ -492,6 +516,8 @@ mod session_tests {
 
 	use super::*;
 
+	const APPROVE: &str = "/approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+
 	pub(crate) fn signed_in(id: &str) -> PublicSession {
 		serde_json::from_value(serde_json::json!({
 			"id": id,
@@ -607,6 +633,7 @@ mod session_tests {
 		})
 		.with_name("test.session");
 		let navigation = Navigation::new(initial_route(path));
+		come_back(&shared, &navigation);
 		let shown = navigation.clone();
 		let mut tester = WidgetTester::new(
 			move || {
@@ -632,13 +659,25 @@ mod session_tests {
 			"rate_limited",
 			"bad_gateway",
 		] {
-			for path in ["/", "/create", "/sign-in"] {
+			for (path, on_a_phone) in [
+				("/", false),
+				("/create", false),
+				("/sign-in", false),
+				(APPROVE, false),
+				(APPROVE, true),
+			] {
 				crate::test_runtime::install();
+				let _browser = if on_a_phone {
+					handoff::on_phone(handoff::Phone::Android, handoff::Device::Browser)
+				} else {
+					handoff::on(handoff::Device::Browser)
+				};
+				crate::partner_test::provider_answers("auth=error&auth_error=cancelled");
 				Owner::new().with(|| {
 					let (mut tester, navigation) = opened_with(path, code);
 					let shown = tester.tree();
 					assert!(shown.contains("We couldn't reach Verily"), "{code} {path}");
-					for wrong in ["Get started", "Email", "502"] {
+					for wrong in ["Get started", "Email", "502", "Confirm it", "not signed in"] {
 						assert!(!shown.contains(wrong), "{code} {path} {wrong}");
 					}
 					assert_eq!(navigation.current(), initial_route(path));
@@ -657,7 +696,7 @@ mod session_tests {
 					assert!(!shown.contains("We couldn't reach Verily"));
 					assert!(!shown.contains("Checking who you are…"));
 					let opened = match path {
-						"/create" => Route::Create,
+						"/create" | APPROVE => initial_route(path),
 						_ => Route::Do,
 					};
 					assert_eq!(navigation.current(), opened, "{code} {path}");
@@ -677,6 +716,39 @@ mod session_tests {
 					.unwrap();
 			});
 		}
+	}
+
+	/// What a provider left to say belongs to whoever was signed out then.
+	#[test]
+	fn signing_out_later_says_nothing_about_a_provider() {
+		crate::test_runtime::install();
+		crate::partner_test::provider_answers("auth=email_in_use");
+		Owner::new().with(|| {
+			for person in [
+				None,
+				Some(signed_in("00000000-0000-4000-8000-000000000001")),
+			] {
+				let was_signed_in = person.is_some();
+				let shared = Shared::new();
+				let navigation = Navigation::new(Route::Settings);
+				come_back(&shared, &navigation);
+				for session_now in [person, None] {
+					let client = shared.cache.lock().unwrap().query.clone();
+					client.set_query_data(&session(), (), session_now);
+					shared.provide();
+					let _ = gate(
+						&shared,
+						&navigation,
+						leptoskit::query::use_query(session(), || ()),
+					);
+				}
+				let ui = WidgetTester::new(move || screen(&shared, &navigation), 390.0, 844.0);
+				let shown = ui.unwrap().tree();
+				assert!(shown.contains("Email me a code"));
+				let said = shown.contains("You already have a Verily account");
+				assert_eq!(said, !was_signed_in);
+			}
+		});
 	}
 
 	#[test]

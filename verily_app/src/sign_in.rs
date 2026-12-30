@@ -6,10 +6,13 @@
 //! page for the app.
 
 use leptoskit::auth::ErrorResponse;
+use leptoskit::auth::ProviderOutcome;
 use leptoskit::auth::PublicSession;
 use leptoskit::auth::client::EmailCode;
 use leptoskit::auth::client::SignInStep;
 use leptoskit::auth::client::complete_sign_in;
+#[cfg(not(test))]
+use leptoskit::auth::client::provider_outcome;
 use leptoskit::auth::client::send_code;
 use leptoskit::auth::client::verify_code;
 use leptoskit::component;
@@ -21,13 +24,16 @@ use leptoskit::native::TextSpan;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::Pressable;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::TextInput;
 use leptoskit::prelude::View;
 use leptoskit::query::MutateCallbacks;
 use leptoskit::query::now_ms;
+use leptoskit::reactive::use_context;
 use leptoskit_skribble::SkribblePage;
 
 use crate::Navigation;
@@ -36,7 +42,11 @@ use crate::chrome;
 use crate::handoff;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+#[cfg(test)]
+use crate::partner_test::provider_outcome;
 use crate::routes::r::request::valid_id;
+use crate::state::Session;
+use crate::state::Store;
 use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
@@ -61,6 +71,44 @@ pub(crate) fn problem(l10n: &L10n, error: &ErrorResponse) -> String {
 		"config" | "unsupported" => l10n.sign_in_unavailable().to_owned(),
 		_ => l10n.sign_in_failed().to_owned(),
 	}
+}
+
+/// What to say when a provider sent somebody back who isn't signed in.
+fn provider_problem(l10n: &L10n, code: &str) -> &'static str {
+	match code {
+		"cancelled" => l10n.sign_in_provider_cancelled(),
+		"sign_in_expired" => l10n.sign_in_provider_expired(),
+		_ => l10n.sign_in_provider_failed(),
+	}
+}
+
+/// How signing in with a provider ended, until a form has said so. It belongs
+/// to the session, because a visit to a page keeps its own values.
+fn unsaid(session: &Store) -> RwSignal<Option<ProviderOutcome>> {
+	session.signal("sign_in.provider_outcome", || None)
+}
+
+/// Whether the next form has something to say to somebody who is back from a
+/// provider.
+pub(crate) fn has_news() -> bool {
+	use_context::<Session>().is_some_and(|Session(store)| unsaid(&store).get_untracked().is_some())
+}
+
+/// Reads how signing in with a provider ended from the address that the browser
+/// came back to, and takes it out of there. A reload, or signing out on that
+/// page later, would say it again.
+#[cfg(any(test, feature = "web"))]
+pub(crate) fn come_back(session: &Store, navigation: &Navigation) {
+	let Some(ended) = provider_outcome() else {
+		return;
+	};
+	let news = matches!(
+		ended,
+		ProviderOutcome::SecondFactor(_) | ProviderOutcome::EmailInUse | ProviderOutcome::Failed(_)
+	);
+	unsaid(session).set(news.then_some(ended));
+	// The route holds only what its page reads.
+	navigation.replace(navigation.current());
 }
 
 /// The sign-in page on the notebook's paper.
@@ -151,6 +199,7 @@ pub(crate) fn on_page(navigation: &Navigation) -> Element {
 #[derive(Clone)]
 enum Notice {
 	Resent,
+	EmailInUse,
 	Error(String),
 }
 
@@ -315,6 +364,28 @@ fn form(navigation: Option<&Navigation>) -> Element {
 	let busy = move || {
 		send.is_pending() || verify.is_pending() || finish.is_pending() || start_oauth.is_pending()
 	};
+	let take_in = move |ended: ProviderOutcome| match ended {
+		ProviderOutcome::SecondFactor(_) => {
+			code.set(String::new());
+			step.set(Step::SecondFactor);
+		}
+		ProviderOutcome::EmailInUse => {
+			code.set(String::new());
+			step.set(Step::Email);
+			notice.set(Some(Notice::EmailInUse));
+		}
+		ProviderOutcome::Failed(why) => {
+			let words = provider_problem(&l10n, &why).to_owned();
+			notice.set(Some(Notice::Error(words)));
+		}
+		_ => {}
+	};
+	if let Some(unsaid) = use_context::<Session>().map(|Session(store)| unsaid(&store))
+		&& let Some(ended) = unsaid.get_untracked()
+	{
+		unsaid.set(None);
+		take_in(ended);
+	}
 	let working = busy();
 	let current = step.get();
 	let (title, label, value, action) = match current {
@@ -447,6 +518,9 @@ fn form(navigation: Option<&Navigation>) -> Element {
 		Notice::Resent => View()
 			.role(Role::Status)
 			.child(chrome::Body(l10n.sign_in_code_resent())),
+		Notice::EmailInUse => View()
+			.role(Role::Status)
+			.child(chrome::Body(l10n.sign_in_email_in_use())),
 		Notice::Error(message) => View().role(Role::Alert).child(chrome::Body(message)),
 	});
 	let change_email = move || {
@@ -454,14 +528,14 @@ fn form(navigation: Option<&Navigation>) -> Element {
 		code.set(String::new());
 		step.set(Step::Email);
 	};
-	let code_actions = (current == Step::Code).then(|| {
+	// Somebody without their authenticator has no other way out of its step.
+	let code_actions = (current != Step::Email).then(|| {
 		View()
 			.class("flex-row flex-wrap items-center justify-center gap-x-6 gap-y-2")
-			.child(code_action(
-				l10n.sign_in_resend_code(),
-				working,
-				request_code,
-			))
+			.children(
+				(current == Step::Code)
+					.then(|| code_action(l10n.sign_in_resend_code(), working, request_code)),
+			)
 			.child(code_action(
 				l10n.sign_in_other_email(),
 				working,
@@ -525,9 +599,17 @@ fn form(navigation: Option<&Navigation>) -> Element {
 						redirect_to: Some(redirect_to.clone()),
 						prompt: None,
 					},
-					MutateCallbacks::new().on_error(move |args| {
-						notice.set(Some(Notice::Error(problem(&l10n, &args.error))));
-					}),
+					MutateCallbacks::new()
+						// An app is back by now. A browser only leaves, and its
+						// address says nothing yet.
+						.on_success(move |_| {
+							if let Some(ended) = provider_outcome() {
+								take_in(ended);
+							}
+						})
+						.on_error(move |args| {
+							notice.set(Some(Notice::Error(problem(&l10n, &args.error))));
+						}),
 				);
 			})
 			.build()
@@ -564,7 +646,11 @@ mod tests {
 	use std::sync::Arc;
 	use std::sync::atomic::AtomicUsize;
 	use std::sync::atomic::Ordering;
+	#[cfg(feature = "web")]
+	use std::time::Duration;
 
+	use leptoskit::auth::ProviderInfo;
+	use leptoskit::auth::StartProvider;
 	use leptoskit::auth::client::providers;
 	use leptoskit::auth::client::session;
 	use leptoskit::native::Color;
@@ -572,13 +658,16 @@ mod tests {
 	use leptoskit::prelude::Dimension;
 	use leptoskit::query::MutationScope;
 	use leptoskit::query::use_query_client;
+	use leptoskit::reactive::ImmediateEffect;
 	use leptoskit::reactive::Owner;
+	use leptoskit_router::Routable as _;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
 	use crate::handoff::Device;
 	use crate::handoff::Phone;
+	use crate::partner_test::provider_answers;
 	use crate::partner_test::went_to;
 
 	fn signed_out(
@@ -586,14 +675,43 @@ mod tests {
 		step: Step,
 		sender: MutationScope<String, (), ErrorResponse>,
 	) -> WidgetTester {
+		opened(crate::Shared::new(), nav, step, sender)
+	}
+
+	/// Opens `address` in a browser that a provider sent there.
+	fn sent_back_to(address: &str) -> (WidgetTester, Navigation) {
+		crate::test_runtime::install();
+		let (_, query) = address.split_once('?').unwrap();
+		provider_answers(query);
+		let nav = Navigation::new(crate::initial_route(address));
+		let shared = crate::Shared::new();
+		crate::come_back(&shared, &nav);
+		(opened(shared, nav.clone(), Step::Email, send_code()), nav)
+	}
+
+	fn opened(
+		shared: crate::Shared,
+		nav: Navigation,
+		step: Step,
+		sender: MutationScope<String, (), ErrorResponse>,
+	) -> WidgetTester {
 		crate::test_runtime::install();
 		let owner = Owner::new();
-		let shared = crate::Shared::new();
 		owner.with(|| {
 			shared.provide();
 			use_query_client().set_query_data(&session(), (), None);
-			use_query_client().set_query_data(&providers(), (), vec![]);
+			let google = ProviderInfo {
+				id: "google".to_owned(),
+				name: "Google".to_owned(),
+			};
+			use_query_client().set_query_data(&providers(), (), vec![google]);
 			mutation("sign_in.send", sender);
+			mutation(
+				"sign_in.oauth",
+				MutationScope::new(|_: StartProvider| {
+					std::future::ready(Ok::<_, ErrorResponse>(()))
+				}),
+			);
 			remember("sign_in.step", || step);
 			if step != Step::Email {
 				remember("sign_in.email", || "reader@example.test".to_owned());
@@ -609,6 +727,28 @@ mod tests {
 
 	fn button(name: &str) -> Finder {
 		Finder::aria_role(Role::Button, name)
+	}
+
+	const IN_USE: &str = "You already have a Verily account with that email address. Enter it \
+	                      here, and we'll email you a code to sign in.";
+	const CANCELLED: &str = "You're not signed in yet. Try again, or use your email.";
+	const EXPIRED: &str = "That took too long. Try again, or use your email.";
+	const FAILED: &str = "That didn't sign you in. Try again, or use your email.";
+
+	/// What the form says about a provider, and how a screen reader hears it.
+	fn news(ui: &WidgetTester) -> Option<(Role, &'static str)> {
+		let mut said = [IN_USE, CANCELLED, EXPIRED, FAILED]
+			.into_iter()
+			.filter(|words| ui.find(&Finder::text(*words)).is_ok())
+			.map(|words| {
+				let role = [Role::Status, Role::Alert]
+					.into_iter()
+					.find(|role| ui.find(&Finder::aria_role(*role, words)).is_ok());
+				(role.expect("a screen reader hears it"), words)
+			});
+		let first = said.next();
+		assert!(said.next().is_none());
+		first
 	}
 
 	fn contrast(a: Color, b: Color) -> f64 {
@@ -845,6 +985,232 @@ mod tests {
 	}
 
 	#[test]
+	fn a_browser_that_is_back_from_a_provider_says_how_it_went() {
+		let email = Some("Email");
+		for (query, field, said) in [
+			("auth=email_in_use", email, Some((Role::Status, IN_USE))),
+			(
+				"auth=error&auth_error=cancelled",
+				email,
+				Some((Role::Alert, CANCELLED)),
+			),
+			(
+				"auth=error&auth_error=sign_in_expired",
+				email,
+				Some((Role::Alert, EXPIRED)),
+			),
+			(
+				"auth=error&auth_error=provider",
+				email,
+				Some((Role::Alert, FAILED)),
+			),
+			(
+				"auth=error&auth_error=server",
+				email,
+				Some((Role::Alert, FAILED)),
+			),
+			("auth=error", email, Some((Role::Alert, FAILED))),
+			(
+				"auth=second_factor&auth_factors=totp,recovery_code",
+				Some("Authenticator code"),
+				None,
+			),
+			("auth=signed_in", email, None),
+			("auth=linked", email, None),
+			("auth=elsewhere", email, None),
+			// The welcome page stays when there's nothing to say.
+			("auth=signed_in", None, None),
+		] {
+			let page = if field.is_some() { "/me" } else { "/" };
+			let (ui, nav) = sent_back_to(&format!("{page}?{query}"));
+			for name in ["Email", "Authenticator code"] {
+				let shown = ui.find(&Finder::aria_role(Role::TextBox, name)).is_ok();
+				assert_eq!(shown, field == Some(name), "{query}, {name}");
+			}
+			assert_eq!(news(&ui), said, "{query}");
+			assert_eq!(nav.current(), crate::initial_route(page), "{query}");
+		}
+	}
+
+	#[test]
+	fn cancelling_leads_from_the_welcome_page_to_the_form_that_says_so() {
+		for query in ["auth=error&auth_error=cancelled", "auth=email_in_use"] {
+			let (mut ui, nav) = sent_back_to(&format!("/?{query}"));
+			assert_eq!(nav.current(), crate::SignIn::default().into());
+			assert!(!nav.can_go_back());
+			assert!(news(&ui).is_some());
+			assert!(ui.find(&button("Get started")).is_err());
+
+			// It's said once, and the welcome page stays open after that.
+			ui.tap(&button("Back to welcome")).unwrap();
+			ui.pump();
+			assert_eq!(nav.current(), Route::Index);
+			ui.tap(&button("Get started")).unwrap();
+			assert_eq!(nav.current(), Route::Do);
+			assert_eq!(news(&ui), None);
+		}
+	}
+
+	#[test]
+	fn what_a_provider_left_to_say_goes_once_somebody_types_or_tries_again() {
+		for query in ["auth=email_in_use", "auth=error&auth_error=cancelled"] {
+			let (mut ui, _) = sent_back_to(&format!("/do?{query}"));
+			assert!(news(&ui).is_some());
+			let address = Finder::aria_role(Role::TextBox, "Email");
+			ui.enter_text(&address, "r").unwrap();
+			ui.pump();
+			assert_eq!(news(&ui), None);
+
+			let (mut ui, _) = sent_back_to(&format!("/do?{query}"));
+			provider_answers("");
+			ui.tap(&button("Google")).unwrap();
+			ui.pump();
+			assert_eq!(news(&ui), None);
+		}
+	}
+
+	/// An app keeps how the last one ended in memory, so it can be from before
+	/// somebody signed out.
+	#[test]
+	fn an_app_says_how_it_went_only_after_the_press() {
+		let field = |ui: &WidgetTester, name| ui.find(&Finder::aria_role(Role::TextBox, name));
+		for (query, step, opens, said) in [
+			(
+				"auth=email_in_use",
+				Step::Email,
+				"Email",
+				Some((Role::Status, IN_USE)),
+			),
+			// They have to give their address first.
+			(
+				"auth=email_in_use",
+				Step::Code,
+				"Email",
+				Some((Role::Status, IN_USE)),
+			),
+			// The code they were emailed still works.
+			(
+				"auth=error&auth_error=cancelled",
+				Step::Code,
+				"Code",
+				Some((Role::Alert, CANCELLED)),
+			),
+			("auth=second_factor", Step::Code, "Authenticator code", None),
+		] {
+			provider_answers(query);
+			let mut ui = signed_out(Navigation::new(Route::Do), step, send_code());
+			assert_eq!(news(&ui), None, "{query}");
+			assert!(field(&ui, "Authenticator code").is_err());
+			if step == Step::Code {
+				let code = Finder::aria_role(Role::TextBox, "Code");
+				ui.enter_text(&code, "K7QM-R2XD").unwrap();
+			}
+			ui.tap(&button("Google")).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			assert_eq!(news(&ui), said, "{query}");
+			let kept = match opens {
+				"Code" => "K7QM-R2XD",
+				"Email" if step == Step::Code => "reader@example.test",
+				_ => "",
+			};
+			let shown = field(&ui, opens).unwrap();
+			assert_eq!(shown.props.value.as_deref(), Some(kept), "{query}");
+		}
+	}
+
+	/// Somebody without their authenticator can sign in to another account, on
+	/// pages without a way back to welcome too.
+	#[test]
+	fn the_second_step_leads_back_to_the_email() {
+		let second = Finder::aria_role(Role::TextBox, "Authenticator code");
+		let other = button("Use a different email");
+		let (mut ui, _) = sent_back_to("/me?auth=second_factor");
+		assert!(ui.find(&button("Back to welcome")).is_err());
+		ui.enter_text(&second, "123456").unwrap();
+
+		// Cancelling the next try leaves the step, and what's in it, alone.
+		provider_answers("auth=error&auth_error=cancelled");
+		ui.tap(&button("Google")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert_eq!(news(&ui), Some((Role::Alert, CANCELLED)));
+		let kept = ui.find(&second).unwrap().props.value.clone();
+		assert_eq!(kept.as_deref(), Some("123456"));
+
+		ui.tap(&other).unwrap();
+		ui.pump();
+		assert_eq!(news(&ui), None);
+		assert!(ui.find(&second).is_err() && ui.find(&other).is_err());
+		ui.find(&Finder::aria_role(Role::TextBox, "Email")).unwrap();
+	}
+
+	/// Counts how often the address is written while `address` opens.
+	fn writes(address: &str) -> (usize, Navigation) {
+		crate::test_runtime::install();
+		let (_, query) = address.split_once('?').unwrap();
+		provider_answers(query);
+		let nav = Navigation::new(crate::initial_route(address));
+		let count = Arc::new(AtomicUsize::new(0));
+		let (written, watched) = (count.clone(), nav.clone());
+		Owner::new().with(|| {
+			let _writes = ImmediateEffect::new(move || {
+				let _ = watched.current();
+				written.fetch_add(1, Ordering::SeqCst);
+			});
+			crate::come_back(&crate::Shared::new(), &nav);
+		});
+		// The first run only starts to watch.
+		(count.load(Ordering::SeqCst) - 1, nav)
+	}
+
+	#[test]
+	fn the_address_says_it_once_and_keeps_what_the_page_needs() {
+		for (address, clean) in [
+			("/do?auth=signed_in", "/do"),
+			("/me?auth=error&auth_error=provider", "/me"),
+			(
+				"/link?app=hiker&redirect_uri=demo://cb&state=a%2Bb&auth=email_in_use",
+				"/link?app=hiker&redirect_uri=demo://cb&state=a%2Bb",
+			),
+		] {
+			let (written, nav) = writes(address);
+			assert_eq!(written, 1, "{address}");
+			assert!(!nav.can_go_back());
+			assert_eq!(nav.current(), crate::initial_route(clean));
+			assert!(!nav.current().href().as_str().contains("auth"));
+		}
+		// Without an answer there's nothing to take out.
+		assert_eq!(writes("/actions/river?from=mail").0, 0);
+	}
+
+	#[cfg(feature = "web")]
+	#[test]
+	fn the_web_app_reads_its_address_as_it_opens() {
+		crate::test_runtime::set_clock(1_798_243_200_000);
+		provider_answers("auth=error&auth_error=cancelled");
+		let app = crate::web_app("/?auth=error&auth_error=cancelled");
+		let owner = Owner::new();
+		let mut ui = WidgetTester::new(move || owner.with_cleanup(&app), 320.0, 800.0).unwrap();
+		// Nobody can be signed in here, and the app asks a few times first.
+		crate::test_runtime::advance(Duration::from_secs(60));
+		ui.pump();
+		assert_eq!(news(&ui), Some((Role::Alert, CANCELLED)));
+	}
+
+	/// That page reads its own answer, from the address.
+	#[cfg(feature = "web")]
+	#[test]
+	fn an_agents_sign_in_keeps_its_answer() {
+		let address = "/sign-in?return_to=%2Foauth%2Fauthorize%3Fclient_id%3Dagent&auth=\
+		               second_factor";
+		assert_eq!(writes(address).0, 0);
+		// Any other return address has the ordinary form.
+		let address = "/sign-in?return_to=//elsewhere.test&auth=second_factor";
+		assert_eq!(writes(address).0, 1);
+	}
+
+	#[test]
 	fn back_to_welcome_clears_the_form_instead_of_popping_private_history() {
 		let nav = Navigation::new(Route::Settings);
 		nav.navigate(crate::SignIn::default());
@@ -1003,7 +1369,6 @@ mod tests {
 				.is_ok()
 		);
 		assert!(ui.find(&button("Resend code")).is_err());
-		assert!(ui.find(&button("Use a different email")).is_err());
 	}
 
 	#[test]
