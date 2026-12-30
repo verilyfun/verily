@@ -354,7 +354,7 @@ where
 /// Reads the creator's Apps again, which is what the answer waits for. Whether
 /// people can start an action, or go on with one, depends on its App. So every page
 /// that offers one, says where it stands or waits for the App is read again, too.
-fn refresh(client: &QueryClient) -> Refetches {
+pub(crate) fn refresh(client: &QueryClient) -> Refetches {
 	drop(client.invalidate_scope(&query_scope::<ListAppActions>()));
 	drop(client.invalidate_scope(&query_scope::<ListMyActions>()));
 	drop(client.invalidate_scope(&query_scope::<GetAction>()));
@@ -572,7 +572,11 @@ fn confirmation(
 			last_use = key_last_use(key, l10n);
 			(
 				l10n.apps_revoke_key_title().into(),
-				l10n.apps_revoke_key_body(&key.prefix),
+				if app.stopped {
+					l10n.apps_revoke_key_stopped_body(&key.prefix)
+				} else {
+					l10n.apps_revoke_key_body(&key.prefix)
+				},
 				l10n.apps_revoke_confirm(),
 			)
 		}
@@ -680,6 +684,7 @@ fn webhook(
 				}),
 			);
 			webhook_test(
+				app.stopped,
 				webhook.get().trim() != saved,
 				move || matches!(panel.get(), Panel::Pending(_)),
 				last_test(),
@@ -1272,6 +1277,8 @@ enum Test {
 	Late,
 	/// Verily didn't send it.
 	Refused(&'static str),
+	/// Verily didn't send it, because it has stopped the App for safety.
+	Stopped,
 }
 
 fn last_test() -> LastTest {
@@ -1281,9 +1288,11 @@ fn last_test() -> LastTest {
 /// The button that sends a test to the saved address, and what came of it. It's
 /// off while the page is `changing` the App, so that the answer is about what
 /// that leaves. A press asks again, as it can come before the page shows that.
+/// Whether the App is `stopped` can change after the answer.
 ///
 /// `send` asks for one and answers with its id. `look` reads the App's calls.
 fn webhook_test<S, L>(
+	stopped: bool,
 	unsaved: bool,
 	changing: impl Fn() -> bool + Send + Sync + 'static,
 	last: LastTest,
@@ -1316,12 +1325,17 @@ where
 				match sent.await {
 					Ok(id) => follow(&id, look, waiting).await,
 					Err(error) => {
-						if matches!(error.message(), "appInactive" | "safetyHold") {
-							// The rest of the page doesn't know yet that it's revoked
-							// or stopped.
-							drop(refresh(&client));
+						let held = error.message() == "safetyHold";
+						if held || error.message() == "appInactive" {
+							// The rest of the page doesn't know yet that it's stopped
+							// or revoked, and says so together with this.
+							refresh(&client).await;
 						}
-						Test::Refused(refusal(l10n, &error, l10n.error_generic()))
+						if held {
+							Test::Stopped
+						} else {
+							Test::Refused(refusal(l10n, &error, l10n.error_generic()))
+						}
 					}
 				}
 			};
@@ -1352,6 +1366,7 @@ where
 		}),
 		Test::Late => Some(chrome::Body(l10n.apps_test_late()).role(AriaRole::Status)),
 		Test::Refused(why) => Some(chrome::Body(why).role(AriaRole::Alert)),
+		Test::Stopped => stopped.then(|| chrome::Body(l10n.apps_test_held()).role(AriaRole::Alert)),
 	};
 	View()
 		.class("flex flex-col gap-2")
@@ -1524,6 +1539,7 @@ fn moment(unix: i64, l10n: L10n) -> Option<String> {
 mod tests {
 	use std::cell::RefCell;
 	use std::sync::Mutex;
+	use std::sync::atomic::Ordering;
 
 	use leptoskit::native::NativeKind;
 	use leptoskit::query::QueryFilter;
@@ -1537,7 +1553,8 @@ mod tests {
 	use crate::model::ModerationCaseRow;
 	use crate::ops::ListMyModerationCases;
 	use crate::partner_test::{
-		ButtonState, Visit, any_action, button, copied, credential_count, serve_from, tester,
+		ButtonState, Visit, any_action, assert_asks_once, button, copied, credential_count,
+		serve_from, serving, tester,
 	};
 
 	/// A working key, from a server that doesn't say when anything happened.
@@ -2970,6 +2987,8 @@ mod tests {
 		calls: Arc<Mutex<Vec<VerilyAppDeliveryRow>>>,
 		/// Whether the page is still open, once it is.
 		visit: Arc<Mutex<Option<RwSignal<bool>>>>,
+		/// Whether the App is stopped for safety, which it is at first.
+		stopped: Arc<Mutex<Option<RwSignal<bool>>>>,
 		client: Arc<Mutex<Option<QueryClient>>>,
 	}
 
@@ -3005,7 +3024,10 @@ mod tests {
 				let (sending, looking) = (fake.clone(), fake.clone());
 				*fake.visit.lock().unwrap() = Some(crate::partner_visit_active());
 				*fake.client.lock().unwrap() = Some(use_query_client());
+				let stopped = remember("stopped", || true);
+				*fake.stopped.lock().unwrap() = Some(stopped);
 				webhook_test(
+					stopped.get(),
 					unsaved,
 					|| false,
 					remember("test", || (0, Test::Ready)),
@@ -3226,6 +3248,20 @@ mod tests {
 		}
 	}
 
+	/// The top of the page has no reason any more either.
+	#[test]
+	fn a_refused_test_calls_an_app_stopped_only_while_it_is() {
+		let server = Fake::default();
+		server.accept(Err(FnError::Server("safetyHold".into())));
+		let mut ui = server.open(false);
+		ui.tap(&button(SEND)).unwrap();
+		wait(&mut ui, 0);
+		assert_eq!(lines(&ui).len(), 2);
+		server.stopped.lock().unwrap().unwrap().set(false);
+		wait(&mut ui, 0);
+		assert_eq!(lines(&ui), [SEND]);
+	}
+
 	#[test]
 	fn a_name_that_cannot_be_saved_says_why_before_it_is_sent() {
 		let mut page = page(None, false, true);
@@ -3296,24 +3332,29 @@ mod tests {
 		.into()
 	}
 
+	/// The decision that stops the App.
+	fn held() -> ModerationCaseRow {
+		ModerationCaseRow {
+			id: "case".into(),
+			target_kind: "app".into(),
+			target_id: "first".into(),
+			reason: "privacy".into(),
+			status: "held".into(),
+			notes: None,
+			held: true,
+			can_appeal: true,
+			owned: true,
+			title: Some("Hiker".into()),
+		}
+	}
+
 	/// The list, and the decision that stops its App.
 	fn list_stopped(client: &QueryClient) {
 		list_apps(client);
 		client.set_query_data(
 			&query_scope::<ListMyModerationCases>(),
 			moderation_key(),
-			vec![ModerationCaseRow {
-				id: "case".into(),
-				target_kind: "app".into(),
-				target_id: "first".into(),
-				reason: "privacy".into(),
-				status: "held".into(),
-				notes: None,
-				held: true,
-				can_appeal: true,
-				owned: true,
-				title: Some("Hiker".into()),
-			}],
+			vec![held()],
 		);
 	}
 
@@ -3380,6 +3421,73 @@ mod tests {
 			.client
 			.get_query_state(&query_scope::<ListMyModerationCases>(), &moderation_key());
 		assert!(asked.is_some());
+	}
+
+	/// The decision went while the page was open, so the App works again.
+	#[test]
+	fn a_page_whose_hold_is_over_reads_the_app_again_once() {
+		for back in [true, false] {
+			let stopped = |stopped| VerilyAppRow {
+				stopped,
+				..app(true)
+			};
+			// Unless the server goes on to say that it's stopped.
+			let (apps, asked) = serving::<ListMyApps>(move || Ok(vec![stopped(!back)]));
+			let (cases, _) = serving::<ListMyModerationCases>(|| Ok(Vec::new()));
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			let mut page = Visit::open(Route::Do, |_| {});
+			page.client
+				.set_query_data(&apps, ListMyApps {}.into(), vec![stopped(true)]);
+			page.client
+				.set_query_data(&cases, moderation_key(), vec![held()]);
+			page.go(Route::AppDetail(AppDetail {
+				app: "first".into(),
+			}));
+			assert_eq!((page.shows(STOPPED), page.shows(DECISION)), (1, 1));
+			assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+			drop(page.client.invalidate_scope(&cases));
+			for _ in 0..5 {
+				page.answer();
+			}
+			assert_eq!(page.shows(DECISION), 0);
+			assert_eq!(asked.load(Ordering::SeqCst), 1);
+			let status = if back { "Active" } else { STOPPED };
+			assert_eq!(between(&page.ui, "Hiker", "hiker"), [status]);
+		}
+	}
+
+	#[test]
+	fn the_page_of_a_stopped_app_asks_once_why_when_there_is_no_answer() {
+		let route = AppDetail {
+			app: "first".into(),
+		};
+		LISTED.set(vec![VerilyAppRow {
+			stopped: true,
+			..app(true)
+		}]);
+		let why = ListMyModerationCases {
+			about: Some("first".into()),
+		};
+		assert_asks_once(route.into(), list_apps, why, vec![held()]);
+	}
+
+	#[test]
+	fn a_key_of_a_stopped_app_is_not_the_only_one_that_stops_working() {
+		for (stopped, body) in [
+			(
+				false,
+				"Requests sent with vly_current stop working right away. Any other key keeps working.",
+			),
+			(
+				true,
+				"Requests sent with vly_current won't work again, even when this App is back in use.",
+			),
+		] {
+			let mut page = stop_page(true, stopped, list_stopped);
+			page.press("Revoke vly_current", 0);
+			assert_eq!(page.shows(body), 1, "{stopped}");
+		}
 	}
 
 	#[test]

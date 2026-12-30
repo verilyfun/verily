@@ -1997,6 +1997,15 @@
       }
     }
   },
+  "appsRevokeKeyStoppedBody": "Requests sent with {key} won't work again, even when this App is back in use.",
+  "@appsRevokeKeyStoppedBody": {
+    "description": "Explains revoking a key of an App that Verily has stopped for safety, so that none of its keys work now.",
+    "placeholders": {
+      "key": {
+        "type": "String"
+      }
+    }
+  },
   "appsRevokeConfirm": "Revoke",
   "@appsRevokeConfirm": {
     "description": "Confirms revoking a key or an App."

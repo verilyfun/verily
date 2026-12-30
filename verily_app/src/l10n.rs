@@ -1787,6 +1787,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Requests sent with {key} stop working right away. Any other key keeps working.`
 	fn apps_revoke_key_body(&self, key: &str) -> String;
+	/// Explains revoking a key of an App that Verily has stopped for safety, so that none of its keys work now.
+	///
+	/// `Requests sent with {key} won't work again, even when this App is back in use.`
+	fn apps_revoke_key_stopped_body(&self, key: &str) -> String;
 	/// Title of the dialog that confirms revoking a key.
 	///
 	/// `Revoke this key?`
@@ -8431,6 +8435,9 @@ impl Messages for En {
 	}
 	fn apps_revoke_key_body(&self, key: &str) -> String {
 		format!("Requests sent with {key} stop working right away. Any other key keeps working.")
+	}
+	fn apps_revoke_key_stopped_body(&self, key: &str) -> String {
+		format!("Requests sent with {key} won't work again, even when this App is back in use.")
 	}
 	fn apps_revoke_key_title(&self) -> &'static str {
 		"Revoke this key?"

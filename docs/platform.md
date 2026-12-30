@@ -28,7 +28,7 @@ example that takes an App from registration to confirming people, see
 | Webhook secret | `whsec_…`, used to sign outbound requests; rotatable, shown once                   |
 | Redirect URIs  | Exact-match list for deep-link returns (`https://…` or a registered custom scheme) |
 | App ID         | Under **Keys** on its page; names the App in a link address and a receipt's `aud`  |
-| Status         | Active or revoked; revoking is for good                                            |
+| Status         | Active, stopped for safety, or revoked; revoking is for good                       |
 
 An App's keys, links, requests, and events also stop when its owner's account
 is closed or disabled, and while Verily has stopped the App for safety, during a

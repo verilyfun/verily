@@ -17,7 +17,9 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::TextArea;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
+use leptoskit::query::use_query_client;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 
@@ -32,10 +34,11 @@ use crate::model::safety_text;
 use crate::ops::AppealModeration;
 use crate::ops::ListMyModerationCases;
 use crate::ops::ReportContent;
+use crate::routes::apps::app::refresh;
 use crate::state::mutation;
 use crate::state::query_scope;
 use crate::state::remember;
-use crate::state::use_rpc_query;
+use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;
 
@@ -181,9 +184,9 @@ fn reasons(l10n: &L10n, category: RwSignal<Option<ReportCategory>>, disabled: bo
 #[component]
 pub(crate) fn SafetyDecisions(#[prop(optional, into)] about: Option<String>) -> Element {
 	let l10n = use_l10n();
-	let asked = about.clone();
-	let cases = use_rpc_query(move || ListMyModerationCases {
-		about: asked.clone(),
+	let client = use_query_client();
+	let cases = use_visit_query(ListMyModerationCases {
+		about: about.clone(),
 	});
 	if cases.is_error() {
 		return chrome::Failed(l10n.safety_load_failed(), l10n.dialog_retry(), move || {
@@ -203,6 +206,11 @@ pub(crate) fn SafetyDecisions(#[prop(optional, into)] about: Option<String>) -> 
 		})
 		.collect::<Vec<_>>();
 	if held.is_empty() {
+		// The page that asks about one thing was drawn because that is held. So it
+		// is read again, but only once: the two answers could go on to differ.
+		if about.is_some() && !cases.is_stale() {
+			remember_keyed(&about, || drop(refresh(&client)));
+		}
 		return View().aria_hidden(true);
 	}
 	View()
@@ -244,8 +252,10 @@ fn decision(
 					feedback.set(l10n.me_appeal_failed().to_owned());
 					return;
 				}
-				// The week ran out, or it was appealed on another phone.
+				// The week ran out, it was appealed on another phone, or it's back in
+				// use. Then the page around this says so too.
 				open.set(false);
+				drop(refresh(&args.client));
 				args.client
 					.invalidate_scope(&query_scope::<ListMyModerationCases>())
 					.await;
@@ -388,12 +398,12 @@ mod tests {
 
 	use leptoskit::native::KeyPress;
 	use leptoskit::native::Role as AriaRole;
-	use leptoskit::query::use_query_client;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
 	use crate::chrome::tests::{press_key, radios};
+	use crate::ops::ListMyApps;
 	use crate::partner_test::button;
 	use crate::partner_test::tester_with_height;
 
@@ -666,5 +676,38 @@ mod tests {
 		ui.tap(&button("Send appeal")).unwrap();
 		settle(&mut ui, "We couldn't send your appeal. Please try again.");
 		ui.tap(&button("Send appeal")).unwrap();
+	}
+
+	#[test]
+	fn an_appeal_that_is_no_longer_possible_reads_the_page_around_it_again() {
+		for (code, again) in [("cannotAppeal", true), ("connection", false)] {
+			let scope = MutationScope::new(move |_: AppealModeration| {
+				std::future::ready(Err::<ModerationCaseRow, _>(FnError::Server(code.into())))
+			});
+			let client = Arc::new(Mutex::new(None));
+			let seen = client.clone();
+			let mut ui = tester_with_height(
+				move || {
+					*seen.lock().unwrap() = Some(use_query_client());
+					decision(case("held", true), scope.clone())
+				},
+				1600.0,
+			);
+			let client = client.lock().unwrap().clone().unwrap();
+			let apps = query_scope::<ListMyApps>();
+			client.set_query_data(&apps, ListMyApps {}.into(), Vec::new());
+			ui.tap(&button("Appeal")).unwrap();
+			ui.pump();
+			ui.enter_text(&Finder::label("Why should we look again?"), WORDS)
+				.unwrap();
+			ui.pump();
+			ui.tap(&button("Send appeal")).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			let known = client
+				.get_query_state(&apps, &ListMyApps {}.into())
+				.unwrap();
+			assert_eq!(known.meta.is_invalidated, again, "{code}");
+		}
 	}
 }
