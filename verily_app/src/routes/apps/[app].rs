@@ -310,7 +310,7 @@ where
 		}
 		if matches!(change, Change::Update(_) | Change::RotateSecret(_)) {
 			// The last test was about what this changes.
-			test.update(|(_, test)| *test = Test::Ready);
+			test.update(|(.., test)| *test = Test::Ready);
 		}
 		let place = change.place();
 		panel.set(Panel::Pending(place.clone()));
@@ -318,6 +318,9 @@ where
 		let result = apply(app_id.clone(), change);
 		Executor::spawn_local(async move {
 			let result = result.await;
+			// The App can turn out to be stopped now. The last answer about why can be
+			// from before that.
+			drop(client.invalidate_scope(&query_scope::<ListMyModerationCases>()));
 			// Whoever leaves and comes back sees what this changed, too.
 			let listed = refresh(&client);
 			// A new credential doesn't wait for the list. Settle destructive edits
@@ -1265,9 +1268,10 @@ const QUESTION_EVENT: &str = "attempt.verify";
 /// seconds, so then Verily is busy or the network is slow.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// The last press of "Send a test" by its number, and what came of it. A late
-/// answer to an earlier press no longer matches, so it changes nothing.
-type LastTest = RwSignal<(u32, Test)>;
+/// The last press of "Send a test" by its number, whether the page called the App
+/// stopped then, and what came of it. A late answer to an earlier press no longer
+/// matches, so it changes nothing.
+type LastTest = RwSignal<(u32, bool, Test)>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Test {
@@ -1285,7 +1289,7 @@ enum Test {
 }
 
 fn last_test() -> LastTest {
-	remember("app_detail.test", || (0, Test::Ready))
+	remember("app_detail.test", || (0, false, Test::Ready))
 }
 
 /// The button that sends a test to the saved address, and what came of it. It's
@@ -1311,16 +1315,16 @@ where
 	let client = use_query_client();
 	let off = unsaved || changing();
 	let press = move || {
-		let (number, test) = last.get_untracked();
+		let (number, _, test) = last.get_untracked();
 		if test == Test::Waiting || changing() {
 			return;
 		}
 		let number = number.wrapping_add(1);
-		last.set((number, Test::Waiting));
+		last.set((number, stopped, Test::Waiting));
 		// The page is still open, and nothing has replaced this press.
 		let waiting = move || {
 			visit.try_get_untracked() == Some(true)
-				&& last.try_get_untracked() == Some((number, Test::Waiting))
+				&& last.try_get_untracked() == Some((number, stopped, Test::Waiting))
 		};
 		let (sent, look, client) = (send(), look.clone(), client.clone());
 		Executor::spawn_local(async move {
@@ -1352,11 +1356,19 @@ where
 			};
 			let result = patiently(result).await;
 			if waiting() {
-				last.set((number, result));
+				last.set((number, stopped, result));
 			}
 		});
 	};
-	let test = last.get().1;
+	let (_, during, test) = last.get();
+	// What came of a test before the stop would contradict the rest of the page.
+	// During one there is no call, only a refusal or no answer.
+	let over = match test {
+		Test::Settled(_) => stopped,
+		Test::Late | Test::Refused(_) => stopped && !during,
+		_ => false,
+	};
+	let test = if over { Test::Ready } else { test };
 	let button = if test == Test::Waiting {
 		chrome::Waiting(l10n.apps_test_send(), false)
 	} else {
@@ -3101,7 +3113,7 @@ mod tests {
 		calls: Arc<Mutex<Vec<VerilyAppDeliveryRow>>>,
 		/// Whether the page is still open, once it is.
 		visit: Arc<Mutex<Option<RwSignal<bool>>>>,
-		/// Whether the App is stopped for safety, which it is at first.
+		/// Whether the App is stopped for safety, once the page is open.
 		stopped: Arc<Mutex<Option<RwSignal<bool>>>>,
 		client: Arc<Mutex<Option<QueryClient>>>,
 	}
@@ -3115,6 +3127,12 @@ mod tests {
 
 		fn accept(&self, answer: Result<String, FnError>) {
 			*self.accepts.lock().unwrap() = Some(answer);
+		}
+
+		/// Whether the page calls the App stopped from now on.
+		fn stop(&self, ui: &mut leptoskit_testing::WidgetTester, stopped: bool) {
+			self.stopped.lock().unwrap().unwrap().set(stopped);
+			wait(ui, 0);
 		}
 
 		fn list(&self, calls: impl Into<Vec<VerilyAppDeliveryRow>>) {
@@ -3137,7 +3155,7 @@ mod tests {
 			tester(move || {
 				*fake.visit.lock().unwrap() = Some(crate::partner_visit_active());
 				*fake.client.lock().unwrap() = Some(use_query_client());
-				let stopped = remember("stopped", || true);
+				let stopped = remember("stopped", || false);
 				*fake.stopped.lock().unwrap() = Some(stopped);
 				fake.part(stopped.get(), unsaved)
 			})
@@ -3149,7 +3167,7 @@ mod tests {
 				stopped,
 				unsaved,
 				|| false,
-				remember("test", || (0, Test::Ready)),
+				remember("test", || (0, false, Test::Ready)),
 				move || {
 					*sending.sent.lock().unwrap() += 1;
 					let answer = sending.accepts.lock().unwrap().clone();
@@ -3359,6 +3377,7 @@ mod tests {
 			let server = Fake::default();
 			server.accept(Err(FnError::Server(code.into())));
 			let mut ui = server.open(false);
+			server.stop(&mut ui, code == "safetyHold");
 			ui.tap(&button(SEND)).unwrap();
 			wait(&mut ui, 0);
 			assert!(says(&ui, AriaRole::Alert, text), "{:?}", lines(&ui));
@@ -3389,6 +3408,7 @@ mod tests {
 			let server = Fake::default();
 			server.accept(Err(FnError::Server(code.into())));
 			let mut ui = server.open(false);
+			server.stop(&mut ui, true);
 			let client = server.client.lock().unwrap().clone().unwrap();
 			list_apps(&client);
 			know_actions(&client);
@@ -3475,12 +3495,92 @@ mod tests {
 		let server = Fake::default();
 		server.accept(Err(FnError::Server("safetyHold".into())));
 		let mut ui = server.open(false);
+		server.stop(&mut ui, true);
 		ui.tap(&button(SEND)).unwrap();
 		wait(&mut ui, 0);
 		assert_eq!(lines(&ui).len(), 2);
-		server.stopped.lock().unwrap().unwrap().set(false);
-		wait(&mut ui, 0);
+		server.stop(&mut ui, false);
 		assert_eq!(lines(&ui), [SEND]);
+	}
+
+	#[test]
+	fn what_came_of_a_test_goes_once_the_app_is_stopped() {
+		let many = "You've sent 10 tests in 10 minutes. Try again in a few minutes.";
+		let late = L10n::new(&[]).apps_test_late();
+		for (answer, said, stays) in [
+			(
+				Some(Ok("first".into())),
+				"It works. Your server answered HTTP 204.",
+				false,
+			),
+			(
+				Some(Err(FnError::Server("tooManyTests".into()))),
+				many,
+				true,
+			),
+			(None, late, true),
+		] {
+			for during in [false, true] {
+				let server = Fake::default();
+				server.list([answered("webhook.test", "delivered", 204)]);
+				if let Some(answer) = answer.clone() {
+					server.accept(answer);
+				}
+				let mut ui = server.open(false);
+				server.stop(&mut ui, during);
+				ui.tap(&button(SEND)).unwrap();
+				for seconds in [0, 1, 29, 0] {
+					wait(&mut ui, seconds);
+				}
+				if !during {
+					assert_eq!(lines(&ui), [SEND, said]);
+				}
+				server.stop(&mut ui, true);
+				// Whoever presses it during a stop still hears why nothing was sent.
+				let shown = if during && stays {
+					vec![SEND, said]
+				} else {
+					vec![SEND]
+				};
+				assert_eq!(lines(&ui), shown, "{said} {during}");
+			}
+		}
+	}
+
+	/// The answer to any change can be the first that the page hears of a stop.
+	#[test]
+	fn a_change_that_finds_the_app_stopped_says_why() {
+		const FAILED: &str = "Something went wrong. Try again in a moment.";
+		let row = |stopped| VerilyAppRow {
+			stopped,
+			webhook_url: Some("https://hiker.example/verily".into()),
+			webhook_signed: true,
+			..app(true)
+		};
+		let (apps, _) = serving::<ListMyApps>(move || Ok(vec![row(true)]));
+		let (cases, _) = serving::<ListMyModerationCases>(|| Ok(vec![held()]));
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let mut page = Visit::open(Route::Do, |_| {});
+		page.client
+			.set_query_data(&apps, ListMyApps {}.into(), vec![row(false)]);
+		// The page read this a moment ago, when an earlier stop had just ended.
+		page.client
+			.set_query_data(&cases, moderation_key(), Vec::new());
+		page.go(Route::AppDetail(AppDetail {
+			app: "first".into(),
+		}));
+		page.press(SEND, 0);
+		page.answer();
+		assert_eq!((page.shows("Active"), page.shows(FAILED)), (1, 1));
+
+		page.press("New key", 0);
+		for _ in 0..4 {
+			page.answer();
+		}
+		assert_eq!((page.shows(STOPPED), page.shows(DECISION)), (1, 1));
+		assert_eq!(page.state("Appeal").len(), 1);
+		// Only the change says so. The test was before the stop.
+		assert_eq!(page.shows(FAILED), 1);
 	}
 
 	#[test]
