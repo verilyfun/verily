@@ -33,7 +33,7 @@ pub(crate) enum At {
 
 /// Where the focus is, or goes as soon as the page shows it.
 #[derive(Clone, PartialEq, Eq)]
-struct Place {
+pub(crate) struct Place {
 	page: usize,
 	form: String,
 	at: At,
@@ -58,6 +58,24 @@ pub(crate) fn request(session: &Store) -> FocusRequest {
 	request.get_untracked()
 }
 
+/// Where somebody is among all of a session's forms. They share it like the
+/// [`request`]. An App's page has a store of its own, and kept there, it could
+/// lead somebody back whenever another page's form asks for the focus.
+fn shared_place() -> RwSignal<Option<Place>> {
+	match use_context::<Session>() {
+		Some(session) => session.0.signal("follow.place", || None),
+		// Only a one-off render has no session.
+		None => RwSignal::new(None),
+	}
+}
+
+/// For the focus on something beside the forms, such as another field on their
+/// page. No answer leads anybody away from there.
+pub(crate) fn elsewhere() -> impl Fn() + Send + Sync + 'static {
+	let place = shared_place();
+	move || place.update_untracked(|place| *place = None)
+}
+
 impl Follow {
 	/// For the form that keeps its own values under `key`, or for all the forms
 	/// whose keys go on from there after a dot.
@@ -66,7 +84,7 @@ impl Follow {
 		Self {
 			page: use_context::<Places>().map_or(0, |places| places.page()),
 			form: remember(&format!("{key}.follow"), || key.to_owned()),
-			place: remember("follow.place", || None),
+			place: shared_place(),
 			// Only a one-off render has no session.
 			focus: focus.unwrap_or_else(|| FocusRequest::new()),
 		}
@@ -88,11 +106,16 @@ impl Follow {
 	/// It can come after somebody left the page or signed out. The form is gone
 	/// then, and this does nothing.
 	pub(crate) fn answered(self, at: At) {
-		let place = self.place.try_get_untracked().flatten();
-		if let Some(place) = place.filter(|place| self.holds(place)) {
+		if let Some(place) = self.place() {
 			self.place.set(Some(Place { at, ..place }));
 			self.focus.request();
 		}
+	}
+
+	/// Where somebody is in this form. It's nothing while they are anywhere else.
+	pub(crate) fn place(self) -> Option<Place> {
+		let place = self.place.try_get_untracked().flatten();
+		place.filter(|place| self.holds(place))
 	}
 
 	/// Notes that somebody is in this form now, however they came there.
@@ -196,8 +219,14 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// Whether something with these `words` has a request for the focus.
+	pub(crate) fn leads_to(ui: &WidgetTester, words: &str) -> bool {
+		let asked = found(ui, |props| props.focus_request);
+		asked.iter().any(|(_, said)| said == words)
+	}
+
 	/// Somebody goes to the element with this `label`, by keyboard or by a press.
-	fn go_to(ui: &mut WidgetTester, label: &str) {
+	pub(crate) fn go_to(ui: &mut WidgetTester, label: &str) {
 		let page = ui.surface();
 		let mut inside = Vec::from_iter(page.root());
 		let id = loop {
@@ -248,6 +277,7 @@ pub(crate) mod tests {
 			Waits,
 			OpensAnother,
 			GoesToAnother,
+			GoesBeside,
 			LeavesThePage,
 			SignsOut,
 		}
@@ -255,6 +285,7 @@ pub(crate) mod tests {
 			Then::Waits,
 			Then::OpensAnother,
 			Then::GoesToAnother,
+			Then::GoesBeside,
 			Then::LeavesThePage,
 			Then::SignsOut,
 		] {
@@ -270,10 +301,21 @@ pub(crate) mod tests {
 				let Some(store) = store.get() else {
 					return chrome::Body("Signed out");
 				};
+				provide_context(Session(store.clone()));
 				provide_context(store);
-				View().child(other_form()).child(form())
+				let beside = TextInput().aria_label("Beside the forms");
+				View()
+					.child(other_form())
+					.child(form())
+					.child(beside.on_focus(elsewhere()))
 			};
 			let mut ui = tester_with_height(page, 2400.0);
+			// What hears the answer is from somebody's first visit to a page. It has
+			// to lead them on every later one, too.
+			for visited in [Route::Create, Route::Me] {
+				route.set(visited);
+				ui.pump();
+			}
 			let mut led = Led::default();
 			write(&mut ui);
 			let title = led.to(&ui);
@@ -297,6 +339,7 @@ pub(crate) mod tests {
 					assert_eq!(led.to(&ui), "The other form");
 				}
 				Then::GoesToAnother => go_to(&mut ui, "Other field"),
+				Then::GoesBeside => go_to(&mut ui, "Beside the forms"),
 				// The same form can be there, too.
 				Then::LeavesThePage => route.set(Route::Create),
 				Then::SignsOut => store.set(None),
@@ -319,6 +362,35 @@ pub(crate) mod tests {
 			|props: &NativeProps| props.aria.as_ref()?.live.filter(|live| *live != Live::Off);
 		let found = found(ui, live).into_iter();
 		found.map(|(_, words)| words).collect()
+	}
+
+	/// An App's page keeps its values in a store of its own, and somebody can
+	/// come to it before an answer to another page's form.
+	#[test]
+	fn an_answer_to_another_page_leaves_the_place_on_a_page_with_its_own_store() {
+		let own = Store::default();
+		let mut ui = tester(move || {
+			let other = Follow::of("other");
+			remember("other.sent", || other.here());
+			provide_context(own.clone());
+			let press = |label: &str, press: Box<dyn Fn() + Send + Sync>| {
+				let button = chrome::Quiet::builder().label(label);
+				button.on_press(press).build()
+			};
+			let follow = Follow::of("form");
+			let answer = move || other.answered(At::Answer);
+			View()
+				.child(press("Appeal", Box::new(move || follow.to(At::Form))))
+				.child(press("Answer the other", Box::new(answer)))
+				.child(follow.at(At::Form, chrome::Title("Appeal this decision")))
+		});
+		let mut led = Led::default();
+		ui.tap(&button("Appeal")).unwrap();
+		ui.pump();
+		assert_eq!(led.to(&ui), "Appeal this decision");
+		ui.tap(&button("Answer the other")).unwrap();
+		ui.pump();
+		assert!(led.stays(&ui));
 	}
 
 	/// The page of an action shows its forms in a `For`, which builds them again

@@ -209,15 +209,20 @@ fn decisions(
 		about: about.clone(),
 	});
 	if cases.is_error() {
-		// An appeal was sent, and then the page couldn't read what came of it. So
-		// this has the focus until it can.
+		// This takes the place of every form. So it takes the focus as it appears,
+		// whichever of them somebody is in.
 		let follow = Follow::of("safety");
+		remember_keyed("safety.failed", || follow.answered(At::Answer));
 		let title = follow.at(At::Answer, chrome::Title(l10n.safety_load_failed()));
 		return chrome::failed(title, l10n.dialog_retry(), move || {
+			let from = follow.place();
 			let read = cases.refetch();
 			Executor::spawn_local(async move {
 				read.await;
-				follow.answered(At::Answer);
+				// Back to that decision. They can be at one on another page by now.
+				if follow.place() == from {
+					follow.answered(At::Answer);
+				}
 			});
 		});
 	}
@@ -442,6 +447,7 @@ mod tests {
 	use std::time::Instant;
 
 	use leptoskit::native::KeyPress;
+	use leptoskit::native::NativeEvent;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryScope;
 	use leptoskit::query::try_sleep;
@@ -852,6 +858,126 @@ mod tests {
 			let field = "Why should we look again?";
 			assert_only_leads_who_waits(appeal, write_appeal, field, "Send appeal");
 		}
+	}
+
+	/// A page with two decisions that somebody can appeal, and the server that
+	/// says how they stand while it's not `down`.
+	fn two_decisions(down: &Arc<AtomicBool>) -> (WidgetTester, QueryClient, Led) {
+		let broken = down.clone();
+		let server = QueryScope::new(move |_: Args<ListMyModerationCases>| {
+			std::future::ready(if broken.load(Ordering::SeqCst) {
+				Err(FnError::Server("unavailable".into()))
+			} else {
+				let appealed = now(case("appealed", false), "held");
+				Ok(vec![appealed, case("removed", true)])
+			})
+		})
+		.with_name(query_scope::<ListMyModerationCases>().name());
+		let sent = |_: AppealModeration| std::future::ready(Ok(case("appealed", false)));
+		let scope = MutationScope::new(sent);
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let client = Arc::new(Mutex::new(None));
+		let seen = client.clone();
+		let mut known = Some(vec![case("held", true), case("removed", true)]);
+		let ui = tester_with_height(
+			move || {
+				if let Some(known) = known.take() {
+					let asked = ListMyModerationCases { about: None };
+					let client = use_query_client();
+					client.set_query_data(&server, asked.into(), known);
+					*seen.lock().unwrap() = Some(client);
+				}
+				let another = Follow::of("safety.case-elsewhere");
+				let button = chrome::Quiet::builder()
+					.label("Another page's decision")
+					.on_press(move || another.here());
+				View()
+					.child(decisions(None, scope.clone()))
+					.child(button.build())
+					.child(another.at(At::Answer, chrome::Title("How that stands")))
+			},
+			2400.0,
+		);
+		let client = client.lock().unwrap().take().unwrap();
+		(ui, client, Led::default())
+	}
+
+	/// Presses the "Appeal" at this place among those on the page.
+	fn press_appeal(ui: &mut WidgetTester, place: usize) {
+		let frame = ui.find_all(&button("Appeal"))[place].frame;
+		let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+		let page = ui.surface();
+		page.dispatch_event(page.hit_test(x, y).unwrap(), &NativeEvent::Press);
+		ui.pump();
+	}
+
+	fn appeal_the_first(ui: &mut WidgetTester) {
+		press_appeal(ui, 0);
+		ui.enter_text(&Finder::label("Why should we look again?"), WORDS)
+			.unwrap();
+		ui.pump();
+		ui.tap(&button("Send appeal")).unwrap();
+		crate::test_runtime::advance(Duration::ZERO);
+		ui.pump();
+	}
+
+	/// Long enough for a question to be asked again a few times.
+	fn wait_for_the_page(ui: &mut WidgetTester) {
+		for _ in 0..10 {
+			crate::test_runtime::advance(Duration::from_secs(10));
+			ui.pump();
+		}
+	}
+
+	/// No form is left then, so nobody can stay in theirs.
+	#[test]
+	fn the_focus_goes_there_from_any_decision() {
+		let l10n = L10n::new(&[]);
+		for sends in [true, false] {
+			let down = Arc::new(AtomicBool::new(true));
+			let (mut ui, client, mut led) = two_decisions(&down);
+			if sends {
+				appeal_the_first(&mut ui);
+			} else {
+				drop(client.invalidate_scope(&query_scope::<ListMyModerationCases>()));
+			}
+			// The first one's button is gone while its form is open.
+			press_appeal(&mut ui, usize::from(!sends));
+			assert_eq!(led.to(&ui), "Appeal this decision", "{sends}");
+			wait_for_the_page(&mut ui);
+			assert_eq!(led.to(&ui), l10n.safety_load_failed(), "{sends}");
+
+			// And back to that decision, not to the one that was appealed.
+			down.store(false, Ordering::SeqCst);
+			ui.tap(&button(l10n.dialog_retry())).unwrap();
+			wait_for_the_page(&mut ui);
+			assert_eq!(led.to(&ui), l10n.safety_state("removed"), "{sends}");
+
+			// The next time that it can't be read is another one.
+			down.store(true, Ordering::SeqCst);
+			drop(client.invalidate_scope(&query_scope::<ListMyModerationCases>()));
+			wait_for_the_page(&mut ui);
+			assert_eq!(led.to(&ui), l10n.safety_load_failed(), "{sends}");
+		}
+	}
+
+	#[test]
+	fn trying_again_leaves_whoever_went_on_to_another_decision() {
+		let l10n = L10n::new(&[]);
+		let down = Arc::new(AtomicBool::new(true));
+		let (mut ui, _, mut led) = two_decisions(&down);
+		appeal_the_first(&mut ui);
+		wait_for_the_page(&mut ui);
+		assert_eq!(led.to(&ui), l10n.safety_load_failed());
+		down.store(false, Ordering::SeqCst);
+		ui.tap(&button(l10n.dialog_retry())).unwrap();
+		ui.tap(&button("Another page's decision")).unwrap();
+		wait_for_the_page(&mut ui);
+		assert_eq!(
+			ui.find_all(&Finder::text(l10n.safety_load_failed())).len(),
+			0
+		);
+		assert!(led.stays(&ui));
 	}
 
 	/// The page has nothing else to show then, and the appeal was sent.

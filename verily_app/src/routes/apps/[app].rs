@@ -41,6 +41,7 @@ use verily_shared::Timestamp;
 use super::index::{app_status, check_name, copyable_code, plain_code, refusal, selectable_code};
 use crate::availability;
 use crate::chrome;
+use crate::follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
@@ -346,7 +347,7 @@ where
 			(app.active && app.stopped).then(|| safety::SafetyDecisions(Some(app.id.clone()))),
 		)
 		.children((app.active && app.stopped).then(|| chrome::Body(l10n.apps_stopped_notice())))
-		.child(controls(app, panel, redirect, submit))
+		.child(controls(app, panel, redirect, submit).on_focus(follow::elsewhere()))
 		.child(action_list(app.active, actions))
 		// A revoked App can't send anything.
 		.children(app.active.then(|| example(actions)).flatten())
@@ -1602,6 +1603,7 @@ mod tests {
 	use leptoskit_testing::Widget;
 
 	use super::*;
+	use crate::follow::tests::{go_to, leads_to};
 	use crate::model::ActionFilter;
 	use crate::model::ModerationCaseRow;
 	use crate::partner_test::{
@@ -3742,6 +3744,18 @@ mod tests {
 		]
 		.map(at);
 		assert!(order.is_sorted(), "{lines:?}");
+	}
+
+	/// The answer to the appeal can take a while.
+	#[test]
+	fn whoever_goes_on_to_the_apps_own_fields_is_not_led_back_to_the_appeal() {
+		let mut page = stop_page(true, true, list_stopped);
+		page.press("Appeal", 0);
+		assert!(leads_to(&page.ui, "Appeal this decision"));
+		go_to(&mut page.ui, "App name");
+		page.write("App name", 0, "Hiker’s friend");
+		assert_eq!(page.shows("Appeal this decision"), 1);
+		assert!(!leads_to(&page.ui, "Appeal this decision"));
 	}
 
 	#[test]
