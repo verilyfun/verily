@@ -381,7 +381,7 @@ fn most_calls(kind: &str) -> i64 {
 /// it, so it says no more about Verily's own servers than that webhooks are
 /// down. A name that leads nowhere and one that leads to a private address
 /// share a reason, or an owner could look for names inside Verily's network.
-fn failure(code: &str) -> &'static str {
+pub(crate) fn failure(code: &str) -> &'static str {
 	match code {
 		"timeout" => "timeout",
 		"connection_failed" => "connection_failed",
@@ -390,6 +390,8 @@ fn failure(code: &str) -> &'static str {
 		"fragment_forbidden" | "https_required" | "invalid_url" | "missing_host"
 		| "port_forbidden" | "userinfo_forbidden" => "invalid_url",
 		"webhook_secret_missing" => "no_secret",
+		// Only the answer to a pull check is read, so no event gets this.
+		"response_too_large" => "too_large",
 		"http_client_failed" | "webhook_key_mismatch" => "unavailable",
 		_ => "other",
 	}
@@ -618,6 +620,7 @@ mod tests {
 			("timeout", &["timeout"][..]),
 			("connection_failed", &["connection_failed"]),
 			("tls_failure", &["tls_failed"]),
+			("too_large", &["response_too_large"]),
 			(
 				"host_not_public",
 				&[

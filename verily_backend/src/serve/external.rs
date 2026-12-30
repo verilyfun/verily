@@ -439,6 +439,10 @@ pub async fn request_app_verification(
 		requirement_id: rule.id.to_string(),
 		status: "pending".to_owned(),
 		attempts: 0,
+		calls: 0,
+		last_status_code: None,
+		failure: None,
+		answer: None,
 	}
 	.insert(cx.tx())
 	.await?;

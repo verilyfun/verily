@@ -1932,6 +1932,12 @@ pub struct VerilyAppDeliveryRow {
 	/// status code speaks for an answer. An older server doesn't say.
 	#[serde(default)]
 	pub failure: Option<String>,
+	/// Which answer a question (`attempt.verify`) got: `accepted`, `rejected`,
+	/// `pending`, `confirmed`, `expired` or `closed`. The last three tell what
+	/// became of a `pending` one. `None` for an event, for a question that has
+	/// none yet, and from an older server.
+	#[serde(default)]
+	pub answer: Option<String>,
 	/// When it was first due. An older server doesn't say.
 	#[serde(default)]
 	pub created_at_unix: Option<i64>,
@@ -2116,6 +2122,7 @@ mod tests {
 		}))
 		.unwrap();
 		assert_eq!(call.failure, None);
+		assert_eq!(call.answer, None);
 	}
 
 	#[test]

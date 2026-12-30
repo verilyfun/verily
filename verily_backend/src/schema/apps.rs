@@ -182,7 +182,12 @@ pub struct VerilyAppConfirmationReceiptRow {
 }
 
 /// Outbound pull-check job querying a partner endpoint for an attempt requirement.
-#[table(name = "verily_app_pull_checks", index(attempt_id), index(status))]
+#[table(
+	name = "verily_app_pull_checks",
+	index(attempt_id),
+	index(status),
+	index(app_id, created_at)
+)]
 pub struct VerilyAppPullCheckRow {
 	pub id: Id<VerilyAppPullCheckRow>,
 	#[db(on_delete = cascade)]
@@ -196,7 +201,32 @@ pub struct VerilyAppPullCheckRow {
 		default = "pending"
 	)]
 	pub status: String,
+	/// The calls it took to be answered. Zero until Verily has acted on an
+	/// answer or given up.
 	pub attempts: i64,
+	/// How many times Verily has called about it.
+	#[db(default = 0)]
+	pub calls: i64,
+	/// What the last call was answered with, if it was.
+	pub last_status_code: Option<i64>,
+	/// Why the last answer didn't count, or why there was none. Null otherwise.
+	#[db(one_of(
+		"timeout",
+		"connection_failed",
+		"tls_failure",
+		"host_not_public",
+		"invalid_url",
+		"no_secret",
+		"unavailable",
+		"withheld",
+		"other",
+		"too_large",
+		"invalid_answer"
+	))]
+	pub failure: Option<String>,
+	/// The verdict in the App's own answer.
+	#[db(one_of("accepted", "rejected", "pending"))]
+	pub answer: Option<String>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
