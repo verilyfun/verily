@@ -566,10 +566,19 @@ pub fn Failed(
 	retry: impl Into<String>,
 	on_retry: impl Fn() + Send + Sync + 'static,
 ) -> Element {
+	failed(Title(title), retry, on_retry)
+}
+
+/// [`Failed`], for a title that takes the focus.
+pub(crate) fn failed(
+	title: Element,
+	retry: impl Into<String>,
+	on_retry: impl Fn() + Send + Sync + 'static,
+) -> Element {
 	Card::builder()
 		.seed(91)
 		.children(
-			Fragment::new().with(Title(title)).with(
+			Fragment::new().with(title).with(
 				Quiet::builder()
 					.label(retry.into())
 					.on_press(on_retry)

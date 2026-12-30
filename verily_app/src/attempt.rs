@@ -2,11 +2,11 @@
 //! on the action's page, right after the last proof, and in Me.
 
 use leptoskit::component;
+use leptoskit::native::Live;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
-use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
@@ -19,6 +19,8 @@ use verily_ink::sketches;
 
 use crate::availability;
 use crate::chrome;
+use crate::follow::At;
+use crate::follow::Follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppealReceipt;
@@ -101,15 +103,20 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 		}
 		_ => None,
 	};
+	// Without an appeal, the answer to one that came too late is above.
+	let follow = Follow::of(&appeal_key(&row.id));
+	let answers = |element| follow.at(At::Answer, element);
+	let deadline = deadline.map(chrome::Muted);
+	let (status, deadline) = match (row.appeal, deadline) {
+		(AppealStatus::Unavailable, Some(deadline)) => (status, Some(answers(deadline))),
+		(AppealStatus::Unavailable, None) => (answers(status), None),
+		(_, deadline) => (status, deadline),
+	};
 	let appeal = match row.appeal {
-		AppealStatus::Available => Some(AppealForm(row.id.clone())),
-		AppealStatus::Pending => Some(chrome::Chip(
-			Role::Review,
-			l10n.me_appeal_pending(),
-			seed + 5,
-		)),
-		AppealStatus::Accepted => Some(chrome::Muted(l10n.me_appeal_accepted())),
-		AppealStatus::Rejected => Some(chrome::Muted(l10n.action_appeal_rejected())),
+		AppealStatus::Available => Some(AppealForm(row.id.clone(), false)),
+		AppealStatus::Pending => Some(AppealForm(row.id.clone(), true)),
+		AppealStatus::Accepted => Some(answers(chrome::Muted(l10n.me_appeal_accepted()))),
+		AppealStatus::Rejected => Some(answers(chrome::Muted(l10n.action_appeal_rejected()))),
 		AppealStatus::Unavailable => None,
 	};
 	let is_decided = matches!(row.appeal, AppealStatus::Accepted | AppealStatus::Rejected);
@@ -117,7 +124,7 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 	Fragment::new()
 		.with(status)
 		.with(why(row.status, row.reason, row.no_reward, &l10n).map(chrome::Body))
-		.with(deadline.map(chrome::Muted))
+		.with(deadline)
 		.with(appeal)
 		.with(appeal_answer(answer))
 }
@@ -246,10 +253,26 @@ pub(crate) fn Finished(row: AttemptRow, navigation: Navigation) -> Element {
 	.test_id("own-attempt")
 }
 
-/// Contest one decision: the reason stays on this attempt.
+/// Contest one decision: the reason stays on this attempt. It is `sent` when the
+/// server says so.
 #[component]
-fn AppealForm(attempt_id: String) -> Element {
-	appeal_form(attempt_id, mutation_scope::<SubmitAppeal>())
+fn AppealForm(attempt_id: String, sent: bool) -> Element {
+	if sent {
+		appeal_sent(Follow::of(&appeal_key(&attempt_id)))
+	} else {
+		appeal_form(attempt_id, mutation_scope::<SubmitAppeal>())
+	}
+}
+
+/// The form shows this line before the page is read again, and the page shows it
+/// in the same place afterwards. So the focus stays on it.
+fn appeal_sent(follow: Follow) -> Element {
+	let line = chrome::Chip(Role::Review, use_l10n().me_appeal_pending(), 209);
+	follow.at(At::Answer, line)
+}
+
+fn appeal_key(attempt_id: &str) -> String {
+	format!("me.appeal.{attempt_id}")
 }
 
 /// Asks for everything that says how the attempt stands.
@@ -265,10 +288,11 @@ fn appeal_form(
 	scope: MutationScope<SubmitAppeal, AppealReceipt, FnError>,
 ) -> Element {
 	let l10n = use_l10n();
-	let key = format!("me.appeal.{attempt_id}");
+	let key = appeal_key(&attempt_id);
 	let reason = remember(&format!("{key}.reason"), String::new);
 	let open = remember(&format!("{key}.open"), || false);
 	let sent = remember(&format!("{key}.sent"), || false);
+	let follow = Follow::of(&key);
 	let submit = mutation(
 		&format!("{key}.submit"),
 		scope
@@ -276,43 +300,49 @@ fn appeal_form(
 				sent.set(true);
 				open.set(false);
 				reason.set(String::new());
+				follow.answered(At::Answer);
 				read_again(&args.client).await;
 			})
 			.with_on_error_async(move |args| async move {
-				match args.error.message() {
-					// The form says that its time is over.
-					"appealClosed" => {}
-					// It was appealed on another phone, or decided anew.
-					"alreadyAppealed" | "notRejected" => open.set(false),
-					_ => return,
+				// Its time is over, it was appealed on another phone, or it was decided
+				// anew. The form goes once the page knows. Otherwise it would offer
+				// another appeal for a moment.
+				let news = ["appealClosed", "alreadyAppealed", "notRejected"];
+				if news.contains(&args.error.message()) {
+					read_again(&args.client).await;
+					follow.answered(At::Answer);
 				}
-				read_again(&args.client).await;
 			}),
 	);
 	if sent.get() {
-		return chrome::Chip(Role::Review, l10n.me_appeal_pending(), 209);
+		return appeal_sent(follow);
 	}
 	if !open.get() {
+		let button = chrome::Quiet::builder()
+			.label(l10n.me_appeal())
+			.seed(201)
+			.on_press(move || {
+				open.set(true);
+				follow.to(At::Form);
+			})
+			.build();
 		return View()
 			.class(theme::STACK)
 			.child(chrome::Body(l10n.action_appeal_invite()))
-			.child(
-				chrome::Quiet::builder()
-					.label(l10n.me_appeal())
-					.seed(201)
-					.on_press(move || open.set(true))
-					.build(),
-			);
+			.child(follow.at(At::Button, button))
+			.on_focus(move || follow.here());
 	}
 	let pending = submit.is_pending();
 	// Asking again can't change that the time to appeal has passed.
 	let closed = submit
 		.error()
 		.is_some_and(|error| error.message() == "appealClosed");
-	let disabled = pending || closed || !crate::model::valid_appeal_reason(&reason.get());
+	let ready = !closed && crate::model::valid_appeal_reason(&reason.get());
+	let too_late = closed.then(|| follow.at(At::Answer, chrome::Body(l10n.me_appeal_closed())));
+	let failed = (submit.is_error() && !closed).then(|| chrome::Body(l10n.me_appeal_failed()));
 	View()
 		.class(theme::STACK)
-		.child(chrome::Title(l10n.me_appeal_title()))
+		.child(follow.at(At::Form, chrome::Title(l10n.me_appeal_title())))
 		.child(chrome::Muted(l10n.me_appeal_body()))
 		.child(
 			chrome::Field::builder()
@@ -333,52 +363,56 @@ fn appeal_form(
 		.child(
 			View()
 				.class(theme::STACK)
-				.child(
+				.child(if pending {
+					chrome::Waiting(l10n.me_appeal_send(), true)
+				} else {
 					chrome::Primary::builder()
 						.label(l10n.me_appeal_send())
 						.seed(207)
-						.disabled(disabled)
+						.disabled(!ready)
 						.on_press(move || {
 							if submit.is_pending()
 								|| !crate::model::valid_appeal_reason(&reason.get())
 							{
 								return;
 							}
+							follow.here();
 							submit.mutate(SubmitAppeal {
 								attempt_id: attempt_id.clone(),
 								reason: reason.get().trim().to_owned(),
 							});
 						})
-						.build(),
-				)
+						.build()
+				})
 				.child(
 					chrome::Quiet::builder()
 						.label(l10n.me_appeal_cancel())
 						.seed(211)
 						.disabled(pending)
-						.on_press(move || open.set(false))
+						.on_press(move || {
+							open.set(false);
+							follow.to(At::Button);
+						})
 						.build(),
 				),
 		)
-		.child(Show(
-			move || submit.is_error(),
-			move || {
-				chrome::Body(if closed {
-					l10n.me_appeal_closed()
-				} else {
-					l10n.me_appeal_failed()
-				})
-			},
-		))
+		.children(too_late)
+		// It's there while it is empty, so that a screen reader says what comes. The
+		// focus stays on the button then.
+		.child(View().aria_live(Live::Polite).children(failed))
+		.on_focus(move || follow.here())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::partner_test::{button, tester};
-	use leptoskit::query::use_query_client;
+	use crate::follow::tests::{Led, announced, assert_only_leads_who_waits};
+	use crate::partner_test::{ButtonState, button, tester};
+	use crate::state::use_visit_query;
+	use leptoskit::query::{QueryScope, try_sleep, use_query_client};
 	use leptoskit_testing::{Finder, WidgetTester};
 	use std::sync::{Arc, Mutex};
+	use std::time::Duration;
 
 	fn row() -> AttemptRow {
 		AttemptRow {
@@ -490,12 +524,7 @@ mod tests {
 			});
 			appeal_form("attempt".into(), scope.clone())
 		});
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		tester
-			.enter_text(&Finder::label("What should they know?"), "Please check it.")
-			.unwrap();
-		tester.pump();
+		write_appeal(&mut tester);
 		tester.tap(&button("Send appeal")).unwrap();
 		crate::test_runtime::settle();
 		tester.pump();
@@ -518,23 +547,177 @@ mod tests {
 		assert!(!tester.tree().contains("Please try again."));
 		let send = tester.find(&button("Send appeal")).unwrap();
 		assert_eq!(send.props.enabled, Some(false));
+		let mut led = Led::default();
+		assert_eq!(led.to(&tester), "The time to appeal this has passed.");
+		// Whoever is led there hears it already.
+		assert_eq!(announced(&tester), [""]);
 		assert_eq!(again, [true; 2]);
 	}
 
-	/// The attempt says how its appeal stands, once it's read again.
+	/// The page reads the attempt again after an appeal, and then this says what
+	/// came of it.
+	#[test]
+	fn the_focus_goes_to_how_an_appealed_attempt_stands() {
+		let until = Some("2026-01-03T09:00:30Z".to_owned());
+		for (status, appeal, appeal_until, said) in [
+			(
+				AttemptStatus::Rejected,
+				AppealStatus::Pending,
+				until.clone(),
+				"Appeal sent · waiting for the creator",
+			),
+			(
+				AttemptStatus::Rejected,
+				AppealStatus::Unavailable,
+				until.clone(),
+				"You could appeal this until 3 January, 09:00 UTC.",
+			),
+			(
+				AttemptStatus::Rejected,
+				AppealStatus::Rejected,
+				until,
+				"Your appeal was read and the decision stands.",
+			),
+			(
+				AttemptStatus::Verified,
+				AppealStatus::Accepted,
+				None,
+				"Appeal accepted",
+			),
+			(
+				AttemptStatus::PendingReview,
+				AppealStatus::Unavailable,
+				None,
+				"With a reviewer",
+			),
+		] {
+			let row = AttemptRow {
+				status,
+				appeal,
+				appeal_until,
+				..row()
+			};
+			let mut asks = true;
+			let ui = tester(move || {
+				if std::mem::take(&mut asks) {
+					Follow::of(&appeal_key(&row.id)).to(At::Answer);
+				}
+				View().children(standing(&row, 3))
+			});
+			assert_eq!(Led::default().to(&ui), said, "{status:?} {appeal:?}");
+		}
+	}
+
+	#[test]
+	fn a_refusal_that_says_nothing_new_leaves_the_page_as_it_is() {
+		let (tester, again) = refused_appeal("private diagnostic");
+		assert_eq!(again, [false; 2]);
+		let failed = Finder::text("We couldn't send your appeal. Please try again.");
+		assert!(tester.find(&failed).is_ok());
+		assert!(tester.find(&button("Send appeal")).is_ok());
+	}
+
+	/// The attempt says how its appeal stands, once it's read again. Until then,
+	/// the page doesn't offer another appeal.
 	#[test]
 	fn an_attempt_that_was_appealed_or_decided_meanwhile_is_read_again() {
-		for (code, stays) in [
-			("alreadyAppealed", false),
-			("notRejected", false),
-			("private diagnostic", true),
+		let appealed = AttemptRow {
+			appeal: AppealStatus::Pending,
+			..row()
+		};
+		let reviewed = AttemptRow {
+			status: AttemptStatus::PendingReview,
+			appeal: AppealStatus::Unavailable,
+			appeal_until: None,
+			..row()
+		};
+		for (code, stands, said) in [
+			(
+				"alreadyAppealed",
+				appealed,
+				"Appeal sent · waiting for the creator",
+			),
+			("notRejected", reviewed, "With a reviewer"),
 		] {
-			let (tester, again) = refused_appeal(code);
-			assert_eq!(again, [!stays; 2], "{code}");
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			let answer = Arc::new(Mutex::new(Err(FnError::Server("unavailable".into()))));
+			let server = answer.clone();
+			let server = QueryScope::new(move |_: Args<ListMyAttempts>| {
+				let answer = server.lock().unwrap().clone();
+				async move {
+					let _ = try_sleep(Duration::from_secs(1)).await;
+					answer
+				}
+			})
+			.with_name(query_scope::<ListMyAttempts>().name());
+			let scope = MutationScope::new(move |_: SubmitAppeal| {
+				std::future::ready(Err::<AppealReceipt, _>(FnError::Server(code.into())))
+			});
+			let mut known = Some(vec![AttemptRow {
+				appeal: AppealStatus::Available,
+				..row()
+			}]);
+			let mut ui = tester(move || {
+				if let Some(known) = known.take() {
+					use_query_client().set_query_data(&server, ListMyAttempts {}.into(), known);
+				}
+				let attempts = use_visit_query(ListMyAttempts {});
+				let attempt = attempts.data().unwrap().remove(0);
+				if attempt.appeal == AppealStatus::Available {
+					appeal_form(attempt.id, scope.clone())
+				} else {
+					View().children(standing(&attempt, 3))
+				}
+			});
+			let mut led = Led::default();
+			write_appeal(&mut ui);
+			assert_eq!(led.to(&ui), "Appeal this decision");
 			let failed = Finder::text("We couldn't send your appeal. Please try again.");
-			assert_eq!(tester.find_all(&failed).len(), usize::from(stays), "{code}");
-			let send = tester.find_all(&button("Send appeal"));
-			assert_eq!(send.len(), usize::from(stays), "{code}");
+			let send = |ui: &mut WidgetTester| {
+				ui.tap(&button("Send appeal")).unwrap();
+				crate::test_runtime::advance(Duration::ZERO);
+				ui.pump();
+				let send = ui.find(&button("Send appeal")).unwrap();
+				assert_eq!(ButtonState::of(&send), ButtonState::BUSY, "{code}");
+				assert!(led.stays(ui), "{code}");
+				for _ in 0..30 {
+					crate::test_runtime::advance(Duration::from_secs(1));
+					ui.pump();
+				}
+			};
+			send(&mut ui);
+			assert!(ui.find(&failed).is_ok(), "{code}");
+			*answer.lock().unwrap() = Ok(vec![stands]);
+			send(&mut ui);
+			assert_eq!(led.to(&ui), said, "{code}");
+			assert!(ui.find(&button("Send appeal")).is_err(), "{code}");
+		}
+	}
+
+	fn write_appeal(ui: &mut WidgetTester) {
+		ui.tap(&button("Appeal")).unwrap();
+		ui.pump();
+		ui.enter_text(&Finder::label("What should they know?"), "Please check it.")
+			.unwrap();
+		ui.pump();
+	}
+
+	#[test]
+	fn a_late_answer_only_leads_who_waits_for_it() {
+		for refused in [None, Some("appealClosed")] {
+			let scope = MutationScope::new(move |_: SubmitAppeal| async move {
+				let _ = try_sleep(Duration::from_secs(1)).await;
+				let refused = refused.map(|code| FnError::Server(code.into()));
+				refused.map_or(
+					Ok(AppealReceipt {
+						id: "stored".into(),
+					}),
+					Err,
+				)
+			});
+			let appeal = move || appeal_form("attempt".into(), scope.clone());
+			let field = "What should they know?";
+			assert_only_leads_who_waits(appeal, write_appeal, field, "Send appeal");
 		}
 	}
 
@@ -729,8 +912,11 @@ mod tests {
 		tester.pump();
 		let shared = "Whoever decides your appeal can open your proof until it's decided.";
 		assert!(tester.tree().contains(shared));
+		let mut led = Led::default();
+		assert_eq!(led.to(&tester), "Appeal this decision");
 		tester.tap(&button("Cancel")).unwrap();
 		tester.pump();
+		assert_eq!(led.to(&tester), "Appeal");
 		assert!(
 			tester
 				.find_all(&Finder::label("What should they know?"))
@@ -738,6 +924,7 @@ mod tests {
 		);
 		tester.tap(&button("Appeal")).unwrap();
 		tester.pump();
+		assert_eq!(led.to(&tester), "Appeal this decision");
 		assert_eq!(
 			tester
 				.find(&Finder::label("What should they know?"))
@@ -810,11 +997,15 @@ mod tests {
 			)
 			.unwrap();
 		tester.pump();
+		assert_eq!(announced(&tester), [""]);
+		let mut led = Led::default();
+		assert_eq!(led.to(&tester), "Appeal this decision");
 		tester.tap(&button("Send appeal")).unwrap();
-		settle(
-			&mut tester,
-			"We couldn't send your appeal. Please try again.",
-		);
+		let failed = "We couldn't send your appeal. Please try again.";
+		settle(&mut tester, failed);
+		assert_eq!(announced(&tester), [failed]);
+		// The focus is on the button by now.
+		assert!(led.stays(&tester));
 		assert_eq!(
 			tester
 				.find(&Finder::label("What should they know?"))
@@ -841,14 +1032,11 @@ mod tests {
 			}))
 		});
 		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		tester
-			.enter_text(&Finder::label("What should they know?"), "Please check it.")
-			.unwrap();
-		tester.pump();
+		write_appeal(&mut tester);
 		tester.tap(&button("Send appeal")).unwrap();
 		settle(&mut tester, "Appeal sent · waiting for the creator");
+		let mut led = Led::default();
+		assert_eq!(led.to(&tester), "Appeal sent · waiting for the creator");
 		assert_eq!(
 			*rendered_on.lock().unwrap(),
 			Some(std::thread::current().id()),
@@ -862,15 +1050,11 @@ mod tests {
 			std::future::pending::<Result<AppealReceipt, leptoskit::rpc::FnError>>()
 		});
 		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		tester
-			.enter_text(&Finder::label("What should they know?"), "Please check it.")
-			.unwrap();
-		tester.pump();
+		write_appeal(&mut tester);
 		tester.tap(&button("Send appeal")).unwrap();
 		tester.pump();
-		assert!(tester.tap(&button("Send appeal")).is_err());
+		let send = tester.find(&button("Send appeal")).unwrap();
+		assert_eq!(ButtonState::of(&send), ButtonState::BUSY);
 		assert!(tester.tap(&button("Cancel")).is_err());
 		assert!(
 			tester

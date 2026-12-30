@@ -172,7 +172,9 @@ pub(crate) struct Session(pub(crate) Store);
 ///
 /// A `FocusRequest` has to be made in a closure. LeptosKit goes by the line
 /// that asks for one, and `FocusRequest::new` on its own is the same line
-/// everywhere, so two parts of a page could end up with one request.
+/// everywhere, so two parts of a page could end up with one request. The page
+/// itself has to make it, too: one made in a `Show` or a `For` is gone as soon
+/// as that builds again.
 pub fn remember<T>(key: &str, init: impl FnOnce() -> T) -> RwSignal<T>
 where
 	T: Send + Sync + 'static,

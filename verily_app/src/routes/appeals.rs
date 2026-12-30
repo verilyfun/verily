@@ -27,6 +27,7 @@ use crate::appeal_proof::use_appealed;
 use crate::attempt::appeal_answer;
 use crate::availability;
 use crate::chrome;
+use crate::follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppealItem;
@@ -400,6 +401,7 @@ fn review_card(
 				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 			)),
 	)
+	.on_focus(follow::elsewhere())
 }
 
 /// What a decided appeal changes for the one who decides: the list, and the
@@ -476,7 +478,10 @@ mod tests {
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::follow::tests::{go_to, leads_to};
 	use crate::l10n::L10n;
+	use crate::model::ModerationCaseRow;
+	use crate::ops::ListMyModerationCases;
 	use crate::partner_test::{
 		ButtonState, Visit, any_action, any_escrow, assert_one_request_per_press, button, tester,
 	};
@@ -676,6 +681,37 @@ mod tests {
 			ListReviewAppeals { after }.into(),
 			rows,
 		);
+	}
+
+	/// The answer to their own appeal can take a while.
+	#[test]
+	fn whoever_goes_on_to_answer_an_appeal_is_not_led_back_to_their_own() {
+		let mut page = Visit::open(Route::Appeals, |client| {
+			list_after(client, None, vec![appeal("gate")]);
+			crate::appeal_proof::answer_without_recordings(client, "gate");
+			let held = ModerationCaseRow {
+				id: "case".into(),
+				target_kind: "action".into(),
+				target_id: "mural".into(),
+				reason: "privacy".into(),
+				status: "held".into(),
+				notes: None,
+				held: true,
+				can_appeal: true,
+				owned: true,
+				title: Some("Mural crossing".into()),
+			};
+			let own = ListMyModerationCases { about: None };
+			let scope = query_scope::<ListMyModerationCases>();
+			client.set_query_data(&scope, own.into(), vec![held]);
+		});
+		page.press("Appeal", 0);
+		assert!(leads_to(&page.ui, "Appeal this decision"));
+		let note = L10n::new(&[]).appeals_note_label();
+		go_to(&mut page.ui, note);
+		page.write(note, 0, "I looked again.");
+		assert_eq!(page.shows("Appeal this decision"), 1);
+		assert!(!leads_to(&page.ui, "Appeal this decision"));
 	}
 
 	#[test]
