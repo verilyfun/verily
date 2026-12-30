@@ -1139,6 +1139,10 @@ async fn app_dto(
 		.keys(&row)
 		.ok()
 		.and_then(|keys| keys.previous_until(Utc::now()));
+	let stopped = !held_targets(connection, "app", [row.id.to_string()])
+		.await
+		.map_err(db)?
+		.is_empty();
 	Ok(VerilyAppDto {
 		id: row.id.to_string(),
 		webhook_signed: row.webhook_identity().is_some(),
@@ -1149,6 +1153,7 @@ async fn app_dto(
 		slug: row.slug,
 		webhook_url: row.webhook_url,
 		active: row.active,
+		stopped,
 		key_prefix,
 		keys,
 		redirect_uris: uris,

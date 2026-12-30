@@ -320,6 +320,7 @@ mod tests {
 	use crate::ops::ListMyActions;
 	use crate::ops::ListMyApps;
 	use crate::ops::ListMyAttempts;
+	use crate::ops::ListMyModerationCases;
 	use crate::partner_test::assert_asks_once;
 	use crate::routes::AppDetail;
 	use crate::routes::Capture;
@@ -484,6 +485,8 @@ mod tests {
 		assert_asks_once(Route::Me, |_| {}, CountWaitingAppeals {}, 1);
 		assert_asks_once(Route::Apps, |_| {}, ListMyApps {}, Vec::new());
 		assert_asks_once(app.into(), |_| {}, ListMyApps {}, Vec::new());
+		let decisions = ListMyModerationCases { about: None };
+		assert_asks_once(Route::Appeals, |_| {}, decisions, Vec::new());
 
 		// A browser can't capture, and says how the attempt goes on instead.
 		let _browser = handoff::on(Device::Browser);

@@ -1192,6 +1192,7 @@ pub(super) mod tests {
 			signing_secret_state: None,
 			previous_secret_until_unix: None,
 			active: true,
+			stopped: false,
 			key_prefix: String::new(),
 			keys: Vec::new(),
 			redirect_uris: Vec::new(),

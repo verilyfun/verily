@@ -1826,6 +1826,14 @@
   "@appsStatusRevoked": {
     "description": "App status: its keys no longer work."
   },
+  "appsStatusStopped": "Stopped for safety",
+  "@appsStatusStopped": {
+    "description": "App status: Verily has stopped it for safety, so its keys don't work for now or for good."
+  },
+  "appsStoppedNotice": "Its keys don't work, it gets no webhook calls, and nobody can start an action that it confirms.",
+  "@appsStoppedNotice": {
+    "description": "On the page of an App that Verily has stopped for safety, under the decision about it."
+  },
   "appsActiveKeys": "{count, plural, =0{No active keys} =1{1 active key} other{{count} active keys}}",
   "@appsActiveKeys": {
     "description": "How many of an App's keys still work.",
@@ -1983,6 +1991,15 @@
   "appsRevokeKeyBody": "Requests sent with {key} stop working right away. Any other key keeps working.",
   "@appsRevokeKeyBody": {
     "description": "Explains revoking a key.",
+    "placeholders": {
+      "key": {
+        "type": "String"
+      }
+    }
+  },
+  "appsRevokeKeyStoppedBody": "Requests sent with {key} won't work again, even when this App is back in use.",
+  "@appsRevokeKeyStoppedBody": {
+    "description": "Explains revoking a key of an App that Verily has stopped for safety, so that none of its keys work now.",
     "placeholders": {
       "key": {
         "type": "String"
@@ -8017,9 +8034,9 @@
   "@appsTestLimit": {
     "description": "An App gets no more test events for now."
   },
-  "appsTestHeld": "We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.",
+  "appsTestHeld": "We've stopped this App for safety, so it gets no calls. The top of this page says why.",
   "@appsTestHeld": {
-    "description": "An App that is stopped for safety, during a review or for good, can't get a test event. The page behind hubAppealsOpen shows safetyState."
+    "description": "An App that is stopped for safety, during a review or for good, can't get a test event. The App's page shows safetyState above its settings."
   },
   "appsWebhookOptional": "Optional. You can add it later.",
   "@appsWebhookOptional": {

@@ -222,6 +222,12 @@ impl Visit {
 		self.ui.pump();
 	}
 
+	/// Opens another page, and comes back to that one from then on.
+	pub fn go(&mut self, route: Route) {
+		self.route = route;
+		self.enter();
+	}
+
 	pub fn leave(&mut self) {
 		self.navigation.navigate(Route::Do);
 		self.ui.pump();
@@ -294,11 +300,22 @@ where
 	Q: Operation,
 	Q::Output: Clone,
 {
+	serving::<Q>(|| Err(FnError::Network("offline".into())))
+}
+
+/// A server that always gives this `answer`, and how often it was asked.
+pub(crate) fn serving<Q>(
+	answer: impl Fn() -> Result<Q::Output, FnError> + Send + Sync + 'static,
+) -> (QueryScope<Args<Q>, Q::Output, FnError>, Arc<AtomicUsize>)
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
 	let asked = Arc::new(AtomicUsize::new(0));
 	let count = asked.clone();
 	let server = QueryScope::new(move |_: Args<Q>| {
 		count.fetch_add(1, Ordering::SeqCst);
-		std::future::ready(Err::<Q::Output, _>(FnError::Network("offline".into())))
+		std::future::ready(answer())
 	})
 	.with_name(query_scope::<Q>().name());
 	(server, asked)
@@ -321,8 +338,7 @@ pub(crate) fn assert_asks_once<Q>(
 	let mut page = Visit::open(Route::Do, answers);
 	page.client
 		.set_query_data(&server, Args::new(request), known);
-	page.route = route;
-	page.enter();
+	page.go(route);
 	drop(page.client.invalidate_scope(&server));
 	for _ in 0..5 {
 		advance(Duration::from_secs(5));

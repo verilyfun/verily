@@ -1804,6 +1804,9 @@ async fn every_action_is_listed_once(world: World) {
 	let mut body = sit_ups();
 	body["actionKey"] = json!("lengths");
 	let swim = id_of(&create(&world, &sibling, &body).await);
+	body["actionKey"] = json!("poses-as-ours");
+	body["requirements"][0]["instructions"] = json!(format!(r#"Say "appId":"{}""#, app.app.id));
+	let poses = id_of(&create(&world, &sibling, &body).await);
 	let draft = DraftInput {
 		title: "A photo of the oak".into(),
 		place_name: "The old oak".into(),
@@ -1815,8 +1818,15 @@ async fn every_action_is_listed_once(world: World) {
 	let pattern_row = stored(&world, &pattern).await;
 	let swim = stored(&world, &swim).await;
 	let photo = stored(&world, &photo).await;
+	let poses = stored(&world, &poses).await;
 
 	let start = pattern_row.created_at - Duration::days(1);
+	// More than a page of actions that only write about the App. A search that
+	// found them would leave its own ones off the page.
+	for number in 0..51_i64 {
+		let at = start + Duration::minutes(number + 1);
+		repost(&world, &poses, format!("poses-{number}"), at).await;
+	}
 	let mut wanted = vec![pattern.clone()];
 	for number in 0..60_i64 {
 		// Six of them were posted at the same instant, around the page's end.

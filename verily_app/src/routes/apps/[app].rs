@@ -61,6 +61,7 @@ use crate::ops::ListAvailableActions;
 use crate::ops::ListMyActions;
 use crate::ops::ListMyApps;
 use crate::ops::ListMyAttempts;
+use crate::ops::ListMyModerationCases;
 use crate::ops::RemoveAppRedirectUri;
 use crate::ops::RevokeAppKey;
 use crate::ops::RotateAppKey;
@@ -72,6 +73,7 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
 use crate::routes::link::Link;
+use crate::safety;
 use crate::state::query_scope;
 use crate::state::remember;
 use crate::state::use_rpc_query;
@@ -269,7 +271,7 @@ where
 						.children(current.as_ref().map(|app| {
 							View()
 								.class("flex flex-col gap-2")
-								.child(app_status(app.active))
+								.child(app_status(app))
 								.child(plain_code(app.slug.clone()))
 						}))
 						.child(chrome::Quiet(
@@ -336,6 +338,10 @@ where
 	let actions = actions(app.id.clone());
 	View()
 		.class(theme::STACK)
+		.children(
+			(app.active && app.stopped).then(|| safety::SafetyDecisions(Some(app.id.clone()))),
+		)
+		.children((app.active && app.stopped).then(|| chrome::Body(l10n.apps_stopped_notice())))
 		.child(controls(app, panel, redirect, submit))
 		.child(action_list(app.active, actions))
 		// A revoked App can't send anything.
@@ -349,7 +355,7 @@ where
 /// Reads the creator's Apps again, which is what the answer waits for. Whether
 /// people can start an action, or go on with one, depends on its App. So every page
 /// that offers one, says where it stands or waits for the App is read again, too.
-fn refresh(client: &QueryClient) -> Refetches {
+pub(crate) fn refresh(client: &QueryClient) -> Refetches {
 	drop(client.invalidate_scope(&query_scope::<ListAppActions>()));
 	drop(client.invalidate_scope(&query_scope::<ListMyActions>()));
 	drop(client.invalidate_scope(&query_scope::<GetAction>()));
@@ -567,7 +573,11 @@ fn confirmation(
 			last_use = key_last_use(key, l10n);
 			(
 				l10n.apps_revoke_key_title().into(),
-				l10n.apps_revoke_key_body(&key.prefix),
+				if app.stopped {
+					l10n.apps_revoke_key_stopped_body(&key.prefix)
+				} else {
+					l10n.apps_revoke_key_body(&key.prefix)
+				},
 				l10n.apps_revoke_confirm(),
 			)
 		}
@@ -675,6 +685,7 @@ fn webhook(
 				}),
 			);
 			webhook_test(
+				app.stopped,
 				webhook.get().trim() != saved,
 				move || matches!(panel.get(), Panel::Pending(_)),
 				last_test(),
@@ -1267,6 +1278,8 @@ enum Test {
 	Late,
 	/// Verily didn't send it.
 	Refused(&'static str),
+	/// Verily didn't send it, because it has stopped the App for safety.
+	Stopped,
 }
 
 fn last_test() -> LastTest {
@@ -1276,9 +1289,11 @@ fn last_test() -> LastTest {
 /// The button that sends a test to the saved address, and what came of it. It's
 /// off while the page is `changing` the App, so that the answer is about what
 /// that leaves. A press asks again, as it can come before the page shows that.
+/// Whether the App is `stopped` can change after the answer.
 ///
 /// `send` asks for one and answers with its id. `look` reads the App's calls.
 fn webhook_test<S, L>(
+	stopped: bool,
 	unsaved: bool,
 	changing: impl Fn() -> bool + Send + Sync + 'static,
 	last: LastTest,
@@ -1308,15 +1323,29 @@ where
 		let (sent, look, client) = (send(), look.clone(), client.clone());
 		Executor::spawn_local(async move {
 			let result = async {
-				match sent.await {
+				let answer = sent.await;
+				let refused = answer.as_ref().err().map(FnError::message);
+				let held = refused == Some("safetyHold");
+				if held {
+					// The last answer can be from before this hold, and then it has no
+					// reason.
+					drop(client.invalidate_scope(&query_scope::<ListMyModerationCases>()));
+				}
+				let news = match refused {
+					Some("safetyHold" | "appInactive") => true,
+					// The server only gets this far when the App isn't stopped.
+					None | Some("tooManyTests") => stopped,
+					Some(_) => false,
+				};
+				if news {
+					// The rest of the page doesn't know yet, and says so together with
+					// this.
+					refresh(&client).await;
+				}
+				match answer {
 					Ok(id) => follow(&id, look, waiting).await,
-					Err(error) => {
-						if error.message() == "appInactive" {
-							// The rest of the page doesn't know yet that it's revoked.
-							drop(refresh(&client));
-						}
-						Test::Refused(refusal(l10n, &error, l10n.error_generic()))
-					}
+					Err(_) if held => Test::Stopped,
+					Err(error) => Test::Refused(refusal(l10n, &error, l10n.error_generic())),
 				}
 			};
 			let result = patiently(result).await;
@@ -1346,6 +1375,7 @@ where
 		}),
 		Test::Late => Some(chrome::Body(l10n.apps_test_late()).role(AriaRole::Status)),
 		Test::Refused(why) => Some(chrome::Body(why).role(AriaRole::Alert)),
+		Test::Stopped => stopped.then(|| chrome::Body(l10n.apps_test_held()).role(AriaRole::Alert)),
 	};
 	View()
 		.class("flex flex-col gap-2")
@@ -1518,9 +1548,12 @@ fn moment(unix: i64, l10n: L10n) -> Option<String> {
 mod tests {
 	use std::cell::RefCell;
 	use std::sync::Mutex;
+	use std::sync::atomic::AtomicBool;
+	use std::sync::atomic::Ordering;
 
 	use leptoskit::native::NativeKind;
 	use leptoskit::query::QueryFilter;
+	use leptoskit::query::QueryScope;
 	use leptoskit::reactive::Owner;
 	use leptoskit::rpc::Operation;
 	use leptoskit_testing::Finder;
@@ -1528,8 +1561,10 @@ mod tests {
 
 	use super::*;
 	use crate::model::ActionFilter;
+	use crate::model::ModerationCaseRow;
 	use crate::partner_test::{
-		ButtonState, Visit, any_action, button, copied, credential_count, serve_from, tester,
+		ButtonState, Visit, any_action, assert_asks_once, button, copied, credential_count,
+		serve_from, serving, tester,
 	};
 
 	/// A working key, from a server that doesn't say when anything happened.
@@ -1550,6 +1585,7 @@ mod tests {
 			name: "Hiker".into(),
 			slug: "hiker".into(),
 			active,
+			stopped: false,
 			webhook_url: None,
 			webhook_signed: true,
 			signing_secret_state: None,
@@ -2961,6 +2997,8 @@ mod tests {
 		calls: Arc<Mutex<Vec<VerilyAppDeliveryRow>>>,
 		/// Whether the page is still open, once it is.
 		visit: Arc<Mutex<Option<RwSignal<bool>>>>,
+		/// Whether the App is stopped for safety, which it is at first.
+		stopped: Arc<Mutex<Option<RwSignal<bool>>>>,
 		client: Arc<Mutex<Option<QueryClient>>>,
 	}
 
@@ -2993,28 +3031,70 @@ mod tests {
 			crate::test_runtime::set_clock(1_798_231_585_000);
 			let fake = self.clone();
 			tester(move || {
-				let (sending, looking) = (fake.clone(), fake.clone());
 				*fake.visit.lock().unwrap() = Some(crate::partner_visit_active());
 				*fake.client.lock().unwrap() = Some(use_query_client());
-				webhook_test(
-					unsaved,
-					|| false,
-					remember("test", || (0, Test::Ready)),
-					move || {
-						*sending.sent.lock().unwrap() += 1;
-						let answer = sending.accepts.lock().unwrap().clone();
-						async move {
-							match answer {
-								Some(answer) => answer,
-								None => std::future::pending().await,
-							}
+				let stopped = remember("stopped", || true);
+				*fake.stopped.lock().unwrap() = Some(stopped);
+				fake.part(stopped.get(), unsaved)
+			})
+		}
+
+		fn part(&self, stopped: bool, unsaved: bool) -> Element {
+			let (sending, looking) = (self.clone(), self.clone());
+			webhook_test(
+				stopped,
+				unsaved,
+				|| false,
+				remember("test", || (0, Test::Ready)),
+				move || {
+					*sending.sent.lock().unwrap() += 1;
+					let answer = sending.accepts.lock().unwrap().clone();
+					async move {
+						match answer {
+							Some(answer) => answer,
+							None => std::future::pending().await,
 						}
-					},
-					move || {
-						*looking.looks.lock().unwrap() += 1;
-						std::future::ready(looking.calls.lock().unwrap().clone())
-					},
-				)
+					}
+				},
+				move || {
+					*looking.looks.lock().unwrap() += 1;
+					std::future::ready(looking.calls.lock().unwrap().clone())
+				},
+			)
+		}
+
+		/// That part under the status and the decision, on a page that knows the
+		/// App and the `reasons` from before. The server takes a second to say
+		/// how the App is `now`.
+		fn under(
+			&self,
+			[known, now]: [VerilyAppRow; 2],
+			reasons: [Vec<ModerationCaseRow>; 2],
+		) -> leptoskit_testing::WidgetTester {
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			let apps = QueryScope::new(move |_: Args<ListMyApps>| {
+				let now = now.clone();
+				async move {
+					let _ = try_sleep(Duration::from_secs(1)).await;
+					Ok::<_, FnError>(vec![now])
+				}
+			})
+			.with_name(query_scope::<ListMyApps>().name());
+			let [before, after] = reasons;
+			let (cases, _) = serving::<ListMyModerationCases>(move || Ok(after.clone()));
+			let (fake, mut known) = (self.clone(), Some((known, before)));
+			tester(move || {
+				if let Some((app, reasons)) = known.take() {
+					let client = use_query_client();
+					client.set_query_data(&apps, ListMyApps {}.into(), vec![app]);
+					client.set_query_data(&cases, moderation_key(), reasons);
+				}
+				let app = use_visit_query(ListMyApps {}).data().unwrap().remove(0);
+				let decisions = app.active && app.stopped;
+				View()
+					.child(app_status(&app))
+					.children(decisions.then(|| safety::SafetyDecisions(Some(app.id.clone()))))
+					.child(fake.part(app.stopped, false))
 			})
 		}
 	}
@@ -3156,7 +3236,7 @@ mod tests {
 			),
 			(
 				"safetyHold",
-				"We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.",
+				"We've stopped this App for safety, so it gets no calls. The top of this page says why.",
 			),
 			(
 				"webhooksUnavailable",
@@ -3184,11 +3264,16 @@ mod tests {
 	}
 
 	#[test]
-	fn a_test_of_a_revoked_app_reads_your_apps_again() {
+	fn a_test_of_a_revoked_or_stopped_app_reads_your_apps_again() {
 		for (code, text, again) in [
 			(
 				"appInactive",
 				"This app was revoked. Its keys no longer work and people can no longer link their accounts to it.",
+				true,
+			),
+			(
+				"safetyHold",
+				"We've stopped this App for safety, so it gets no calls. The top of this page says why.",
 				true,
 			),
 			(
@@ -3210,6 +3295,88 @@ mod tests {
 			assert_eq!(apps.unwrap().meta.is_invalidated, again, "{code}");
 			assert_eq!(outdated(&client), [again; 7], "{code}");
 		}
+	}
+
+	/// Whoever presses the button finds out that the App isn't as the page says.
+	#[test]
+	fn a_test_is_answered_together_with_the_apps_new_status() {
+		const HELD: &str = "We've stopped this App for safety, so it gets no calls. The top of this page says why.";
+		const REVOKED: &str = "This app was revoked. Its keys no longer work and people can no longer link their accounts to it.";
+		const MANY: &str = "You've sent 10 tests in 10 minutes. Try again in a few minutes.";
+		let is = |active, stopped| VerilyAppRow {
+			stopped,
+			..app(active)
+		};
+		let refused = |code: &str| Err(FnError::Server(code.into()));
+		let (works, stopped, gone) = (is(true, false), is(true, true), is(false, false));
+		for (answer, apps, reasons, [before, after], said) in [
+			(
+				Ok("first".into()),
+				[stopped.clone(), works.clone()],
+				[vec![held()], vec![]],
+				[STOPPED, "Active"],
+				WAITING,
+			),
+			(
+				refused("tooManyTests"),
+				[stopped.clone(), works.clone()],
+				[vec![held()], vec![]],
+				[STOPPED, "Active"],
+				MANY,
+			),
+			// It was stopped before, and that ended just now.
+			(
+				refused("safetyHold"),
+				[works.clone(), stopped],
+				[vec![], vec![held()]],
+				["Active", STOPPED],
+				HELD,
+			),
+			(
+				refused("appInactive"),
+				[works, gone],
+				[vec![], vec![]],
+				["Active", "Revoked"],
+				REVOKED,
+			),
+		] {
+			let server = Fake::default();
+			server.accept(answer);
+			let mut ui = server.under(apps, reasons);
+			let shows = |ui: &leptoskit_testing::WidgetTester, status, said| {
+				let lines = lines(ui);
+				assert_eq!(lines.first().map(String::as_str), Some(status), "{lines:?}");
+				assert_eq!(lines.last().map(String::as_str), Some(said), "{lines:?}");
+				let why = lines.iter().any(|line| line == DECISION);
+				assert_eq!(why, status == STOPPED, "{lines:?}");
+			};
+			ui.tap(&button(SEND)).unwrap();
+			wait(&mut ui, 0);
+			shows(&ui, before, WAITING);
+			wait(&mut ui, 1);
+			wait(&mut ui, 0);
+			shows(&ui, after, said);
+
+			server.list([answered("webhook.test", "delivered", 204)]);
+			wait(&mut ui, 1);
+			if said == WAITING {
+				shows(&ui, after, "It works. Your server answered HTTP 204.");
+			}
+		}
+	}
+
+	/// The top of the page has no reason any more either.
+	#[test]
+	fn a_refused_test_calls_an_app_stopped_only_while_it_is() {
+		let server = Fake::default();
+		server.accept(Err(FnError::Server("safetyHold".into())));
+		let mut ui = server.open(false);
+		ui.tap(&button(SEND)).unwrap();
+		wait(&mut ui, 0);
+		assert_eq!(lines(&ui).len(), 2);
+		server.stopped.lock().unwrap().unwrap().set(false);
+		wait(&mut ui, 0);
+		assert_eq!(lines(&ui), [SEND]);
 	}
 
 	#[test]
@@ -3269,6 +3436,215 @@ mod tests {
 			app: "first".into(),
 		});
 		Visit::open(route, list_apps)
+	}
+
+	const STOPPED: &str = "Stopped for safety";
+	const DECISION: &str = "We put this on hold for safety.";
+	const WHAT_STOPS: &str = "Its keys don't work, it gets no webhook calls, and nobody can start an action that it confirms.";
+
+	fn moderation_key() -> Args<ListMyModerationCases> {
+		ListMyModerationCases {
+			about: Some("first".into()),
+		}
+		.into()
+	}
+
+	/// The decision that stops the App.
+	fn held() -> ModerationCaseRow {
+		ModerationCaseRow {
+			id: "case".into(),
+			target_kind: "app".into(),
+			target_id: "first".into(),
+			reason: "privacy".into(),
+			status: "held".into(),
+			notes: None,
+			held: true,
+			can_appeal: true,
+			owned: true,
+			title: Some("Hiker".into()),
+		}
+	}
+
+	/// The list, and the decision that stops its App.
+	fn list_stopped(client: &QueryClient) {
+		list_apps(client);
+		client.set_query_data(
+			&query_scope::<ListMyModerationCases>(),
+			moderation_key(),
+			vec![held()],
+		);
+	}
+
+	/// The page of an App that is or isn't revoked and stopped.
+	fn stop_page(active: bool, stopped: bool, answers: fn(&QueryClient)) -> Visit {
+		LISTED.set(vec![VerilyAppRow {
+			stopped,
+			..app(active)
+		}]);
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let route = Route::AppDetail(AppDetail {
+			app: "first".into(),
+		});
+		Visit::open(route, answers)
+	}
+
+	#[test]
+	fn a_stopped_app_says_why_at_the_top_and_offers_the_appeal() {
+		let mut page = stop_page(true, true, list_stopped);
+		page.ui.pump();
+		assert_eq!(page.shows(STOPPED), 1);
+		assert_eq!(page.shows("Active"), 0);
+		assert_eq!(page.state("Appeal").len(), 1);
+		// Under the heading, and above everything that the page can change.
+		let lines = lines(&page.ui);
+		let at = |text: &str| {
+			let found = lines.iter().position(|line| line == text);
+			found.unwrap_or_else(|| panic!("{text:?} isn't in {lines:?}"))
+		};
+		let order = [
+			STOPPED,
+			"Back to your Apps",
+			DECISION,
+			"Reported for: Privacy",
+			WHAT_STOPS,
+			"Webhook",
+		]
+		.map(at);
+		assert!(order.is_sorted(), "{lines:?}");
+	}
+
+	#[test]
+	fn only_an_active_app_that_is_stopped_asks_why() {
+		for (active, stopped, status) in [
+			(true, false, "Active"),
+			(false, false, "Revoked"),
+			(false, true, "Revoked"),
+		] {
+			let page = stop_page(active, stopped, list_apps);
+			// The status stands between the App's name and its ID.
+			assert_eq!(between(&page.ui, "Hiker", "hiker"), [status]);
+			for text in [STOPPED, DECISION, WHAT_STOPS] {
+				assert_eq!(page.shows(text), 0, "{active} {stopped}: {text}");
+			}
+			assert!(page.state("Appeal").is_empty(), "{active} {stopped}");
+			let asked = page
+				.client
+				.get_query_state(&query_scope::<ListMyModerationCases>(), &moderation_key());
+			assert!(asked.is_none(), "{active} {stopped}");
+		}
+		// The same look finds the question of a stopped App.
+		let page = stop_page(true, true, list_apps);
+		let asked = page
+			.client
+			.get_query_state(&query_scope::<ListMyModerationCases>(), &moderation_key());
+		assert!(asked.is_some());
+	}
+
+	/// The decision went while the page was open, so the App works again.
+	#[test]
+	fn a_page_whose_hold_is_over_reads_the_app_again_once() {
+		for back in [true, false] {
+			let stopped = |stopped| VerilyAppRow {
+				stopped,
+				..app(true)
+			};
+			// Unless the server goes on to say that it's stopped.
+			let (apps, asked) = serving::<ListMyApps>(move || Ok(vec![stopped(!back)]));
+			let (cases, _) = serving::<ListMyModerationCases>(|| Ok(Vec::new()));
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			let mut page = Visit::open(Route::Do, |_| {});
+			page.client
+				.set_query_data(&apps, ListMyApps {}.into(), vec![stopped(true)]);
+			page.client
+				.set_query_data(&cases, moderation_key(), vec![held()]);
+			page.go(Route::AppDetail(AppDetail {
+				app: "first".into(),
+			}));
+			assert_eq!((page.shows(STOPPED), page.shows(DECISION)), (1, 1));
+			assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+			drop(page.client.invalidate_scope(&cases));
+			for _ in 0..5 {
+				page.answer();
+			}
+			assert_eq!(page.shows(DECISION), 0);
+			assert_eq!(asked.load(Ordering::SeqCst), 1);
+			let status = if back { "Active" } else { STOPPED };
+			assert_eq!(between(&page.ui, "Hiker", "hiker"), [status]);
+		}
+	}
+
+	/// An answer from before the hold is no reason to think that it's over.
+	#[test]
+	fn a_page_that_waits_for_the_decision_does_not_read_the_app_again() {
+		let over = Arc::new(AtomicBool::new(false));
+		let ended = over.clone();
+		let row = |stopped| VerilyAppRow {
+			stopped,
+			..app(true)
+		};
+		let (apps, asked) = serving::<ListMyApps>(move || Ok(vec![row(false)]));
+		let (cases, _) = serving::<ListMyModerationCases>(move || {
+			let ended = ended.load(Ordering::SeqCst);
+			Ok(if ended { Vec::new() } else { vec![held()] })
+		});
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let mut page = Visit::open(Route::Do, |_| {});
+		page.client
+			.set_query_data(&apps, ListMyApps {}.into(), vec![row(true)]);
+		page.client
+			.set_query_data(&cases, moderation_key(), Vec::new());
+		drop(page.client.invalidate_scope(&cases));
+		page.go(Route::AppDetail(AppDetail {
+			app: "first".into(),
+		}));
+		assert_eq!(page.shows(DECISION), 0);
+		for _ in 0..3 {
+			page.answer();
+		}
+		assert_eq!((page.shows(STOPPED), page.shows(DECISION)), (1, 1));
+		assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+		over.store(true, Ordering::SeqCst);
+		drop(page.client.invalidate_scope(&cases));
+		for _ in 0..5 {
+			page.answer();
+		}
+		assert_eq!((page.shows(STOPPED), page.shows(DECISION)), (0, 0));
+		assert_eq!(asked.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn the_page_of_a_stopped_app_asks_once_why_when_there_is_no_answer() {
+		let route = AppDetail {
+			app: "first".into(),
+		};
+		LISTED.set(vec![VerilyAppRow {
+			stopped: true,
+			..app(true)
+		}]);
+		let why = ListMyModerationCases {
+			about: Some("first".into()),
+		};
+		assert_asks_once(route.into(), list_apps, why, vec![held()]);
+	}
+
+	#[test]
+	fn a_key_of_a_stopped_app_is_not_the_only_one_that_stops_working() {
+		for (stopped, body) in [
+			(
+				false,
+				"Requests sent with vly_current stop working right away. Any other key keeps working.",
+			),
+			(
+				true,
+				"Requests sent with vly_current won't work again, even when this App is back in use.",
+			),
+		] {
+			let mut page = stop_page(true, stopped, list_stopped);
+			page.press("Revoke vly_current", 0);
+			assert_eq!(page.shows(body), 1, "{stopped}");
+		}
 	}
 
 	#[test]

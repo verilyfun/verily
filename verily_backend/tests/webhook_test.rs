@@ -23,6 +23,7 @@ use verily_api::VerilyAppDeliveryRow;
 use verily_app::ops::CreateApp;
 use verily_app::ops::ListAppDeliveries;
 use verily_app::ops::ListMyApps;
+use verily_app::ops::ListMyModerationCases;
 use verily_app::ops::SendWebhookTest;
 use verily_app::ops::UpdateApp;
 use verily_backend::schema::NewAccountClosureRow;
@@ -199,6 +200,61 @@ async fn only_the_owner_of_an_app_in_use_can_send_one() {
 	.unwrap();
 	assert_forbidden(scene.send().await, "accountClosed");
 	assert_eq!(scene.queued().await, 0);
+}
+
+#[tokio::test]
+async fn the_owner_is_told_that_an_app_is_stopped_for_safety_and_why() {
+	let scene = Scene::new().await;
+	let reporter = scene.world.person("reader@example.test").await;
+	let other = register(&scene.world, &scene.owner, "second").await;
+	let stopped = async || {
+		let apps = scene.world.call(&scene.owner.identity, ListMyApps {}).await;
+		let mut apps: Vec<_> = apps
+			.unwrap()
+			.into_iter()
+			.map(|app| (app.id, app.stopped))
+			.collect();
+		apps.sort();
+		apps
+	};
+	let expected = |first: bool| {
+		let mut apps = vec![(scene.app.clone(), first), (other.clone(), false)];
+		apps.sort();
+		apps
+	};
+	let cases = async |who: &Person| {
+		let about = Some(scene.app.clone());
+		let list = ListMyModerationCases { about };
+		scene.world.call(&who.identity, list).await.unwrap()
+	};
+	assert_eq!(stopped().await, expected(false));
+
+	let mut hold = NewModerationCaseRow {
+		reporter_id: reporter.account(),
+		owner_id: Some(scene.owner.account()),
+		target_kind: "app".into(),
+		target_id: scene.app.clone(),
+		reason: "fraud".into(),
+		holds_on_report: false,
+		status: "held".into(),
+		assigned_moderator_id: None,
+		notes: None,
+	}
+	.insert(&scene.db())
+	.await
+	.unwrap();
+	assert_eq!(stopped().await, expected(true));
+	let found = cases(&scene.owner).await;
+	assert_eq!(found.len(), 1);
+	assert_eq!(found[0].target_id, scene.app);
+	assert!(found[0].owned && found[0].held);
+	// Not even whoever reported it is told.
+	assert_eq!(cases(&reporter).await, []);
+
+	hold.status = "cleared".into();
+	hold.save(&scene.db()).await.unwrap();
+	assert_eq!(stopped().await, expected(false));
+	assert_eq!(cases(&scene.owner).await, []);
 }
 
 #[tokio::test]
