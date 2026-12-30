@@ -519,6 +519,7 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 		// Only for the routes above. The rest aren't an App's to call.
 		.method_not_allowed_fallback(wrong_method)
 		// Without these an App that mistypes a path gets the web app's page.
+		.route("/api/v1", any(unknown_path))
 		.route("/api/v1/", any(unknown_path))
 		.route("/api/v1/{*path}", any(unknown_path))
 		.route("/api/v1/health", get(healthz))

@@ -445,7 +445,7 @@ opens it on the same phone, or a code to scan on a computer.
 - Combinations are checked: `place` is required for `location`; `content`,
   `shareEvidence`, and `spokenWord` are refused for `location`, and
   `spokenWord` for `photo`. Leave out an optional field instead of sending null.
-- Codes of this route: 422 `unsafe_instructions` or `redirect_uri_not_registered`.
+- Codes of this route: 422 `unsafe_text` or `redirect_uri_not_registered`.
   When one field is wrong, the answer also has a `field` that names it.
 - The redirect must be one that iPhone and Android will open: an `https` page on
   a public host, or an App's own reverse-domain scheme with at least three

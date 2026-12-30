@@ -591,7 +591,7 @@ async fn instructions_that_try_to_steer_the_verifier_are_refused_without_an_echo
 			});
 			let response = post(&scene.world, &scene.app, CREATE, &body).await;
 			let answer = read(response, StatusCode::UNPROCESSABLE_ENTITY).await;
-			assert_eq!(answer["error"], "unsafe_instructions", "{attack}");
+			assert_eq!(answer["error"], "unsafe_text", "{attack}");
 			assert!(!answer.to_string().contains(attack));
 		}
 	}

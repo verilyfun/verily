@@ -176,7 +176,7 @@ fn instructions(fields: &Map<String, Value>) -> Result<Option<String>, Refusal> 
 		|| validate_verification_policy(&content_rule(words)).is_err()
 	{
 		return Err(Refusal {
-			code: "unsafe_instructions",
+			code: "unsafe_text",
 			..Refusal::field(
 				"instructions",
 				"The instructions can't be used for verification.",
@@ -814,11 +814,7 @@ mod tests {
 					body["check"] = check.into();
 					body["instructions"] = attack.into();
 				});
-				assert_eq!(
-					outcome,
-					("unsafe_instructions", Some("instructions")),
-					"{attack}"
-				);
+				assert_eq!(outcome, ("unsafe_text", Some("instructions")), "{attack}");
 			}
 		}
 	}
