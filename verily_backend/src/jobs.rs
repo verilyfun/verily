@@ -1335,7 +1335,8 @@ impl Heard {
 	/// for a call without a verdict. [`finish_pull`] keeps a verdict.
 	///
 	/// A check can be given up while a call is on its way. Then this is still what
-	/// came of the last one.
+	/// came of the last one. A call can also end after the next one, and then
+	/// nothing changes.
 	async fn record(
 		&self,
 		db: &impl Connection,
@@ -1343,7 +1344,7 @@ impl Heard {
 		calls: i64,
 	) -> Result<(), DbError> {
 		VerilyAppPullCheckRow::update()
-			.filter(|r| r.id.eq(check_id) & r.attempts.eq(0))
+			.filter(|r| r.id.eq(check_id) & r.attempts.eq(0) & r.calls.lt(calls))
 			.set(|r| r.calls, calls)
 			.set(|r| r.last_status_code, self.code.map(i64::from))
 			.set(|r| r.failure, self.failure.map(str::to_owned))
@@ -1497,6 +1498,11 @@ async fn finish_pull(
 		Err(error) if error.status() >= 500 || error.is_contended() => return Err(error),
 		Err(_) => {}
 	}
+	// `row` can be from before a call that has ended by now.
+	let now = VerilyAppPullCheckRow::query()
+		.filter(|r| r.id.eq(row.id))
+		.first(&tx)
+		.await?;
 	let update = VerilyAppPullCheckRow::update()
 		.filter(|r| {
 			r.id.eq(row.id)
@@ -1513,11 +1519,11 @@ async fn finish_pull(
 	let withheld = || Some("withheld".to_owned());
 	let update = if verdict.is_some() {
 		update
-			.set(|r| r.calls, calls)
+			.set(|r| r.calls, now.map_or(calls, |now| now.calls.max(calls)))
 			.set(|r| r.last_status_code, Some(200_i64))
 			.set(|r| r.failure, withheld().filter(|_| answer.is_none()))
 			.set(|r| r.answer, answer.map(str::to_owned))
-	} else if !called && never_asked(row) {
+	} else if !called && now.as_ref().is_some_and(never_asked) {
 		update.set(|r| r.failure, withheld())
 	} else {
 		update

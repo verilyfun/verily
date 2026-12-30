@@ -21,11 +21,9 @@ use leptoskit::prelude::Update;
 use leptoskit::prelude::View;
 use leptoskit::query::QueryClient;
 use leptoskit::query::QueryHandle;
-use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::Refetches;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_query_client;
-use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
 use leptoskit::reactive::UpdateUntracked;
 use leptoskit::rpc::FnError;
@@ -78,7 +76,7 @@ use crate::routes::link::Link;
 use crate::safety;
 use crate::state::query_scope;
 use crate::state::remember;
-use crate::state::use_rpc_query;
+use crate::state::use_fresh_query;
 use crate::state::use_visit_query;
 use crate::theme;
 
@@ -1047,14 +1045,8 @@ fn link(origin: &str, app_id: &str, uri: &str) -> Element {
 
 /// The owner's newest actions that this App confirms.
 fn actions(app_id: String) -> QueryHandle<Vec<VerilyAppAction>, FnError> {
-	let args = Args::new(ListAppActions { app_id });
 	// The owner posts or pauses one elsewhere and comes back here for its key.
-	let options = QueryObserverOptions::new().with_stale_time(Duration::ZERO);
-	use_query_with(
-		query_scope::<ListAppActions>(),
-		move || args.clone(),
-		options,
-	)
+	use_fresh_query(ListAppActions { app_id })
 }
 
 fn action_list(active: bool, rows: QueryHandle<Vec<VerilyAppAction>, FnError>) -> Element {
@@ -1156,14 +1148,8 @@ EOF"#
 
 fn confirmations(app_id: String) -> Element {
 	let l10n = use_l10n();
-	let args = Args::new(ListAppConfirmations { app_id });
 	// The owner sends one and comes back here to see what became of it.
-	let options = QueryObserverOptions::new().with_stale_time(Duration::ZERO);
-	let rows = use_query_with(
-		query_scope::<ListAppConfirmations>(),
-		move || args.clone(),
-		options,
-	);
+	let rows = use_fresh_query(ListAppConfirmations { app_id });
 	Log {
 		heading: l10n.apps_confirmations_heading(),
 		about: &[
@@ -1180,9 +1166,8 @@ fn confirmations(app_id: String) -> Element {
 
 fn deliveries(app_id: String) -> Element {
 	let l10n = use_l10n();
-	let rows = use_rpc_query(move || ListAppDeliveries {
-		app_id: app_id.clone(),
-	});
+	// What they send makes Verily call their server, too.
+	let rows = use_fresh_query(ListAppDeliveries { app_id });
 	Log {
 		heading: l10n.apps_deliveries_heading(),
 		about: &[l10n.apps_deliveries_body()],
@@ -1592,6 +1577,7 @@ mod tests {
 	use std::cell::RefCell;
 	use std::sync::Mutex;
 	use std::sync::atomic::AtomicBool;
+	use std::sync::atomic::AtomicUsize;
 	use std::sync::atomic::Ordering;
 
 	use leptoskit::native::NativeKind;
@@ -3872,6 +3858,67 @@ mod tests {
 			about: Some("first".into()),
 		};
 		assert_asks_once(route.into(), list_apps, why, vec![held()]);
+	}
+
+	/// Typing in a field draws the page again, and so does any other change of it.
+	#[test]
+	fn the_page_reads_each_of_its_lists_once_a_visit() {
+		/// An empty list that is known, and how often the server is asked for it.
+		fn know<Q, T>(client: &QueryClient, list: Q) -> Arc<AtomicUsize>
+		where
+			Q: Operation<Output = Vec<T>>,
+			T: Clone + Send + Sync + 'static,
+		{
+			let (server, asked) = serving::<Q>(|| Ok(Vec::new()));
+			client.set_query_data(&server, Args::new(list), Vec::new());
+			asked
+		}
+
+		LISTED.set(vec![app(true)]);
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let mut page = Visit::open(Route::Do, list_apps);
+		let app_id = || "first".to_owned();
+		let lists = [
+			know(&page.client, ListAppActions { app_id: app_id() }),
+			know(&page.client, ListAppConfirmations { app_id: app_id() }),
+			know(&page.client, ListAppDeliveries { app_id: app_id() }),
+		];
+		page.go(Route::AppDetail(AppDetail {
+			app: "first".into(),
+		}));
+		for visit in 0..3 {
+			for written in ["H", "Hi", "Hike", "Hiker"] {
+				// LeptosKit takes a page that is drawn right after an answer for the
+				// same one.
+				crate::test_runtime::advance(Duration::from_secs(5));
+				page.write("App name", 0, written);
+			}
+			let asked = lists
+				.each_ref()
+				.map(|asked| asked.swap(0, Ordering::SeqCst));
+			assert_eq!(asked, [1, 1, 1], "{visit}");
+			page.leave();
+			page.enter();
+		}
+	}
+
+	/// Whoever comes back after a failure sees what is there now, without a press
+	/// on "Try again" for each list.
+	#[test]
+	fn each_list_of_the_page_is_asked_for_once_a_visit_when_it_cannot_be_read() {
+		LISTED.set(vec![app(true)]);
+		let route = || {
+			Route::AppDetail(AppDetail {
+				app: "first".into(),
+			})
+		};
+		let app_id = || "first".to_owned();
+		let actions = ListAppActions { app_id: app_id() };
+		assert_asks_once(route(), list_apps, actions, Vec::new());
+		let confirmations = ListAppConfirmations { app_id: app_id() };
+		assert_asks_once(route(), list_apps, confirmations, Vec::new());
+		let deliveries = ListAppDeliveries { app_id: app_id() };
+		assert_asks_once(route(), list_apps, deliveries, Vec::new());
 	}
 
 	#[test]

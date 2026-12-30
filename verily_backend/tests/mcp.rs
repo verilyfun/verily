@@ -621,6 +621,7 @@ async fn an_app_that_gets_a_path_or_a_method_wrong_never_gets_the_page() {
 			.unwrap()
 	};
 	for path in [
+		"/api/v1",
 		"/api/v1/",
 		"/api/v1/action",
 		"/api/v1/actions/",

@@ -14,6 +14,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::time::Duration;
 
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
@@ -282,6 +283,37 @@ where
 	let args = Args::new(request);
 	let options = visit_options(&scope, &args);
 	use_query_with(scope, move || args.clone(), options)
+}
+
+/// Reads `request` for a page that somebody comes back to, to see what became of
+/// something they did elsewhere. So each visit asks, and so does coming back to the
+/// window, however fresh the last answer is.
+///
+/// A page that is only drawn again asks for nothing, for the reason in
+/// [`visit_options`].
+#[track_caller]
+pub(crate) fn use_fresh_query<Q>(request: Q) -> QueryHandle<Q::Output, FnError>
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	let scope = query_scope::<Q>();
+	let args = Args::new(request);
+	let known = use_query_client().get_query_state(&scope, &args);
+	let answers = known.map_or(0, |known| {
+		known.meta.data_update_count + known.meta.error_update_count
+	});
+	let before = remember_keyed(&args, || answers).get_untracked();
+	let options = asking(if answers == before {
+		RefetchOn::Always
+	} else {
+		RefetchOn::Never
+	});
+	use_query_with(
+		scope,
+		move || args.clone(),
+		options.with_stale_time(Duration::ZERO),
+	)
 }
 
 /// How a row of a list reads `key`, when it offers to try again after a failure.

@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use http_body_util::LengthLimitError;
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::Bytes;
@@ -191,12 +192,17 @@ fn json_content_type(headers: &HeaderMap) -> bool {
 }
 
 pub(super) async fn read_body(body: Body) -> Result<Bytes, Refusal> {
-	to_bytes(body, MAX_BODY_BYTES).await.map_err(|_| {
-		Refusal::new(
-			StatusCode::PAYLOAD_TOO_LARGE,
-			"payload_too_large",
-			"The body exceeds 16 KiB.",
-		)
+	to_bytes(body, MAX_BODY_BYTES).await.map_err(|error| {
+		let error = std::error::Error::source(&error);
+		if error.is_some_and(<dyn std::error::Error>::is::<LengthLimitError>) {
+			return Refusal::new(
+				StatusCode::PAYLOAD_TOO_LARGE,
+				"payload_too_large",
+				"The body exceeds 16 KiB.",
+			);
+		}
+		// It broke off, for example at a wrong chunk. What came is no JSON object.
+		Refusal::invalid_json()
 	})
 }
 

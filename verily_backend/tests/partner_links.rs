@@ -7,6 +7,7 @@ use std::task::Poll;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
+use futures_util::stream;
 use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
@@ -2688,6 +2689,113 @@ async fn a_question_given_up_during_a_call_says_what_came_of_that_call() {
 			);
 		}
 	}
+}
+
+/// Another server makes the second call when the one with the first stops
+/// answering for a while. The first call can still end after the second.
+#[tokio::test]
+async fn a_call_that_ends_after_the_next_one_changes_nothing() {
+	const FAILED: Said = Ok((500, ""));
+	const REJECTED: Said = Ok((200, r#"{"verdict":"rejected"}"#));
+	let timeout = || Some("timeout".to_owned());
+	let answer = |said: &str| Some(said.to_owned());
+	for (late, next, told, shown) in [
+		(
+			FAILED,
+			Err("timeout"),
+			(2, None, timeout(), None),
+			"pending",
+		),
+		(
+			Err("timeout"),
+			FAILED,
+			(2, Some(500), None, None),
+			"pending",
+		),
+		(
+			FAILED,
+			PENDING,
+			(2, Some(200), None, answer("pending")),
+			"delivered",
+		),
+		(
+			REJECTED,
+			ACCEPTED,
+			(2, Some(200), None, answer("accepted")),
+			"delivered",
+		),
+		// What the App decided counts whenever it comes, and two calls were made.
+		(
+			ACCEPTED,
+			FAILED,
+			(2, Some(200), None, answer("accepted")),
+			"delivered",
+		),
+	] {
+		let asked = asked().await;
+		let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| {
+			let ended = asked.call(2, next).await;
+			assert_eq!(ended.is_ok(), [PENDING, ACCEPTED].contains(&next));
+			late.map(|(code, body)| (code, body.as_bytes().to_vec()))
+		};
+		let _ = verily_backend::jobs::ask_app(
+			&asked.world.db.system("ask the App"),
+			&asked.world.backend,
+			asked.check,
+			None,
+			1,
+			|_| Ok(()),
+			&post,
+		)
+		.await;
+		assert_eq!(asked.told().await, told, "{late:?} after {next:?}");
+		let status = asked.shown().await.0;
+		assert_eq!(status, shown, "{late:?} after {next:?}");
+	}
+}
+
+/// The sweep reads the checks it gives up before it closes them one by one. A
+/// call about a later one can end in between.
+#[tokio::test]
+async fn a_question_given_up_just_after_its_first_call_says_what_came_of_that() {
+	let asked = asked().await;
+	let second = asked.world.person("second@example.test").await;
+	let sys = asked.world.db.system("read the action");
+	let action = ActionRow::query().one(&sys).await.unwrap().id.to_string();
+	let opened = begin(&asked.world, &second, &action).await;
+	link(&asked.world, &second, &asked.app, "second").await;
+	let world = &asked.world;
+	world.call(&second.identity, ask(&opened)).await.unwrap();
+	for person in [&asked.walker, &second] {
+		let app_id = asked.app.app.id.clone();
+		let revoke = RevokeAppLink { app_id };
+		world.call(&person.identity, revoke).await.unwrap();
+	}
+	// The other question's first call ends as soon as one is closed.
+	world
+		.db
+		.run_script(
+			"CREATE TRIGGER end_a_call AFTER UPDATE OF status ON verily_app_pull_checks
+			 BEGIN UPDATE verily_app_pull_checks SET calls = 1, last_status_code = 500
+			 WHERE status = 'pending'; END;",
+		)
+		.await
+		.unwrap();
+	let swept = verily_backend::jobs::run_pull_check_sweep(&world.db, &world.backend).await;
+	assert_eq!(swept.unwrap(), 2);
+	let checks = VerilyAppPullCheckRow::query()
+		.order_by(|check| check.calls.asc())
+		.all(&sys)
+		.await
+		.unwrap();
+	let told = checks.into_iter().map(|check| {
+		assert_eq!(check.status, "failed");
+		(check.calls, check.last_status_code, check.failure)
+	});
+	assert_eq!(
+		told.collect::<Vec<_>>(),
+		[(0, None, Some("withheld".to_owned())), (1, Some(500), None)]
+	);
 }
 
 /// Verily waits a day, and the App took a little longer.
@@ -5705,11 +5813,14 @@ async fn dead_keys(world: &World) -> [String; 3] {
 enum Fault<'a> {
 	Header(&'a str, Option<&'a str>),
 	Body(&'a str),
+	/// The body breaks off after this, for example at a wrong chunk.
+	Broken(&'a str),
 }
 
 #[tokio::test]
 async fn every_route_refuses_the_same_fault_in_the_same_words() {
 	use Fault::Body as Sends;
+	use Fault::Broken as Breaks;
 	use Fault::Header as Has;
 	let world = world().await;
 	let owner = world.person("maker@example.test").await;
@@ -5756,6 +5867,9 @@ async fn every_route_refuses_the_same_fault_in_the_same_words() {
 		("null", json, Sends("null")),
 		("more after it", json, Sends("{}zebra")),
 		("cut off", json, Sends(r#"{"zebra":1"#)),
+		("broken", json, Breaks(r#"{"zebra":1"#)),
+		("broken after it", json, Breaks("{}")),
+		("too large and broken", size, Breaks(&large)),
 	] {
 		let mut words = std::collections::BTreeSet::new();
 		for (method, path, body) in routes() {
@@ -5771,6 +5885,11 @@ async fn every_route_refuses_the_same_fault_in_the_same_words() {
 					request.headers_mut().insert(name, value.parse().unwrap());
 				}
 				Sends(body) => *request.body_mut() = Body::from(body.to_owned()),
+				Breaks(body) => {
+					let broken = Err(std::io::Error::other(SECRET));
+					let pieces = stream::iter([Ok(body.to_owned()), broken]);
+					*request.body_mut() = Body::from_stream(pieces);
+				}
 			}
 			let response = send(&world, request).await;
 			assert_eq!(response.status(), status, "{name} {method} {path}");
@@ -5784,7 +5903,7 @@ async fn every_route_refuses_the_same_fault_in_the_same_words() {
 fn header<'a>(fault: &Fault<'a>) -> &'a str {
 	match fault {
 		Fault::Header(name, _) => name,
-		Fault::Body(_) => "",
+		Fault::Body(_) | Fault::Broken(_) => "",
 	}
 }
 
