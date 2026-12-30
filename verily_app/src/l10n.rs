@@ -1651,13 +1651,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your server said yes.`
 	fn apps_question_accepted(&self) -> &'static str;
-	/// An answer to a question that this version of the app doesn't know.
+	/// An answer to a question that Verily didn't keep, or that this version of the app doesn't know.
 	///
 	/// `Your server answered.`
 	fn apps_question_answered(&self) -> &'static str;
 	/// The App hadn't decided when the question stopped mattering.
 	///
-	/// `Your server was still checking when the attempt ended.`
+	/// `Your server was still checking when Verily stopped waiting, for example because the attempt had ended.`
 	fn apps_question_closed(&self) -> &'static str;
 	/// The App hadn't decided when asked, and confirmed afterwards.
 	///
@@ -1669,7 +1669,7 @@ pub trait Messages: Send + Sync {
 	fn apps_question_expired(&self) -> &'static str;
 	/// The App answered that it hasn't decided yet, and can still confirm.
 	///
-	/// `Your server is still checking. It can confirm the attempt within 24 hours of the question.`
+	/// `Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person is linked to your App.`
 	fn apps_question_pending(&self) -> &'static str;
 	/// What came of a question about someone's proof: the App turned it down.
 	///
@@ -8362,7 +8362,7 @@ impl Messages for En {
 		"Your server answered."
 	}
 	fn apps_question_closed(&self) -> &'static str {
-		"Your server was still checking when the attempt ended."
+		"Your server was still checking when Verily stopped waiting, for example because the attempt had ended."
 	}
 	fn apps_question_confirmed(&self) -> &'static str {
 		"Your server was still checking, and confirmed it later."
@@ -8371,7 +8371,7 @@ impl Messages for En {
 		"Your server was still checking, and didn't confirm it within 24 hours."
 	}
 	fn apps_question_pending(&self) -> &'static str {
-		"Your server is still checking. It can confirm the attempt within 24 hours of the question."
+		"Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person is linked to your App."
 	}
 	fn apps_question_rejected(&self) -> &'static str {
 		"Your server said no."

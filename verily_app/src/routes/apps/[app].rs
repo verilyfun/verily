@@ -2985,8 +2985,8 @@ mod tests {
 			("rejected", "Your server said no."),
 			(
 				"pending",
-				"Your server is still checking. It can confirm the attempt within 24 hours of the \
-				 question.",
+				"Your server is still checking. A confirmation counts for 24 hours after the question, \
+				 as long as the attempt is open and the person is linked to your App.",
 			),
 			(
 				"confirmed",
@@ -2998,8 +2998,10 @@ mod tests {
 			),
 			(
 				"closed",
-				"Your server was still checking when the attempt ended.",
+				"Your server was still checking when Verily stopped waiting, for example because the \
+				 attempt had ended.",
 			),
+			("answered", "Your server answered."),
 			("an_answer_of_tomorrow", "Your server answered."),
 		] {
 			assert_eq!(

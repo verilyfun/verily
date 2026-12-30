@@ -1928,14 +1928,16 @@ pub struct VerilyAppDeliveryRow {
 	pub status: String,
 	pub attempts: i64,
 	pub last_status_code: Option<i64>,
-	/// A code for why the last call got no answer, or why Verily made none. The
-	/// status code speaks for an answer. An older server doesn't say.
+	/// A code for why the last call got no answer, why Verily made none, or why
+	/// the answer to a question didn't count although its status is 200. Any
+	/// other status code speaks for itself. An older server doesn't say.
 	#[serde(default)]
 	pub failure: Option<String>,
 	/// Which answer a question (`attempt.verify`) got: `accepted`, `rejected`,
 	/// `pending`, `confirmed`, `expired` or `closed`. The last three tell what
-	/// became of a `pending` one. `None` for an event, for a question that has
-	/// none yet, and from an older server.
+	/// became of a `pending` one. `answered` is one that Verily didn't keep.
+	/// `None` for an event, for a question that has none yet, and from an older
+	/// server.
 	#[serde(default)]
 	pub answer: Option<String>,
 	/// When it was first due. An older server doesn't say.

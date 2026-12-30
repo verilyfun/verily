@@ -442,8 +442,16 @@ pub(crate) async fn post_pull_check(
 		id,
 		attempt: None,
 	};
-	let mut response = post_signed(url_str, keys, event, payload).await?;
-	let status = response.status().as_u16();
+	pull_answer(post_signed(url_str, keys, event, payload).await?).await
+}
+
+/// The status of an answer to a pull check, with its body when that can carry a
+/// verdict. An error page can be long or slow, and nobody reads it.
+async fn pull_answer(mut response: reqwest::Response) -> Result<(u16, Vec<u8>), &'static str> {
+	let status = response.status();
+	if status != StatusCode::OK {
+		return Ok((status.as_u16(), Vec::new()));
+	}
 	if response
 		.content_length()
 		.is_some_and(|len| len > MAX_PULL_CHECK_RESPONSE_BYTES as u64)
@@ -453,10 +461,16 @@ pub(crate) async fn post_pull_check(
 	// Content-Length may be absent. Never collect an unbounded response or
 	// grow the buffer to fit a chunk before checking the remaining budget.
 	let mut bytes = Vec::with_capacity(MAX_PULL_CHECK_RESPONSE_BYTES);
-	while let Some(chunk) = response.chunk().await.map_err(|_| "delivery_failed")? {
+	while let Some(chunk) = response.chunk().await.map_err(|error| {
+		if error.is_timeout() {
+			"timeout"
+		} else {
+			"delivery_failed"
+		}
+	})? {
 		append_pull_chunk(&mut bytes, &chunk)?;
 	}
-	Ok((status, bytes))
+	Ok((status.as_u16(), bytes))
 }
 
 fn append_pull_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), &'static str> {
@@ -1435,6 +1449,48 @@ mod tests {
 		let url = Url::parse(&format!("https://partner.example:{}/", address.port())).unwrap();
 		let refused = post_to(address, url, CALL_TIMEOUT, &keys, event, b"{}").await;
 		assert_eq!(refused.err(), Some("connection_failed"));
+	}
+
+	/// Somebody whose server fails has to read that, however it says so.
+	#[tokio::test]
+	async fn only_an_answer_that_can_carry_a_verdict_is_read() {
+		use tokio::io::AsyncReadExt as _;
+		use tokio::io::AsyncWriteExt as _;
+
+		const VERDICT: &[u8] = br#"{"verdict":"accepted"}"#;
+		let long = vec![b' '; MAX_PULL_CHECK_RESPONSE_BYTES + 1];
+		for (status, length, body, heard) in [
+			(200, VERDICT.len(), VERDICT, Ok((200, VERDICT.to_vec()))),
+			(200, long.len(), &long, Err("response_too_large")),
+			// The rest of these never comes.
+			(200, VERDICT.len(), &VERDICT[..9], Err("timeout")),
+			(500, VERDICT.len(), &VERDICT[..9], Ok((500, Vec::new()))),
+			(500, long.len(), &long, Ok((500, Vec::new()))),
+			(201, VERDICT.len(), VERDICT, Ok((201, Vec::new()))),
+		] {
+			let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = server.local_addr().unwrap();
+			let mut answer =
+				format!("HTTP/1.1 {status} So\r\ncontent-length: {length}\r\n\r\n").into_bytes();
+			answer.extend_from_slice(body);
+			tokio::spawn(async move {
+				let (mut call, _) = server.accept().await.unwrap();
+				let _ = call.read(&mut [0; 4096]).await.unwrap();
+				let _ = call.write_all(&answer).await;
+				std::future::pending::<()>().await;
+			});
+			let client = reqwest::Client::builder()
+				.no_proxy()
+				.timeout(Duration::from_secs(1))
+				.build()
+				.unwrap();
+			let response = client.get(format!("http://{address}/")).send().await;
+			assert_eq!(
+				pull_answer(response.unwrap()).await,
+				heard,
+				"{status} {length}"
+			);
+		}
 	}
 
 	#[test]

@@ -546,12 +546,19 @@ pub async fn list_app_deliveries(
 
 /// A pull check as a call in the App's list, with what orders it there.
 fn question(check: VerilyAppPullCheckRow) -> ((Timestamp, uuid::Uuid), VerilyAppDeliveryDto) {
-	// Verily waits on an acknowledged check only when the App said `pending`,
-	// also one from before answers were kept.
-	let acknowledged = check.status == "pending" && check.attempts > 0;
-	let said = check
-		.answer
-		.or_else(|| acknowledged.then(|| "pending".to_owned()));
+	// The server from before answers were kept can go on with a check while a
+	// deploy switches over. Then what's kept is about an older call, and only the
+	// check itself tells what the App said.
+	let outrun = check.attempts > check.calls;
+	let settled = match check.status.as_str() {
+		"verified" => Some("accepted"),
+		"pending" if check.attempts > 0 => Some("pending"),
+		// It said no, or it said `pending` and then a day passed.
+		"rejected" if outrun => Some("answered"),
+		_ => None,
+	};
+	let kept = check.answer.is_some() || (settled.is_none() && !outrun);
+	let said = check.answer.or_else(|| settled.map(str::to_owned));
 	let status = if check.status == "pending" && check.attempts == 0 {
 		"pending"
 	} else if said.is_some() {
@@ -570,9 +577,9 @@ fn question(check: VerilyAppPullCheckRow) -> ((Timestamp, uuid::Uuid), VerilyApp
 		id: check.id.to_string(),
 		event_type: "attempt.verify".to_owned(),
 		status: status.to_owned(),
-		attempts: check.calls,
-		last_status_code: check.last_status_code,
-		failure: check.failure,
+		attempts: check.calls.max(check.attempts),
+		last_status_code: check.last_status_code.filter(|_| kept),
+		failure: check.failure.filter(|_| kept),
 		answer,
 		created_at_unix: Some(check.created_at.timestamp()),
 	};

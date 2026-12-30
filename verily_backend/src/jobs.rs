@@ -1300,8 +1300,8 @@ fn pull_question(
 	})
 }
 
-/// What came of one call about a pull check. Of the answer's body it keeps the
-/// verdict alone.
+/// What came of one call about a pull check. Of the answer's body only the
+/// verdict is left.
 #[derive(Default)]
 struct Heard {
 	code: Option<u16>,
@@ -1331,24 +1331,19 @@ impl Heard {
 		}
 	}
 
-	/// Keeps it on the check, for the App's page, as call number `calls`.
+	/// Keeps it on the check, for the App's page, as call number `calls`. That's
+	/// for a call without a verdict. [`finish_pull`] keeps a verdict.
 	async fn record(
 		&self,
 		db: &Db,
 		check_id: Id<VerilyAppPullCheckRow>,
 		calls: i64,
 	) -> Result<(), DbError> {
-		let answer = self.verdict.map(|verdict| match verdict {
-			PullCheckVerdict::Accepted => "accepted",
-			PullCheckVerdict::Rejected => "rejected",
-			PullCheckVerdict::Pending => "pending",
-		});
 		VerilyAppPullCheckRow::update()
 			.filter(|r| r.id.eq(check_id) & r.status.eq("pending") & r.attempts.eq(0))
 			.set(|r| r.calls, calls)
 			.set(|r| r.last_status_code, self.code.map(i64::from))
 			.set(|r| r.failure, self.failure.map(str::to_owned))
-			.set(|r| r.answer, answer.map(str::to_owned))
 			.run(db)
 			.await?;
 		Ok(())
@@ -1425,12 +1420,13 @@ pub async fn ask_app<K: Send + Sync>(
 				.ok_or_else(|| rpc::Error::invalid("missingWebhook"))?;
 			let body = payload.to_string();
 			let heard = Heard::from(post(url, &keys, row.id.uuid(), body.as_bytes()).await);
-			heard.record(db, row.id, calls).await?;
-			let verdict = heard.verdict;
-			if verdict.is_none() && calls < 12 && row.created_at + PULL_LIFETIME > Utc::now() {
-				return Err(rpc::Error::retry("appUnreachable"));
+			if heard.verdict.is_none() {
+				heard.record(db, row.id, calls).await?;
+				if calls < 12 && row.created_at + PULL_LIFETIME > Utc::now() {
+					return Err(rpc::Error::retry("appUnreachable"));
+				}
 			}
-			Some((link, app, verdict))
+			Some((link, app, heard.verdict))
 		}
 		Err(error) if error.status() >= 500 || error.is_contended() => return Err(error),
 		_ => None,
@@ -1450,6 +1446,10 @@ async fn finish_pull(
 	let tx = db.begin_serializable().await?;
 	let mut status = "failed";
 	let mut decision = None;
+	let called = response.is_some();
+	let verdict = response.as_ref().and_then(|(_, _, verdict)| *verdict);
+	// What the App said, when that settles the check.
+	let mut answer = None;
 	match external::pull_target(&tx, row).await {
 		Ok((attempt, app, link)) => {
 			if row.created_at + PULL_LIFETIME <= Utc::now() {
@@ -1465,13 +1465,18 @@ async fn finish_pull(
 				match verdict {
 					Some(PullCheckVerdict::Accepted) => {
 						status = "verified";
+						answer = Some("accepted");
 						decision = Some((attempt, AppDecision::Accepted));
 					}
 					Some(PullCheckVerdict::Rejected) => {
 						status = "rejected";
+						answer = Some("rejected");
 						decision = Some((attempt, AppDecision::Rejected));
 					}
-					Some(PullCheckVerdict::Pending) => status = "pending",
+					Some(PullCheckVerdict::Pending) => {
+						status = "pending";
+						answer = Some("pending");
+					}
 					None => {}
 				}
 			}
@@ -1479,7 +1484,7 @@ async fn finish_pull(
 		Err(error) if error.status() >= 500 || error.is_contended() => return Err(error),
 		Err(_) => {}
 	}
-	let changed = VerilyAppPullCheckRow::update()
+	let update = VerilyAppPullCheckRow::update()
 		.filter(|r| {
 			r.id.eq(row.id)
 				& r.status.eq("pending")
@@ -1488,25 +1493,29 @@ async fn finish_pull(
 				& r.attempt_id.eq(row.attempt_id)
 				& r.requirement_id.eq(row.requirement_id.clone())
 		})
-		.set(|r| r.attempts, calls)
-		.set(|r| r.status, status)
-		.run(&tx)
-		.await?;
-	// Given up before Verily ever acted on an answer. A call that went wrong
-	// already says why. Otherwise the App did nothing wrong, and whatever it
-	// answered didn't count.
-	if changed == 1 && status == "failed" && row.attempts == 0 {
-		VerilyAppPullCheckRow::update()
-			.filter(|r| {
-				r.id.eq(row.id)
-					& r.failure.is_null()
-					& (r.last_status_code.is_null() | r.last_status_code.eq(Some(200)))
-			})
-			.set(|r| r.failure, Some("withheld".to_owned()))
-			.set(|r| r.answer, None::<String>)
-			.run(&tx)
-			.await?;
-	}
+		.set(|r| r.attempts, if called { calls } else { row.attempts })
+		.set(|r| r.status, status);
+	// A verdict is kept together with what it led to. Otherwise the App's page
+	// could say "yes" about a check that is still open or went another way.
+	let withheld = || Some("withheld".to_owned());
+	let update = if verdict.is_some() {
+		update
+			.set(|r| r.calls, calls)
+			.set(|r| r.last_status_code, Some(200_i64))
+			.set(|r| r.failure, withheld().filter(|_| answer.is_none()))
+			.set(|r| r.answer, answer.map(str::to_owned))
+	} else if status == "failed"
+		&& !called
+		&& row.attempts == 0
+		&& row.failure.is_none()
+		&& row.last_status_code.is_none()
+	{
+		// Given up without a call that went wrong, so the App has nothing to fix.
+		update.set(|r| r.failure, withheld())
+	} else {
+		update
+	};
+	let changed = update.run(&tx).await?;
 	if changed == 1
 		&& let Some((mut attempt, outcome)) = decision
 	{

@@ -2382,10 +2382,9 @@ impl Asked {
 			.unwrap();
 	}
 
-	/// Makes the check and the link a day old, and sweeps.
-	async fn a_day_later(&self) {
+	/// Makes the check and the link as old as if they were made at `old`.
+	async fn asked_at(&self, old: chrono::DateTime<Utc>) {
 		let sys = self.world.db.system("age the pull check");
-		let old = Utc::now() - chrono::Duration::hours(25);
 		VerilyAppLinkRow::update()
 			.filter(|l| l.account_id.eq(self.walker.account()))
 			.set(|l| l.created_at, old)
@@ -2398,6 +2397,12 @@ impl Asked {
 			.run(&sys)
 			.await
 			.unwrap();
+	}
+
+	/// Makes the check and the link a day old, and sweeps.
+	async fn a_day_later(&self) {
+		self.asked_at(Utc::now() - chrono::Duration::hours(25))
+			.await;
 		verily_backend::jobs::run_pull_check_sweep(&self.world.db, &self.world.backend)
 			.await
 			.unwrap();
@@ -2633,6 +2638,71 @@ async fn an_answer_that_came_after_the_link_was_removed_does_not_count() {
 	);
 }
 
+/// Verily waits a day, and the App took a little longer.
+#[tokio::test]
+async fn an_answer_that_came_after_the_day_was_over_does_not_count() {
+	let asked = asked().await;
+	let end = Utc::now() + chrono::Duration::seconds(4);
+	asked.asked_at(end - chrono::Duration::hours(24)).await;
+	let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| {
+		while Utc::now() <= end {
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+		Ok((200, br#"{"verdict":"accepted"}"#.to_vec()))
+	};
+	verily_backend::jobs::ask_app(
+		&asked.world.db.system("ask the App"),
+		&asked.world.backend,
+		asked.check,
+		None,
+		1,
+		|_| Ok(()),
+		&post,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		asked.told().await,
+		(1, Some(200), Some("withheld".into()), None)
+	);
+	assert_eq!(asked.shown().await, ("failed".into(), None));
+	assert_eq!(
+		asked.decided().await,
+		state("rejected", 1, "rejected", &["app_verification_expired"])
+	);
+}
+
+#[tokio::test]
+async fn a_question_says_yes_only_once_that_is_decided() {
+	let asked = asked().await;
+	asked.call(1, Ok((500, ""))).await.unwrap_err();
+	let sys = asked.world.db.system("break the decisions table in a test");
+	let rename = async |from: &str, to: &str| {
+		let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+		sys.execute(Statement::new(rename, Vec::new()))
+			.await
+			.unwrap();
+	};
+	rename("evidence_decisions", "broken_decisions").await;
+	asked.call(2, ACCEPTED).await.unwrap_err();
+	assert_eq!(asked.told().await, (1, Some(500), None, None));
+	assert_eq!(asked.shown().await, ("pending".into(), None));
+	rename("broken_decisions", "evidence_decisions").await;
+	assert_eq!(
+		asked.decided().await,
+		state("pending", 0, "collecting_evidence", &[])
+	);
+	asked.call(3, ACCEPTED).await.unwrap();
+	assert_eq!(
+		asked.told().await,
+		(3, Some(200), None, Some("accepted".into()))
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("verified", 3, "verified", &["partner_verified"])
+	);
+}
+
 #[tokio::test]
 async fn a_question_given_up_between_calls_keeps_what_went_wrong() {
 	let asked = asked().await;
@@ -2642,8 +2712,48 @@ async fn a_question_given_up_between_calls_keeps_what_went_wrong() {
 	assert_eq!(asked.told().await, (1, Some(500), None, None));
 	assert_eq!(
 		asked.decided().await,
-		state("failed", 2, "collecting_evidence", &[])
+		state("failed", 0, "collecting_evidence", &[])
 	);
+}
+
+/// While a deploy switches over, the server from before can make a later call.
+/// It keeps the status and its number of the call, and nothing else.
+#[tokio::test]
+async fn a_question_that_an_older_server_went_on_with_forgets_the_call_before() {
+	for (status, attempts, shown) in [
+		("verified", 2, Some("accepted")),
+		("pending", 2, Some("pending")),
+		("rejected", 2, Some("answered")),
+		// It gave up, and nobody knows what its own calls got.
+		("failed", 2, None),
+		// It made no other call, so this is still what's known.
+		("failed", 0, None),
+		("rejected", 0, None),
+		("pending", 0, None),
+	] {
+		let asked = asked().await;
+		asked.call(1, Ok((500, ""))).await.unwrap_err();
+		let sys = asked.world.db.system("settle it as an older server does");
+		VerilyAppPullCheckRow::update()
+			.filter(|c| c.id.eq(asked.check))
+			.set(|c| c.status, status)
+			.set(|c| c.attempts, attempts)
+			.run(&sys)
+			.await
+			.unwrap();
+		let row = asked.question().await;
+		let (calls, code) = if attempts > 1 {
+			(2, None)
+		} else {
+			(1, Some(500))
+		};
+		assert_eq!(
+			(row.answer.as_deref(), row.attempts, row.last_status_code),
+			(shown, calls, code),
+			"{status} {attempts}"
+		);
+		assert_eq!(row.status == "delivered", shown.is_some(), "{status}");
+	}
 }
 
 #[tokio::test]
