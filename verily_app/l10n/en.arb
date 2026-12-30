@@ -8354,7 +8354,7 @@
   "@appsQuestionRejected": {
     "description": "What came of a question about someone's proof: the App turned it down."
   },
-  "appsQuestionPending": "Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person is linked to your App.",
+  "appsQuestionPending": "Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person hasn't removed their link to your App.",
   "@appsQuestionPending": {
     "description": "The App answered that it hasn't decided yet, and can still confirm."
   },
@@ -8376,7 +8376,7 @@
   },
   "appsQuestionAnswered": "Your server answered.",
   "@appsQuestionAnswered": {
-    "description": "An answer to a question that Verily didn't keep, or that this version of the app doesn't know."
+    "description": "An answer to a question that this version of the app doesn't know."
   },
   "appsQuestionWrongStatus": "Your server answered HTTP {code}. A question needs HTTP 200 and a verdict.",
   "@appsQuestionWrongStatus": {

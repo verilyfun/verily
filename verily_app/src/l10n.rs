@@ -1651,7 +1651,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your server said yes.`
 	fn apps_question_accepted(&self) -> &'static str;
-	/// An answer to a question that Verily didn't keep, or that this version of the app doesn't know.
+	/// An answer to a question that this version of the app doesn't know.
 	///
 	/// `Your server answered.`
 	fn apps_question_answered(&self) -> &'static str;
@@ -1669,7 +1669,7 @@ pub trait Messages: Send + Sync {
 	fn apps_question_expired(&self) -> &'static str;
 	/// The App answered that it hasn't decided yet, and can still confirm.
 	///
-	/// `Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person is linked to your App.`
+	/// `Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person hasn't removed their link to your App.`
 	fn apps_question_pending(&self) -> &'static str;
 	/// What came of a question about someone's proof: the App turned it down.
 	///
@@ -8371,7 +8371,7 @@ impl Messages for En {
 		"Your server was still checking, and didn't confirm it within 24 hours."
 	}
 	fn apps_question_pending(&self) -> &'static str {
-		"Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person is linked to your App."
+		"Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person hasn't removed their link to your App."
 	}
 	fn apps_question_rejected(&self) -> &'static str {
 		"Your server said no."

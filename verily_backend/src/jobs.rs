@@ -1350,6 +1350,10 @@ impl Heard {
 	}
 }
 
+/// How often Verily asks an App about one proof before it gives up. [`ask_partner`]
+/// has one retry less.
+pub(crate) const PULL_CALLS: i64 = 12;
+
 /// The RPC worker leases this job and backs off between transport failures.
 /// A successful pending response finishes the job. Only an authenticated
 /// callback for the same attempt can then decide it before the deadline.
@@ -1422,7 +1426,7 @@ pub async fn ask_app<K: Send + Sync>(
 			let heard = Heard::from(post(url, &keys, row.id.uuid(), body.as_bytes()).await);
 			if heard.verdict.is_none() {
 				heard.record(db, row.id, calls).await?;
-				if calls < 12 && row.created_at + PULL_LIFETIME > Utc::now() {
+				if calls < PULL_CALLS && row.created_at + PULL_LIFETIME > Utc::now() {
 					return Err(rpc::Error::retry("appUnreachable"));
 				}
 			}

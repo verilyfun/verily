@@ -2501,21 +2501,25 @@ async fn a_question_that_verily_cannot_sign_says_so() {
 	let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| -> Result<_, &str> {
 		panic!("nothing is sent unsigned")
 	};
-	verily_backend::jobs::ask_app(
-		&asked.world.db.system("ask the App"),
-		&asked.world.backend,
-		asked.check,
-		None,
-		1,
-		|_| Err("webhook_key_mismatch"),
-		&post,
-	)
-	.await
-	.unwrap_err();
-	assert_eq!(
-		asked.told().await,
-		(1, None, Some("unavailable".into()), None)
-	);
+	// The page doesn't promise another try after the last one.
+	for (call, status) in [(1, "pending"), (11, "pending"), (12, "failed")] {
+		verily_backend::jobs::ask_app(
+			&asked.world.db.system("ask the App"),
+			&asked.world.backend,
+			asked.check,
+			None,
+			call,
+			|_| Err("webhook_key_mismatch"),
+			&post,
+		)
+		.await
+		.unwrap_err();
+		assert_eq!(
+			asked.told().await,
+			(call, None, Some("unavailable".into()), None)
+		);
+		assert_eq!(asked.shown().await, (status.into(), None), "{call}");
+	}
 }
 
 #[tokio::test]
@@ -2720,16 +2724,22 @@ async fn a_question_given_up_between_calls_keeps_what_went_wrong() {
 /// It keeps the status and its number of the call, and nothing else.
 #[tokio::test]
 async fn a_question_that_an_older_server_went_on_with_forgets_the_call_before() {
+	let failed = ("failed", None, 1, Some(500));
 	for (status, attempts, shown) in [
-		("verified", 2, Some("accepted")),
-		("pending", 2, Some("pending")),
-		("rejected", 2, Some("answered")),
+		(
+			"verified",
+			2,
+			Some(("delivered", Some("accepted"), 2, None)),
+		),
+		("pending", 2, Some(("delivered", Some("pending"), 2, None))),
+		// The App said no then, or it said nothing until the day was over.
+		("rejected", 2, None),
 		// It gave up, and nobody knows what its own calls got.
 		("failed", 2, None),
 		// It made no other call, so this is still what's known.
-		("failed", 0, None),
-		("rejected", 0, None),
-		("pending", 0, None),
+		("failed", 0, Some(failed)),
+		("rejected", 0, Some(failed)),
+		("pending", 0, Some(("pending", None, 1, Some(500)))),
 	] {
 		let asked = asked().await;
 		asked.call(1, Ok((500, ""))).await.unwrap_err();
@@ -2741,18 +2751,14 @@ async fn a_question_that_an_older_server_went_on_with_forgets_the_call_before() 
 			.run(&sys)
 			.await
 			.unwrap();
-		let row = asked.question().await;
-		let (calls, code) = if attempts > 1 {
-			(2, None)
-		} else {
-			(1, Some(500))
-		};
-		assert_eq!(
-			(row.answer.as_deref(), row.attempts, row.last_status_code),
-			(shown, calls, code),
-			"{status} {attempts}"
-		);
-		assert_eq!(row.status == "delivered", shown.is_some(), "{status}");
+		let listed = asked.listed().await;
+		let listed = listed.iter().map(|row| {
+			let answer = row.answer.as_deref();
+			let status = row.status.as_str();
+			(status, answer, row.attempts, row.last_status_code)
+		});
+		let shown = Vec::from_iter(shown);
+		assert_eq!(listed.collect::<Vec<_>>(), shown, "{status} {attempts}");
 	}
 }
 

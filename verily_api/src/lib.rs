@@ -1935,9 +1935,8 @@ pub struct VerilyAppDeliveryRow {
 	pub failure: Option<String>,
 	/// Which answer a question (`attempt.verify`) got: `accepted`, `rejected`,
 	/// `pending`, `confirmed`, `expired` or `closed`. The last three tell what
-	/// became of a `pending` one. `answered` is one that Verily didn't keep.
-	/// `None` for an event, for a question that has none yet, and from an older
-	/// server.
+	/// became of a `pending` one. `None` for an event, for a question that has
+	/// none yet, and from an older server.
 	#[serde(default)]
 	pub answer: Option<String>,
 	/// When it was first due. An older server doesn't say.

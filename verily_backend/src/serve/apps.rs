@@ -49,6 +49,7 @@ use super::require_active;
 use super::requirements;
 use super::signed_in;
 use crate::events;
+use crate::jobs;
 use crate::partner_http::validate_outbound_url;
 use crate::schema::AccountClosureRow;
 use crate::schema::NewVerilyAppKeyRow;
@@ -510,10 +511,14 @@ pub async fn list_app_deliveries(
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	// Nothing is known of a question that ended before its calls were kept.
+	// Nothing is known of a question that ended before its calls were kept. While
+	// a deploy switches over, the server from then can still go on with one. Its
+	// own calls aren't kept either, so nobody can say why it ended without a yes.
 	let questions = VerilyAppPullCheckRow::query()
 		.filter(|r| {
-			r.app_id.eq(app.id) & (r.status.eq("pending") | r.calls.gt(0) | r.failure.is_not_null())
+			let kept = r.calls.gt(0) | r.failure.is_not_null();
+			let clear = r.status.eq("verified") | r.attempts.lte(r.calls);
+			r.app_id.eq(app.id) & (r.status.eq("pending") | (kept & clear))
 		})
 		.order_by(|r| r.created_at.desc())
 		.order_by(|r| r.id.desc())
@@ -546,20 +551,17 @@ pub async fn list_app_deliveries(
 
 /// A pull check as a call in the App's list, with what orders it there.
 fn question(check: VerilyAppPullCheckRow) -> ((Timestamp, uuid::Uuid), VerilyAppDeliveryDto) {
-	// The server from before answers were kept can go on with a check while a
-	// deploy switches over. Then what's kept is about an older call, and only the
-	// check itself tells what the App said.
-	let outrun = check.attempts > check.calls;
+	// The server from before answers were kept says only this much. What else is
+	// kept is about an older call then.
 	let settled = match check.status.as_str() {
 		"verified" => Some("accepted"),
 		"pending" if check.attempts > 0 => Some("pending"),
-		// It said no, or it said `pending` and then a day passed.
-		"rejected" if outrun => Some("answered"),
 		_ => None,
 	};
-	let kept = check.answer.is_some() || (settled.is_none() && !outrun);
+	let kept = check.answer.is_some() || settled.is_none();
 	let said = check.answer.or_else(|| settled.map(str::to_owned));
-	let status = if check.status == "pending" && check.attempts == 0 {
+	let again = check.attempts == 0 && check.calls < jobs::PULL_CALLS;
+	let status = if check.status == "pending" && again {
 		"pending"
 	} else if said.is_some() {
 		"delivered"
