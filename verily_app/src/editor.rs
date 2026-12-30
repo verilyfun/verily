@@ -1485,6 +1485,8 @@ mod tests {
 			.unwrap();
 		ui.tap(&Finder::aria_role(Role::Button, l.editor_daily()))
 			.unwrap();
+		ui.tap(&Finder::aria_role(Role::Button, l.editor_coordinates()))
+			.unwrap();
 		ui.enter_text(&input(l.editor_reward_amount_label()), "1.25")
 			.unwrap();
 		for label in [

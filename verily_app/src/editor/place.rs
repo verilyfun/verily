@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use leptoskit::native::Live;
+use leptoskit::native::{Live, Role};
 use leptoskit::prelude::{Element, Get, GetUntracked, RwSignal, Set, View, remember_keyed};
 use leptoskit::query::{now_ms, try_sleep};
 use leptoskit::reactive::Executor;
@@ -15,7 +15,7 @@ use leptoskit_skribble::maps::Camera;
 use super::pin_map::pin_map;
 use super::problems::{Issue, Problem, Problems, Spot};
 use crate::chrome;
-use crate::l10n::use_l10n;
+use crate::l10n::{L10n, use_l10n};
 use crate::location::{Fix, LocationFault, PLACE_LIMIT_MS};
 use crate::state::remember;
 use crate::theme;
@@ -24,6 +24,9 @@ use crate::theme;
 const RADII: [i64; 16] = [
 	10, 25, 50, 75, 100, 150, 200, 250, 300, 500, 750, 1000, 1500, 2000, 3000, 5000,
 ];
+
+/// Phones are often further out than this.
+const SMALL_RADIUS: i64 = 50;
 
 /// Keep the saved distance available even after trying a different preset.
 fn radius_options(saved: Option<i64>, selected: i64) -> Vec<i64> {
@@ -80,6 +83,11 @@ pub(super) struct Pin {
 	visit: RwSignal<()>,
 	/// What the creator chose to look at on the map.
 	view: RwSignal<Option<Camera>>,
+	/// Whether the creator opened the two fields.
+	open: RwSignal<bool>,
+	/// Whether the radius was changed before there was a pin. It's in sight then
+	/// only for what's wrong with it, and has to stay once that is right.
+	radius_first: RwSignal<bool>,
 }
 
 impl Pin {
@@ -93,12 +101,16 @@ impl Pin {
 				request.set((request.get_untracked().0, Status::Idle));
 			}),
 			view: remember(&format!("{key}.view"), || None),
+			open: remember(&format!("{key}.coordinates_open"), || false),
+			radius_first: remember(&format!("{key}.radius_first"), || false),
 		}
 	}
 
 	pub(super) fn load(self, latitude: Option<f64>, longitude: Option<f64>) {
 		self.cancel();
 		self.view.set(None);
+		self.open.set(false);
+		self.radius_first.set(false);
 		self.text.set((
 			latitude.map(|v| v.to_string()).unwrap_or_default(),
 			longitude.map(|v| v.to_string()).unwrap_or_default(),
@@ -118,6 +130,10 @@ impl Pin {
 		let (lat, lon) = self.coordinates();
 		let (lat, lon) = (lat.trim(), lon.trim());
 		let mut found = Vec::new();
+		let is_blank = lat.is_empty() && lon.is_empty();
+		if required && is_blank {
+			found.push(Problem::new(Spot::Pin, Issue::NoPin));
+		}
 		let mut read = |spot, text: &str, in_range: fn(f64) -> bool| {
 			let value = text.parse().ok().filter(|value| in_range(*value));
 			if value.is_none() {
@@ -132,7 +148,7 @@ impl Pin {
 			}
 			value
 		};
-		let point = if !required && lat.is_empty() && lon.is_empty() {
+		let point = if is_blank {
 			None
 		} else {
 			let lat = read(Spot::Latitude, lat, |lat| valid((lat, 0.0)));
@@ -162,6 +178,8 @@ impl Pin {
 	/// One field now says `next`, and the other keeps its own coordinate.
 	fn edit(self, field: Spot, next: &str) {
 		self.cancel();
+		// They can be open only for what's wrong, which this may put right.
+		self.open.set(true);
 		let shown = self.text.get_untracked();
 		let (latitude, longitude) = self.coordinates();
 		let (last, latitude_field) = match field {
@@ -254,6 +272,13 @@ impl Pin {
 		});
 	}
 
+	/// Whether the coordinates say something that is no pin.
+	fn is_unfinished(self) -> bool {
+		let (latitude, longitude) = self.text.get();
+		let is_blank = latitude.trim().is_empty() && longitude.trim().is_empty();
+		!is_blank && self.point().is_none()
+	}
+
 	/// `located` is whether proof has to come from the place.
 	pub(super) fn fields(
 		self,
@@ -263,94 +288,175 @@ impl Pin {
 		problems: Problems,
 	) -> Element {
 		let l = use_l10n();
-		let (lat, lon) = self.text.get();
-		let mut fields = View().class(theme::STACK).child(pin_map(
+		let map = pin_map(
 			self.point(),
 			radius.get(),
 			located,
 			self.view,
+			problems,
 			move |(latitude, longitude)| {
 				self.cancel();
 				self.text.set((typed(latitude), typed(longitude)));
 			},
-		));
-		if cfg!(target_arch = "wasm32") {
-			let status = self.request.get().1;
-			let button = chrome::Quiet::builder().seed(209);
-			let action = if status == Status::Locating {
-				button
-					.label(l.dialog_cancel())
-					.on_press(move || self.cancel())
-					.build()
-			} else {
-				button
-					.label(l.editor_use_my_location())
-					.on_press(move || {
-						self.locate(
-							crate::location::place(),
-							try_sleep(Duration::from_millis(PLACE_LIMIT_MS)),
-						);
-					})
-					.build()
-			};
-			fields = fields.child(action);
-			let message = match status {
-				Status::Idle => None,
-				Status::Locating => Some(l.do_nearby_locating().to_owned()),
-				Status::Found(meters) => Some(l.editor_location_found(meters)),
-				Status::Failed(fault) => Some(fault.message(&l).to_owned()),
-			};
-			if let Some(message) = message {
-				fields = fields.child(chrome::Body(message).aria_live(Live::Polite));
-			}
-			if let Status::Failed(fault) = status
-				&& crate::host::HAS_SETTINGS
-				&& fault.needs_settings()
-			{
-				fields = fields.child(chrome::OpenSettings(210));
-			}
-		}
-		let radii = radius_options(saved, radius.get());
-		let labels = radii.iter().map(|&meters| l.editor_radius_choice(meters));
-		let choices = chrome::Radios::builder()
-			.label(l.editor_radius_semantic())
-			.options(labels.collect::<Vec<_>>())
-			.chosen(radii.iter().position(|&meters| meters == radius.get()))
-			.on_choose(move |index| {
-				radius.set(radii[index]);
-				// Show the whole area again.
-				if self.point().is_some() {
-					self.view.set(None);
+		);
+		let (here, news) = cfg!(target_arch = "wasm32")
+			.then(|| self.use_my_location(&l))
+			.unzip();
+		let is_wrong = |spot| problems.at(spot).is_some();
+		// Nothing wrong is ever hidden.
+		let stays_open =
+			self.is_unfinished() || is_wrong(Spot::Latitude) || is_wrong(Spot::Longitude);
+		let is_open = stays_open || self.open.get();
+		let coordinates = chrome::Quiet::builder()
+			.label(l.editor_coordinates())
+			.on_press(move || {
+				let closes = is_open && !stays_open;
+				self.open.set(!closes);
+				if !closes {
+					problems.lead_to(Spot::Latitude);
 				}
 			})
-			.seed(260)
-			.class("grow shrink basis-28 min-w-0 font-[var(--mono)] font-semibold")
+			.seed(211)
 			.build()
-			.class(theme::ROW);
-		fields
-			.child(problems.field(Spot::Latitude, lat, false, move |next| {
-				self.edit(Spot::Latitude, next);
-			}))
-			.child(problems.field(Spot::Longitude, lon, false, move |next| {
-				self.edit(Spot::Longitude, next);
-			}))
-			.child(chrome::Label(l.editor_radius(radius.get())))
-			.child(problems.choices(Spot::Radius, choices))
+			.aria_expanded(is_open);
+		let has_radius =
+			self.point().is_some() || is_wrong(Spot::Radius) || self.radius_first.get();
+		// The ways to find the place come first, and the radius is right under the
+		// circle it changes. What comes and goes above the others must not take the
+		// focus from them, so they have keys.
+		View()
+			.class(theme::STACK)
+			.child(
+				View()
+					// Tight enough to be side by side on a phone 360 points wide, and in
+					// the narrow column of a wide window.
+					.class("flex flex-row flex-wrap items-center gap-2")
+					.children(
+						here.into_iter()
+							.chain([coordinates])
+							.map(|way| way.class("sm:px-4")),
+					),
+			)
+			.children(news.into_iter().flatten())
+			.children(is_open.then(|| self.coordinate_fields(problems).key("coordinates")))
+			.child(map.key("map"))
+			.children(has_radius.then(|| self.radius(radius, saved, problems).key("radius")))
+	}
+
+	/// The button that puts the pin where the phone is, and how that went.
+	fn use_my_location(self, l: &L10n) -> (Element, Vec<Element>) {
+		let status = self.request.get().1;
+		let button = chrome::Quiet::builder().seed(209);
+		let action = if status == Status::Locating {
+			button
+				.label(l.dialog_cancel())
+				.on_press(move || self.cancel())
+				.build()
+		} else {
+			button
+				.label(l.editor_use_my_location())
+				.on_press(move || {
+					self.locate(
+						crate::location::place(),
+						try_sleep(Duration::from_millis(PLACE_LIMIT_MS)),
+					);
+				})
+				.build()
+		};
+		let message = match status {
+			Status::Idle => None,
+			Status::Locating => Some(l.do_nearby_locating().to_owned()),
+			Status::Found(meters) => Some(l.editor_location_found(meters)),
+			Status::Failed(fault) => Some(fault.message(l).to_owned()),
+		};
+		let mut news =
+			Vec::from_iter(message.map(|text| chrome::Body(text).aria_live(Live::Polite)));
+		if let Status::Failed(fault) = status
+			&& crate::host::HAS_SETTINGS
+			&& fault.needs_settings()
+		{
+			news.push(chrome::OpenSettings(210));
+		}
+		(action, news)
+	}
+
+	fn coordinate_fields(self, problems: Problems) -> Element {
+		let (latitude, longitude) = self.text.get();
+		let field = |spot, value: String| {
+			problems.field(spot, value, false, move |next| self.edit(spot, next))
+		};
+		View()
+			.class(theme::STACK)
+			.child(field(Spot::Latitude, latitude))
+			.child(field(Spot::Longitude, longitude))
+	}
+
+	/// How far from the pin still counts, with a button for less and one for more.
+	fn radius(self, radius: RwSignal<i64>, saved: Option<i64>, problems: Problems) -> Element {
+		let l = use_l10n();
+		let meters = radius.get();
+		let options = radius_options(saved, meters);
+		let smaller = options.iter().rev().find(|&&option| option < meters);
+		let larger = options.iter().find(|&&option| option > meters);
+		let go_to = |next: Option<&i64>| {
+			next.map(|&next| {
+				move || {
+					radius.set(next);
+					if self.point().is_some() {
+						// Show the whole area again.
+						self.view.set(None);
+					} else {
+						self.radius_first.set(true);
+					}
+				}
+			})
+		};
+		let distance = chrome::Label(l.editor_radius(meters)).class("text-center");
+		let stepper = View()
+			// The buttons stay where they are, however long the distance is.
+			.class("w-full max-w-xs flex-row items-center gap-3")
+			.child(chrome::sign_button(
+				l.editor_radius_smaller(),
+				"−",
+				go_to(smaller),
+				260,
+			))
+			.child(
+				View()
+					.class("flex-1 min-w-0 items-center")
+					.aria_live(Live::Polite)
+					.child(distance),
+			)
+			.child(chrome::sign_button(
+				l.editor_radius_larger(),
+				"+",
+				go_to(larger),
+				261,
+			));
+		let warning = (meters < SMALL_RADIUS).then(|| chrome::Muted(l.editor_radius_small()));
+		let group = View()
+			.class("w-full min-w-0 gap-1")
+			.role(Role::Group)
+			.aria_label(l.editor_radius_semantic())
+			.child(stepper)
+			.child(View().aria_live(Live::Polite).children(warning));
+		problems.choices(Spot::Radius, group)
 	}
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use std::future::{pending, ready};
 
-	use leptoskit::native::{KeyPress, Role};
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit::remember::ScreenState;
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
-	use crate::chrome::tests::{press_key, radios};
-	use crate::editor::status::tests::Screen;
+	use crate::editor::problems::tests::ready as draft;
+	use crate::editor::status::tests::{SAVE, Screen};
+	use crate::model::DraftInput;
+	use crate::partner_test::{ButtonState, button};
 	use crate::state::Store;
 	use crate::test_runtime;
 
@@ -377,15 +483,146 @@ mod tests {
 		}
 	}
 
+	/// The phone says that `pin` belongs at `latitude` and `longitude`.
+	pub fn find(pin: Pin, latitude: f64, longitude: f64) {
+		pin.locate(ready(found(latitude, longitude)), pending::<()>());
+	}
+
+	fn shows_radius(screen: &Screen) -> bool {
+		let l = L10n::new(&[]);
+		let buttons = [l.editor_radius_smaller(), l.editor_radius_larger()];
+		let shown = screen.buttons(&buttons);
+		assert_eq!(shown[0], shown[1]);
+		shown[0] == 1
+	}
+
+	/// A browser and a phone keep the focus on a button for as long as it's the
+	/// same one, and a browser only while it isn't disabled.
 	#[test]
-	fn the_keyboard_goes_through_the_radius_and_past_it() {
+	fn two_buttons_reach_every_distance_and_keep_the_keyboards_place() {
+		let l = L10n::new(&[]);
+		let (smaller, larger) = (l.editor_radius_smaller(), l.editor_radius_larger());
+		let mut screen = Screen::editing(DraftInput {
+			latitude: Some(51.5),
+			longitude: Some(-0.12),
+			radius_meters: 120,
+			..draft()
+		});
+		let parts = |screen: &Screen| [smaller, larger].map(|name| screen.part(name));
+		let before = parts(&screen);
+		let check = |screen: &Screen, meters: i64| {
+			let distance = l.editor_radius(meters);
+			assert_eq!(screen.shows(&distance), 1, "{meters}");
+			let page = screen.ui.semantics();
+			let said = |text: &str| {
+				let mut lines = page.lines().filter(|line| line.contains("live=polite"));
+				lines.any(|line| line.contains(text))
+			};
+			assert!(said(&distance), "{meters}: {page}");
+			assert_eq!(said(l.editor_radius_small()), meters < 50, "{meters}");
+			let at_end = |end| {
+				if end {
+					ButtonState::BUSY
+				} else {
+					ButtonState::Ready
+				}
+			};
+			for (name, end) in [(smaller, meters == 10), (larger, meters == 5000)] {
+				let found = screen.ui.find(&button(name)).unwrap();
+				assert_eq!(ButtonState::of(&found), at_end(end), "{name} {meters}");
+				assert!(found.frame.width >= 44.0 && found.frame.height >= 44.0);
+			}
+			assert_eq!(parts(screen), before, "{meters}");
+		};
+		// The saved distance is one of them, also on the way back.
+		let steps = radius_options(Some(120), 120);
+		let saved = steps.iter().position(|&meters| meters == 120).unwrap();
+		check(&screen, 120);
+		for &meters in steps[..saved].iter().rev() {
+			screen.press(smaller);
+			check(&screen, meters);
+		}
+		// A phone doesn't deliver a press to a disabled button at all.
+		if cfg!(not(feature = "native")) {
+			screen.press(smaller);
+			check(&screen, 10);
+		}
+		for &meters in &steps[1..] {
+			screen.press(larger);
+			check(&screen, meters);
+		}
+		if cfg!(not(feature = "native")) {
+			screen.press(larger);
+			check(&screen, 5000);
+		}
+	}
+
+	#[test]
+	fn coordinates_open_for_the_creator_and_for_whatever_is_no_pin() {
+		let l = L10n::new(&[]);
+		let (latitude, longitude) = (l.editor_latitude_label(), l.editor_longitude_label());
+		let field = |label| Finder::aria_role(Role::TextBox, label);
+		let is_open = |screen: &Screen| {
+			let toggle = screen.ui.find(&button(l.editor_coordinates())).unwrap();
+			let fields = [latitude, longitude].map(|label| screen.ui.find_all(&field(label)).len());
+			let is_open = fields == [1, 1];
+			assert!(is_open || fields == [0, 0]);
+			assert_eq!(toggle.props.aria().expanded, Some(is_open));
+			is_open
+		};
 		let mut screen = Screen::open(crate::Route::NewAction);
-		let l = crate::l10n::L10n::new(&[]);
-		let names = RADII.map(|meters| l.editor_radius_choice(meters));
-		assert_eq!(radios(&screen.ui, &names), (vec![4], Some(4)));
-		press_key(&mut screen.ui, &names[4], KeyPress::new("ArrowRight"));
-		assert_eq!(radios(&screen.ui, &names), (vec![5], Some(5)));
-		assert_eq!(screen.shows(&l.editor_radius(150)), 1);
+		assert!(!is_open(&screen) && !shows_radius(&screen));
+		screen.press(l.editor_coordinates());
+		assert!(is_open(&screen) && !shows_radius(&screen));
+		let opened = screen.focuses(&field(latitude), None);
+		screen.press(l.editor_coordinates());
+		assert!(!is_open(&screen));
+		screen.press(l.editor_coordinates());
+		let opened = screen.focuses(&field(latitude), opened);
+
+		// Half a pin can't be put away. A press leads to it instead.
+		let enter = |screen: &mut Screen, label, text| {
+			screen.ui.enter_text(&field(label), text).unwrap();
+			screen.ui.pump();
+		};
+		enter(&mut screen, latitude, "51.5");
+		screen.press(l.editor_coordinates());
+		assert!(is_open(&screen) && !shows_radius(&screen));
+		screen.focuses(&field(latitude), opened);
+		enter(&mut screen, longitude, "-0.12");
+		assert!(is_open(&screen) && shows_radius(&screen));
+		screen.press(l.editor_coordinates());
+		assert!(!is_open(&screen) && shows_radius(&screen));
+
+		// Emptying the fields leaves them where they are.
+		screen.press(l.editor_coordinates());
+		for label in [latitude, longitude] {
+			enter(&mut screen, label, "");
+			assert!(is_open(&screen), "{label}");
+		}
+		assert!(!shows_radius(&screen));
+
+		// A pin that was saved needs no fields. What can't be one does, and stays
+		// open while it's put right.
+		for (saved, opens) in [(Some(51.5), false), (Some(91.0), true), (None, true)] {
+			let mut screen = Screen::editing(DraftInput {
+				latitude: saved,
+				longitude: Some(-0.12),
+				..draft()
+			});
+			assert_eq!(is_open(&screen), opens, "{saved:?}");
+			assert_eq!(shows_radius(&screen), !opens, "{saved:?}");
+			if opens {
+				screen.press(SAVE);
+				assert!(is_open(&screen), "{saved:?}");
+				let wrong = screen.ui.find(&field(latitude)).unwrap();
+				assert!(wrong.props.aria().description.is_some(), "{saved:?}");
+				enter(&mut screen, latitude, "5");
+				assert!(is_open(&screen) && shows_radius(&screen), "{saved:?}");
+				// The next digit goes to the same field.
+				enter(&mut screen, latitude, "51");
+			}
+		}
 	}
 
 	#[test]
@@ -401,10 +638,7 @@ mod tests {
 					.collect::<Vec<_>>())
 			};
 			assert_eq!(pin.for_save(false, 0), Ok(None));
-			assert_eq!(
-				pin.for_save(true, 100),
-				wrong(&[(Latitude, HalfAPin), (Longitude, HalfAPin)])
-			);
+			assert_eq!(pin.for_save(true, 100), wrong(&[(Spot::Pin, Issue::NoPin)]));
 			for (lat, lon, found) in [
 				(" ", "0", &[(Latitude, HalfAPin)][..]),
 				("0", "", &[(Longitude, HalfAPin)]),
@@ -540,7 +774,9 @@ mod tests {
 			)
 			.unwrap();
 			ui.find(&Finder::test_id("editor-pin-map")).unwrap();
-			ui.find(&Finder::text(l.editor_radius(120))).unwrap();
+			let (smaller, larger) = (l.editor_radius_smaller(), l.editor_radius_larger());
+			assert!(ui.find_all(&button(larger)).is_empty(), "no pin yet");
+			ui.tap(&button(l.editor_coordinates())).unwrap();
 			let field = |label| Finder::aria_role(Role::TextBox, label);
 			pin.locate(ready(found(1.0, 2.0)), pending::<()>());
 			ui.enter_text(&field(l.editor_latitude_label()), "-12.3456789")
@@ -549,15 +785,23 @@ mod tests {
 			assert_eq!(pin.request.get().1, Status::Idle);
 			ui.enter_text(&field(l.editor_longitude_label()), "123.4")
 				.unwrap();
+			ui.find(&Finder::text(l.editor_radius(120))).unwrap();
+			while radius.get() > 10 {
+				ui.tap(&button(smaller)).unwrap();
+			}
 			for meters in [
-				10, 25, 50, 75, 100, 150, 200, 250, 300, 500, 750, 1000, 1500, 2000, 3000, 5000,
+				10, 25, 50, 75, 100, 120, 150, 200, 250, 300, 500, 750, 1000, 1500, 2000, 3000,
+				5000,
 			] {
-				let button = Finder::aria_role(Role::Radio, l.editor_radius_choice(meters));
-				let frame = ui.find(&button).unwrap().frame;
-				assert!(frame.x >= 0.0 && frame.x + frame.width <= 320.0, "{meters}");
-				ui.tap(&button).unwrap();
 				assert_eq!(radius.get(), meters);
 				ui.find(&Finder::text(l.editor_radius(meters))).unwrap();
+				for name in [smaller, larger] {
+					let frame = ui.find(&button(name)).unwrap().frame;
+					assert!(frame.x >= 0.0 && frame.x + frame.width <= 320.0, "{meters}");
+				}
+				if meters < 5000 {
+					ui.tap(&button(larger)).unwrap();
+				}
 			}
 			assert_eq!(
 				pin.for_save(true, radius.get()),
@@ -646,13 +890,19 @@ mod tests {
 			room.set((frame.width, frame.height));
 			ui.pump();
 
-			let button = |name: &str| Finder::aria_role(Role::Button, name);
 			let place = button(l.editor_pin_map_place());
 			let map = ui.find(&Finder::test_id("editor-pin-map")).unwrap().frame;
 			let area = Finder::test_id("map-area");
 			// The whole world is no place for a pin.
-			ui.find(&Finder::text(l.editor_pin_map_find())).unwrap();
 			assert!(ui.find_all(&place).is_empty());
+			// Only proof that can come from anywhere can do without one.
+			let hints = [l.editor_pin_map_find(), l.editor_pin_map_find_checked()];
+			for (checked, hint) in [(false, 0), (true, 1)] {
+				located.set(checked);
+				ui.pump();
+				let shown = hints.map(|hint| ui.find_all(&Finder::text(hint)).len());
+				assert_eq!((shown[hint], shown[1 - hint]), (1, 0));
+			}
 			for _ in 0..6 {
 				ui.tap(&button(l.map_zoom_in())).unwrap();
 			}
@@ -691,12 +941,10 @@ mod tests {
 
 			// Another radius shows its whole area again.
 			assert!(pin.view.get().is_some());
-			ui.tap(&Finder::aria_role(
-				Role::Radio,
-				l.editor_radius_choice(5000),
-			))
-			.unwrap();
-			assert_eq!(pin.view.get(), None);
+			while radius.get() < 5000 {
+				ui.tap(&button(l.editor_radius_larger())).unwrap();
+				assert_eq!(pin.view.get(), None);
+			}
 
 			// So does another place, typed while the map looks far around.
 			for _ in 0..4 {
@@ -704,6 +952,7 @@ mod tests {
 			}
 			assert!(ui.find_all(&area).is_empty());
 			ui.find(&Finder::text(l.editor_pin_map_hint())).unwrap();
+			ui.tap(&button(l.editor_coordinates())).unwrap();
 			let field = |label| Finder::aria_role(Role::TextBox, label);
 			ui.enter_text(&field(l.editor_latitude_label()), "48.85837")
 				.unwrap();
