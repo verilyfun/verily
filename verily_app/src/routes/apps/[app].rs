@@ -27,6 +27,7 @@ use leptoskit::query::try_sleep;
 use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
+use leptoskit::reactive::UpdateUntracked;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::CallOptions;
@@ -1324,7 +1325,9 @@ where
 		// The page is still open, and nothing has replaced this press.
 		let waiting = move || {
 			visit.try_get_untracked() == Some(true)
-				&& last.try_get_untracked() == Some((number, stopped, Test::Waiting))
+				&& last
+					.try_get_untracked()
+					.is_some_and(|(newest, _, test)| newest == number && test == Test::Waiting)
 		};
 		let (sent, look, client) = (send(), look.clone(), client.clone());
 		Executor::spawn_local(async move {
@@ -1356,11 +1359,16 @@ where
 			};
 			let result = patiently(result).await;
 			if waiting() {
-				last.set((number, stopped, result));
+				last.update(|last| last.2 = result);
 			}
 		});
 	};
 	let (_, during, test) = last.get();
+	if !stopped {
+		// Whatever stop there was is over, and what came of this would contradict
+		// the next one.
+		last.update_untracked(|last| last.1 = false);
+	}
 	// What came of a test before the stop would contradict the rest of the page.
 	// During one there is no call, only a refusal or no answer.
 	let over = match test {
@@ -3543,8 +3551,27 @@ mod tests {
 					vec![SEND]
 				};
 				assert_eq!(lines(&ui), shown, "{said} {during}");
+				// The next stop is news.
+				server.stop(&mut ui, false);
+				server.stop(&mut ui, true);
+				assert_eq!(lines(&ui), [SEND], "{said} {during}");
 			}
 		}
+	}
+
+	#[test]
+	fn a_test_from_a_stop_that_ended_meanwhile_still_says_what_came_of_it() {
+		let server = Fake::default();
+		let mut ui = server.open(false);
+		server.stop(&mut ui, true);
+		ui.tap(&button(SEND)).unwrap();
+		wait(&mut ui, 1);
+		server.stop(&mut ui, false);
+		wait(&mut ui, 29);
+		wait(&mut ui, 0);
+		assert_eq!(lines(&ui), [SEND, L10n::new(&[]).apps_test_late()]);
+		server.stop(&mut ui, true);
+		assert_eq!(lines(&ui), [SEND]);
 	}
 
 	/// The answer to any change can be the first that the page hears of a stop.

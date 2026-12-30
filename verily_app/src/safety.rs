@@ -21,6 +21,7 @@ use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
 use leptoskit::query::use_query_client;
+use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 
@@ -74,7 +75,7 @@ fn report_form(
 				category.set(None);
 				words.set(String::new());
 				feedback.set(l10n.report_sent().to_owned());
-				follow.to(At::Button);
+				follow.answered(At::Button);
 			})
 			.with_on_error(move |args| {
 				feedback.set(report_refusal(&l10n, args.error.message()).to_owned());
@@ -117,6 +118,7 @@ fn report_form(
 							}
 							if let Some(report) = report() {
 								feedback.set(String::new());
+								follow.here();
 								send.mutate(report);
 							}
 						})
@@ -153,6 +155,7 @@ fn report_form(
 		.class(theme::STACK)
 		.child(form)
 		.child(said(feedback))
+		.on_focus(move || follow.here())
 }
 
 /// Why a report was turned down, in plain words.
@@ -193,14 +196,29 @@ fn reasons(l10n: &L10n, category: RwSignal<Option<ReportCategory>>, disabled: bo
 /// already names it. It is nothing while there is nothing to tell.
 #[component]
 pub(crate) fn SafetyDecisions(#[prop(optional, into)] about: Option<String>) -> Element {
+	decisions(about, mutation_scope::<AppealModeration>())
+}
+
+fn decisions(
+	about: Option<String>,
+	scope: MutationScope<AppealModeration, ModerationCaseRow, FnError>,
+) -> Element {
 	let l10n = use_l10n();
 	let client = use_query_client();
 	let cases = use_visit_query(ListMyModerationCases {
 		about: about.clone(),
 	});
 	if cases.is_error() {
-		return chrome::Failed(l10n.safety_load_failed(), l10n.dialog_retry(), move || {
-			cases.refetch();
+		// An appeal was sent, and then the page couldn't read what came of it. So
+		// this has the focus until it can.
+		let follow = Follow::of("safety");
+		let title = follow.at(At::Answer, chrome::Title(l10n.safety_load_failed()));
+		return chrome::failed(title, l10n.dialog_retry(), move || {
+			let read = cases.refetch();
+			Executor::spawn_local(async move {
+				read.await;
+				follow.answered(At::Answer);
+			});
 		});
 	}
 	let held = cases
@@ -230,10 +248,7 @@ pub(crate) fn SafetyDecisions(#[prop(optional, into)] about: Option<String>) -> 
 				.is_none()
 				.then(|| chrome::Title(l10n.safety_heading())),
 		)
-		.children(
-			held.into_iter()
-				.map(|case| decision(case, mutation_scope::<AppealModeration>())),
-		)
+		.children(held.into_iter().map(|case| decision(case, scope.clone())))
 }
 
 /// One decision, with the way to appeal it while that is possible.
@@ -255,7 +270,7 @@ fn decision(
 			.invalidate_scope(&query_scope::<ListMyModerationCases>())
 			.await;
 		open.set(false);
-		follow.to(At::Answer);
+		follow.answered(At::Answer);
 	};
 	let send = mutation(
 		&format!("{key}.send"),
@@ -314,6 +329,7 @@ fn decision(
 							let words = words.get_untracked();
 							if let Some(reason) = safety_text(&words, MAX_SAFETY_APPEAL_CHARS) {
 								feedback.set(String::new());
+								follow.here();
 								send.mutate(AppealModeration {
 									case_id: id.clone(),
 									reason: reason.to_owned(),
@@ -368,6 +384,7 @@ fn decision(
 			.with(appeal)
 			.with(said(feedback)),
 	)
+	.on_focus(move || follow.here())
 }
 
 /// What came of sending. The line is there while it is empty, because a screen
@@ -419,6 +436,8 @@ fn long_field(
 mod tests {
 	use std::sync::Arc;
 	use std::sync::Mutex;
+	use std::sync::atomic::AtomicBool;
+	use std::sync::atomic::Ordering;
 	use std::time::Duration;
 	use std::time::Instant;
 
@@ -426,20 +445,17 @@ mod tests {
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryScope;
 	use leptoskit::query::try_sleep;
-	use leptoskit::reactive::Owner;
-	use leptoskit::reactive::provide_context;
 	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
 	use crate::chrome::tests::{press_key, radios};
-	use crate::follow::tests::{announced, led_to};
+	use crate::follow::tests::{Led, announced, assert_only_leads_who_waits};
 	use crate::ops::ListMyApps;
 	use crate::partner_test::ButtonState;
 	use crate::partner_test::button;
 	use crate::partner_test::tester_with_height;
-	use crate::state::Store;
 
 	const WORDS: &str = "The crossing has no signal at night.";
 
@@ -558,18 +574,19 @@ mod tests {
 	#[test]
 	fn the_focus_follows_a_report() {
 		let (mut ui, _) = reporting(|| Ok(case("open", false)));
+		let mut led = Led::default();
 		ui.tap(&button("Report this action")).unwrap();
 		ui.pump();
-		assert_eq!(led_to(&ui), "What's wrong with this action?");
+		assert_eq!(led.to(&ui), "What's wrong with this action?");
 		ui.tap(&button("Cancel")).unwrap();
 		ui.pump();
-		assert_eq!(led_to(&ui), "Report this action");
+		assert_eq!(led.to(&ui), "Report this action");
 		write_report(&mut ui);
-		assert_eq!(led_to(&ui), "What's wrong with this action?");
+		assert_eq!(led.to(&ui), "What's wrong with this action?");
 		ui.tap(&button("Send report")).unwrap();
 		let thanks = "Thanks for telling us. A person will look at it.";
 		settle(&mut ui, thanks);
-		assert_eq!(led_to(&ui), "Report this action");
+		assert_eq!(led.to(&ui), "Report this action");
 		assert_eq!(announced(&ui), [thanks]);
 	}
 
@@ -734,7 +751,7 @@ mod tests {
 	fn appealing<F>(
 		answer: Result<(), &'static str>,
 		stands: impl Fn() -> F + Send + Sync + 'static,
-	) -> WidgetTester
+	) -> (WidgetTester, Led)
 	where
 		F: Future<Output = Result<Vec<ModerationCaseRow>, FnError>> + Send + 'static,
 	{
@@ -744,31 +761,27 @@ mod tests {
 			let answer = answer.map(|()| case("appealed", false));
 			std::future::ready(answer.map_err(|code| FnError::Server(code.into())))
 		});
-		let asked = ListMyModerationCases { about: None };
+		crate::test_runtime::set_clock(1_798_231_585_000);
 		let mut known = Some(vec![case("open", false), case("held", true)]);
 		let mut ui = tester_with_height(
 			move || {
 				if let Some(known) = known.take() {
-					use_query_client().set_query_data(&server, asked.clone().into(), known);
+					let asked = ListMyModerationCases { about: None };
+					use_query_client().set_query_data(&server, asked.into(), known);
 				}
-				let cases = use_visit_query(asked.clone()).data().unwrap_or_default();
-				let decide = |case| decision(case, scope.clone());
-				View().children(cases.into_iter().map(decide))
+				decisions(None, scope.clone())
 			},
 			1600.0,
 		);
-		ui.tap(&button("Appeal")).unwrap();
-		ui.pump();
-		assert_eq!(led_to(&ui), "Appeal this decision");
-		ui.enter_text(&Finder::label("Why should we look again?"), WORDS)
-			.unwrap();
-		ui.pump();
+		let mut led = Led::default();
+		write_appeal(&mut ui);
+		assert_eq!(led.to(&ui), "Appeal this decision");
 		ui.tap(&button("Send appeal")).unwrap();
 		for _ in 0..3 {
-			crate::test_runtime::settle();
+			crate::test_runtime::advance(Duration::ZERO);
 			ui.pump();
 		}
-		ui
+		(ui, led)
 	}
 
 	/// As `case`, for one that had this other `status` before.
@@ -789,12 +802,12 @@ mod tests {
 			(Err("cannotAppeal"), "appealed", &*appealed),
 			(Err("cannotAppeal"), "held", closed),
 		] {
-			let ui = appealing(answer, move || {
+			let (ui, mut led) = appealing(answer, move || {
 				let decided = now(case(status, false), "held");
 				// The order can change.
 				std::future::ready(Ok(vec![decided, case("open", false)]))
 			});
-			assert_eq!(led_to(&ui), said, "{answer:?} {status}");
+			assert_eq!(led.to(&ui), said, "{answer:?} {status}");
 			assert_eq!(ui.find_all(&button("Appeal")).len(), 0);
 			assert_eq!(ui.find_all(&button("Send appeal")).len(), 0);
 		}
@@ -803,7 +816,8 @@ mod tests {
 	#[test]
 	fn an_appeal_is_not_offered_again_while_the_page_reads_what_came_of_it() {
 		for answer in [Ok(()), Err("cannotAppeal")] {
-			let ui = appealing(answer, std::future::pending);
+			let (ui, led) = appealing(answer, std::future::pending);
+			assert!(led.stays(&ui), "{answer:?}");
 			assert_eq!(ui.find_all(&button("Appeal")).len(), 0, "{answer:?}");
 			let send = ui.find(&button("Send appeal")).unwrap();
 			assert_eq!(ButtonState::of(&send), ButtonState::BUSY, "{answer:?}");
@@ -812,64 +826,62 @@ mod tests {
 		}
 	}
 
-	/// An App's page forgets its forms as soon as somebody leaves it, and signing
-	/// out forgets all of them.
+	fn write_appeal(ui: &mut WidgetTester) {
+		ui.tap(&button("Appeal")).unwrap();
+		ui.pump();
+		ui.enter_text(&Finder::label("Why should we look again?"), WORDS)
+			.unwrap();
+		ui.pump();
+	}
+
 	#[test]
-	fn an_answer_that_comes_after_the_form_is_gone_changes_nothing() {
+	fn a_late_answer_only_leads_who_waits_for_it() {
 		let later = async |answer: Result<ModerationCaseRow, FnError>| {
 			let _ = try_sleep(Duration::from_secs(1)).await;
 			answer
 		};
-		let refused = || Err(FnError::Server("cannotAppeal".into()));
 		let reports = MutationScope::new(move |_: ReportContent| later(Ok(case("open", false))));
-		let accepts =
-			MutationScope::new(move |_: AppealModeration| later(Ok(case("appealed", false))));
-		let refuses = MutationScope::new(move |_: AppealModeration| later(refused()));
-		let forms: [(&str, Box<dyn Fn() -> Element>); 3] = [
-			(
-				"Send report",
-				Box::new(move || report_form("mural".into(), reports.clone())),
-			),
-			(
-				"Send appeal",
-				Box::new(move || decision(case("held", true), accepts.clone())),
-			),
-			(
-				"Send appeal",
-				Box::new(move || decision(case("held", true), refuses.clone())),
-			),
-		];
-		for (send, form) in forms {
-			crate::test_runtime::set_clock(1_798_231_585_000);
-			let owner = Owner::new();
-			let visit = owner.with(|| RwSignal::new(Some(Store::default())));
-			let mut ui = tester_with_height(
-				move || {
-					let Some(store) = visit.get() else {
-						return chrome::Body("Another page");
-					};
-					provide_context(store);
-					form()
-				},
-				1600.0,
-			);
-			if send == "Send report" {
-				write_report(&mut ui);
-			} else {
-				ui.tap(&button("Appeal")).unwrap();
-				ui.pump();
-				ui.enter_text(&Finder::label("Why should we look again?"), WORDS)
-					.unwrap();
-				ui.pump();
-			}
-			ui.tap(&button(send)).unwrap();
-			crate::test_runtime::advance(Duration::ZERO);
-			ui.pump();
-			visit.set(None);
-			ui.pump();
-			crate::test_runtime::advance(Duration::from_secs(1));
-			ui.pump();
-			assert!(ui.find(&Finder::text("Another page")).is_ok());
+		let report = move || report_form("mural".into(), reports.clone());
+		assert_only_leads_who_waits(report, write_report, "What did you see?", "Send report");
+		for refused in [None, Some("cannotAppeal")] {
+			let appeals = MutationScope::new(move |_: AppealModeration| {
+				let refused = refused.map(|code| FnError::Server(code.into()));
+				later(refused.map_or(Ok(case("appealed", false)), Err))
+			});
+			let appeal = move || decision(case("held", true), appeals.clone());
+			let field = "Why should we look again?";
+			assert_only_leads_who_waits(appeal, write_appeal, field, "Send appeal");
+		}
+	}
+
+	/// The page has nothing else to show then, and the appeal was sent.
+	#[test]
+	fn the_focus_goes_to_what_says_that_the_page_could_not_be_read() {
+		let l10n = L10n::new(&[]);
+		for answer in [Ok(()), Err("cannotAppeal")] {
+			let down = Arc::new(AtomicBool::new(true));
+			let broken = down.clone();
+			let (mut ui, mut led) = appealing(answer, move || {
+				std::future::ready(if broken.load(Ordering::SeqCst) {
+					Err(FnError::Server("unavailable".into()))
+				} else {
+					Ok(vec![now(case("appealed", false), "held")])
+				})
+			});
+			let mut wait = |ui: &mut WidgetTester| {
+				for _ in 0..10 {
+					crate::test_runtime::advance(Duration::from_secs(10));
+					ui.pump();
+				}
+				led.to(ui)
+			};
+			assert_eq!(wait(&mut ui), l10n.safety_load_failed(), "{answer:?}");
+			let again = button(l10n.dialog_retry());
+			ui.tap(&again).unwrap();
+			assert_eq!(wait(&mut ui), l10n.safety_load_failed(), "{answer:?}");
+			down.store(false, Ordering::SeqCst);
+			ui.tap(&again).unwrap();
+			assert_eq!(wait(&mut ui), l10n.safety_state("appealed"), "{answer:?}");
 		}
 	}
 
@@ -878,11 +890,13 @@ mod tests {
 		let scope = mutation_scope::<AppealModeration>();
 		let mut ui =
 			tester_with_height(move || decision(case("held", true), scope.clone()), 1600.0);
+		let mut led = Led::default();
 		ui.tap(&button("Appeal")).unwrap();
 		ui.pump();
+		assert_eq!(led.to(&ui), "Appeal this decision");
 		ui.tap(&button("Cancel")).unwrap();
 		ui.pump();
-		assert_eq!(led_to(&ui), "Appeal");
+		assert_eq!(led.to(&ui), "Appeal");
 	}
 
 	#[test]

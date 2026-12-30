@@ -86,6 +86,11 @@ impl Places {
 		seen.page += 1;
 	}
 
+	/// The number of the page on screen. One that opens again has another.
+	pub(crate) fn page(&self) -> usize {
+		self.seen().page
+	}
+
 	/// Remembers how far down the tab at `path` is.
 	fn leave(&self, path: &str, offset: f32) {
 		// iOS reports the stretch above the top as a negative offset.
@@ -111,7 +116,7 @@ pub(crate) fn readdress(navigation: &Navigation, to: impl Into<Route>) {
 /// the page before it was scrolled to.
 pub(crate) fn own(page: Element) -> Element {
 	match use_context::<Places>() {
-		Some(places) => page.key(places.seen().page),
+		Some(places) => page.key(places.page()),
 		None => page,
 	}
 }
