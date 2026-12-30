@@ -206,9 +206,11 @@ time zone in which the day starts.
   or **In a week**. **Pick a date** asks for a day and, if it matters, a time. In
   a browser both have a picker. On a phone, type them as `2027-01-31` and
   `18:00`.
-- **Dates are in UTC**, not your local time. Without a time, an action opens at
-  midnight and closes at 23:59. Under each date, the form says what it
-  understood, such as "Sunday 31 January 2027, 23:59 UTC, in 36 days".
+- **Dates are in your own time zone**, which the form names under **When**.
+  Everyone else sees them in theirs. Without a time, an action opens at midnight
+  and closes at 23:59. Under each date, the form says what it understood, such as
+  "Sunday 31 January 2027, 23:59, in 36 days". If the app can't tell where you
+  are, the form says "Times are in UTC." and puts "UTC" after every time.
 - **Most completions (optional)** stops the action after that many approved
   completions.
 
@@ -550,8 +552,8 @@ days you chose. **A payout that hasn't been sent by the refund date expires.**
 That happens to someone who passed but never linked a wallet, so remind people
 to link one.
 
-In the example, payouts end on 31 January 2027 at 23:59 UTC and the refund date
-is 7 February 2027 at the same time.
+In the example, payouts end on 31 January 2027 at 23:59 and the refund date is
+7 February 2027 at the same time.
 
 ### End the reward early
 
@@ -896,9 +898,9 @@ server also sends you its own guide, with a complete example to copy.
   the payouts end. Over MCP, `max_verified_completions` goes with `max_payouts`,
   and `closes_at` with `expires_at`.
 - Before the person confirms or funds a reward, state the total that will be
-  locked, the end date in UTC, and the date from which they can take back what's
-  left. Say that it takes the same wallet, on an Android phone, and that nothing
-  comes back by itself.
+  locked, the end date and its time zone, and the date from which they can take
+  back what's left. Say that it takes the same wallet, on an Android phone, and
+  that nothing comes back by itself.
 - Before you publish through the API, show the person the final text and get a
   clear yes. It can't be edited afterwards. Over MCP, they give that yes on
   their phone, and you can't give it for them.

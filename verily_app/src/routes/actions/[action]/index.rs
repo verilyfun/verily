@@ -1488,6 +1488,39 @@ mod tests {
 	}
 
 	#[test]
+	fn dates_turn_into_the_persons_own_time_once_the_zone_is_known() {
+		let item = ActionDetail {
+			availability: Some(ActionAvailability::NotYetOpen),
+			opens_at: Some("2999-01-03T23:30:00+00:00".into()),
+			closes_at: Some("2999-01-05T18:30:00+00:00".into()),
+			..action()
+		};
+		let (mut ui, _) = screen(item);
+		let shows = |ui: &WidgetTester, texts: [&str; 2]| {
+			for text in texts {
+				ui.find(&Finder::text(text)).unwrap();
+			}
+		};
+		shows(
+			&ui,
+			[
+				"Opens 3 January 2999, 23:30 UTC",
+				"Closes 5 January 2999, 18:30 UTC",
+			],
+		);
+		let _here = crate::zone::somewhere::set_zone("Africa/Lagos");
+		ui.pump();
+		shows(
+			&ui,
+			[
+				"Opens 4 January 2999, 00:30",
+				"Closes 5 January 2999, 19:30",
+			],
+		);
+		assert!(!ui.tree().contains("UTC"));
+	}
+
+	#[test]
 	fn the_creator_sees_whose_it_is_and_can_edit_a_draft_or_read_its_details() {
 		for (availability, status, opens) in [
 			(

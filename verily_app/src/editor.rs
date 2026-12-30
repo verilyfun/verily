@@ -235,9 +235,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				.contains(&ProofKind::VenueCode)
 				.then_some(draft.title),
 		);
-		schedule
-			.saved
-			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
+		match draft.schedule {
+			Some(terms) => schedule.keep(draft.reward_amount, terms),
+			None => schedule.saved.set(None),
+		}
 		saved_id.set(Some(saved.id));
 		true
 	};

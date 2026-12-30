@@ -48,6 +48,7 @@ mod street_map;
 #[cfg(test)]
 mod test_runtime;
 mod wallet;
+mod zone;
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -385,6 +386,7 @@ pub fn web_app(path: &str) -> impl Fn() -> Element + Send + Sync + 'static {
 	#[cfg(target_arch = "wasm32")]
 	let navigation = {
 		let _ = path;
+		zone::watch();
 		Navigation::from_browser().unwrap_or_else(|_| Navigation::new(Route::Index))
 	};
 	#[cfg(not(target_arch = "wasm32"))]
@@ -430,6 +432,7 @@ pub extern "C" fn leptoskit_main() {
 	});
 	#[cfg(any(feature = "android", feature = "ios"))]
 	phone_links::listen(navigation);
+	zone::watch();
 	// Mount queues the session query. Start it so the first plugin request
 	// can reach the host, which only polls us after a reply.
 	run_tasks();

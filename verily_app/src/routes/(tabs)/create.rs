@@ -573,6 +573,19 @@ mod tests {
 	}
 
 	#[test]
+	fn a_card_says_when_its_action_opens_in_the_creators_own_time() {
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let _here = crate::zone::somewhere::set_zone("Asia/Kolkata");
+		let (ui, _) = screen(vec![DraftRow {
+			live: true,
+			availability: Some(ActionAvailability::NotYetOpen),
+			opens_at_unix: Some(1_798_318_800),
+			..row("bridge", None)
+		}]);
+		ui.find(&Finder::text("Opens 27 December, 02:30")).unwrap();
+	}
+
+	#[test]
 	fn a_card_says_where_its_action_stands_and_offers_only_what_works() {
 		use ActionAvailability::{
 			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,

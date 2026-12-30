@@ -972,6 +972,20 @@
   "@editorTimingHeading": {
     "description": "Section heading for schedule settings."
   },
+  "editorTimesHere": "Times are in your time zone, {zone}.",
+  "@editorTimesHere": {
+    "description": "Under editorTimingHeading: what the dates of the form are in, or those of an agent's change that the person confirms.",
+    "placeholders": {
+      "zone": {
+        "type": "String",
+        "example": "Africa/Lagos"
+      }
+    }
+  },
+  "editorTimesUtc": "Times are in UTC.",
+  "@editorTimesUtc": {
+    "description": "editorTimesHere while the creator's time zone isn't known."
+  },
   "editorOnce": "Once",
   "@editorOnce": {
     "description": "Recurrence: each person does it once."
@@ -1050,7 +1064,7 @@
   },
   "editorDateMeans": "{weekday, select, 1{Monday} 2{Tuesday} 3{Wednesday} 4{Thursday} 5{Friday} 6{Saturday} other{Sunday}} {date}, {when, select, past{in the past} other{{days, plural, =0{today} =1{tomorrow} other{in {days} days}}}}",
   "@editorDateMeans": {
-    "description": "Under a date, what the form understood. weekday is 1 for Monday to 7. date is actionDateTime. when is past or ahead, and days counts calendar days in UTC.",
+    "description": "Under a date, what the form understood. weekday is 1 for Monday to 7. date is actionDateTime. when is past or ahead, and days counts calendar days where the person is.",
     "placeholders": {
       "weekday": {
         "type": "String",
@@ -1058,7 +1072,7 @@
       },
       "date": {
         "type": "String",
-        "example": "31 January 2027, 23:59 UTC"
+        "example": "31 January 2027, 23:59"
       },
       "when": {
         "type": "String",
@@ -1187,7 +1201,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "31 January 2027, 23:59 UTC"
+        "example": "31 January 2027, 23:59"
       }
     }
   },
@@ -1200,7 +1214,7 @@
       },
       "date": {
         "type": "String",
-        "example": "31 January 2027, 23:59 UTC"
+        "example": "31 January 2027, 23:59"
       }
     }
   },
@@ -2901,9 +2915,31 @@
   "@actionStartOwnApp": {
     "description": "Tells the creator why Start is off on their own action when their App confirms the proof."
   },
-  "actionDateTime": "{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time} UTC",
+  "actionDateTime": "{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time}",
   "@actionDateTime": {
-    "description": "A date and time in UTC. month is 1 to 12. year is current for a date this year, which is then left out.",
+    "description": "A date and time in the person's own time zone. month is 1 to 12. year is current for a date this year, which is then left out.",
+    "placeholders": {
+      "day": {
+        "type": "String",
+        "example": "3"
+      },
+      "month": {
+        "type": "String",
+        "example": "1"
+      },
+      "year": {
+        "type": "String",
+        "example": "2027"
+      },
+      "time": {
+        "type": "String",
+        "example": "09:00"
+      }
+    }
+  },
+  "actionDateTimeUtc": "{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time} UTC",
+  "@actionDateTimeUtc": {
+    "description": "actionDateTime while the person's time zone isn't known. It stands wherever actionDateTime does.",
     "placeholders": {
       "day": {
         "type": "String",
@@ -2929,7 +2965,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 09:00 UTC"
+        "example": "3 January, 09:00"
       }
     }
   },
@@ -2939,7 +2975,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 09:00 UTC"
+        "example": "3 January, 09:00"
       }
     }
   },
@@ -2949,7 +2985,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 18:30 UTC"
+        "example": "3 January, 18:30"
       }
     }
   },
@@ -2959,7 +2995,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 18:30 UTC"
+        "example": "3 January, 18:30"
       }
     }
   },
@@ -2969,7 +3005,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 18:30 UTC"
+        "example": "3 January, 18:30"
       }
     }
   },
@@ -2979,7 +3015,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 18:30 UTC"
+        "example": "3 January, 18:30"
       }
     }
   },
@@ -3149,7 +3185,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 09:00 UTC"
+        "example": "3 January, 09:00"
       }
     }
   },
@@ -3167,7 +3203,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 09:00 UTC"
+        "example": "3 January, 09:00"
       }
     }
   },
@@ -3318,7 +3354,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 09:00 UTC"
+        "example": "3 January, 09:00"
       }
     }
   },
@@ -3328,7 +3364,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "3 January, 09:00 UTC"
+        "example": "3 January, 09:00"
       }
     }
   },
@@ -5952,7 +5988,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "2027-01-31 09:00 UTC"
+        "example": "2027-01-31 09:00"
       }
     }
   },
@@ -5999,7 +6035,7 @@
   },
   "approveUntil": "Payouts end {date}",
   "@approveUntil": {
-    "description": "When rewards stop, such as '2030-06-12 23:59 UTC'.",
+    "description": "When rewards stop, such as '2030-06-12 23:59', with UTC after it while the person's time zone isn't known.",
     "placeholders": {
       "date": {
         "type": "String"
@@ -6198,7 +6234,7 @@
     "placeholders": {
       "date": {
         "type": "String",
-        "example": "2027-01-31 09:00 UTC"
+        "example": "2027-01-31 09:00"
       }
     }
   },

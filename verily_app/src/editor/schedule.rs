@@ -30,6 +30,7 @@ use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::state::remember;
 use crate::theme;
+use crate::zone;
 
 /// The most times one reward can be paid.
 const MAX_PAYOUTS: i64 = RewardTermsDraft::MAX_PAYOUTS as i64;
@@ -57,7 +58,7 @@ pub(super) struct Schedule {
 pub(super) struct Typed {
 	recurrence: DraftRecurrence,
 	texts: [String; 5],
-	dates: [dates::Entry; 3],
+	dates: [dates::Typed; 3],
 }
 
 impl Schedule {
@@ -95,6 +96,15 @@ impl Schedule {
 		}
 		self.funding.set(schedule.funding);
 		self.saved.set(Some((amount, schedule)));
+	}
+
+	/// The `terms` of a reward of `amount` are stored now. What the form shows can
+	/// have been typed since they were sent, and that stays.
+	pub fn keep(self, amount: String, terms: DraftSchedule) {
+		self.opens.keep(terms.opens_at.as_deref());
+		self.closes.keep(terms.closes_at.as_deref());
+		self.expiry.keep(terms.expires_at.as_deref());
+		self.saved.set(Some((amount, terms)));
 	}
 
 	/// Takes over how another action runs and what it gives out for `amount`.
@@ -353,6 +363,10 @@ impl Schedule {
 			300,
 			Fragment::new()
 				.with(super::section(4, l10n.editor_timing_heading(), 299))
+				.with(chrome::Muted(zone::current().map_or_else(
+					|| l10n.editor_times_utc().to_owned(),
+					|zone| l10n.editor_times_here(zone.name()),
+				)))
 				.with(
 					View()
 						.class(theme::ROW)

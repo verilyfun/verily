@@ -183,10 +183,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This is your action`
 	fn action_creator_title(&self) -> &'static str;
-	/// A date and time in UTC. month is 1 to 12. year is current for a date this year, which is then left out.
+	/// A date and time in the person's own time zone. month is 1 to 12. year is current for a date this year, which is then left out.
+	///
+	/// `{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time}`
+	fn action_date_time(&self, day: &str, month: &str, year: &str, time: &str) -> String;
+	/// actionDateTime while the person's time zone isn't known. It stands wherever actionDateTime does.
 	///
 	/// `{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time} UTC`
-	fn action_date_time(&self, day: &str, month: &str, year: &str, time: &str) -> String;
+	fn action_date_time_utc(&self, day: &str, month: &str, year: &str, time: &str) -> String;
 	/// Finishes an attempt whose proof is all accepted.
 	///
 	/// `Finish`
@@ -1223,7 +1227,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We lost the connection before Verily answered. Check the request again.`
 	fn approve_unsure(&self) -> &'static str;
-	/// When rewards stop, such as '2030-06-12 23:59 UTC'.
+	/// When rewards stop, such as '2030-06-12 23:59', with UTC after it while the person's time zone isn't known.
 	///
 	/// `Payouts end {date}`
 	fn approve_until(&self, date: &str) -> String;
@@ -3023,7 +3027,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.`
 	fn editor_date_invalid(&self) -> &'static str;
-	/// Under a date, what the form understood. weekday is 1 for Monday to 7. date is actionDateTime. when is past or ahead, and days counts calendar days in UTC.
+	/// Under a date, what the form understood. weekday is 1 for Monday to 7. date is actionDateTime. when is past or ahead, and days counts calendar days where the person is.
 	///
 	/// `{weekday, select, 1{Monday} 2{Tuesday} 3{Wednesday} 4{Thursday} 5{Friday} 6{Saturday} other{Sunday}} {date}, {when, select, past{in the past} other{{days, plural, =0{today} =1{tomorrow} other{in {days} days}}}}`
 	fn editor_date_means(&self, weekday: &str, date: &str, when: &str, days: i64) -> String;
@@ -4011,6 +4015,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Time zone for daily resets`
 	fn editor_time_zone_label(&self) -> &'static str;
+	/// Under editorTimingHeading: what the dates of the form are in, or those of an agent's change that the person confirms.
+	///
+	/// `Times are in your time zone, {zone}.`
+	fn editor_times_here(&self, zone: &str) -> String;
+	/// editorTimesHere while the creator's time zone isn't known.
+	///
+	/// `Times are in UTC.`
+	fn editor_times_utc(&self) -> &'static str;
 	/// Section heading for schedule settings.
 	///
 	/// `When`
@@ -7205,6 +7217,28 @@ impl Messages for En {
 		} else {
 			format!(" {year}")
 		};
+		format!("{day} {month_form}{year_form}, {time}")
+	}
+	fn action_date_time_utc(&self, day: &str, month: &str, year: &str, time: &str) -> String {
+		let month_form = match month {
+			"1" => "January".to_owned(),
+			"2" => "February".to_owned(),
+			"3" => "March".to_owned(),
+			"4" => "April".to_owned(),
+			"5" => "May".to_owned(),
+			"6" => "June".to_owned(),
+			"7" => "July".to_owned(),
+			"8" => "August".to_owned(),
+			"9" => "September".to_owned(),
+			"10" => "October".to_owned(),
+			"11" => "November".to_owned(),
+			_ => "December".to_owned(),
+		};
+		let year_form = if year == "current" {
+			::std::string::String::new()
+		} else {
+			format!(" {year}")
+		};
 		format!("{day} {month_form}{year_form}, {time} UTC")
 	}
 	fn action_finish(&self) -> &'static str {
@@ -10239,6 +10273,12 @@ impl Messages for En {
 	}
 	fn editor_time_zone_label(&self) -> &'static str {
 		"Time zone for daily resets"
+	}
+	fn editor_times_here(&self, zone: &str) -> String {
+		format!("Times are in your time zone, {zone}.")
+	}
+	fn editor_times_utc(&self) -> &'static str {
+		"Times are in UTC."
 	}
 	fn editor_timing_heading(&self) -> &'static str {
 		"When"

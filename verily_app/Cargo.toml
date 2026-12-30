@@ -20,6 +20,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 base64 = "0.22"
 flate2 = { version = "1", optional = true }
+js-sys = { version = "0.3", optional = true }
 leptoskit = { workspace = true, features = ["auth", "idp", "l10n", "query", "rpc"] }
 leptoskit_bridge = { workspace = true, optional = true }
 leptoskit_l10n = { workspace = true }
@@ -31,6 +32,7 @@ leptoskit_plugin_deep_link = { workspace = true, optional = true }
 leptoskit_plugin_http = { workspace = true, optional = true }
 leptoskit_plugin_linking = { workspace = true, optional = true }
 leptoskit_plugin_local_authentication = { workspace = true, optional = true }
+leptoskit_plugin_localization = { workspace = true, optional = true }
 leptoskit_plugin_location = { workspace = true, optional = true }
 leptoskit_plugin_permissions = { workspace = true, optional = true }
 leptoskit_plugin_recorder = { workspace = true, optional = true }
@@ -68,7 +70,11 @@ web = [
   "leptoskit/auth-ui",
   "leptoskit_l10n/web",
   "leptoskit_router/web",
+  "dep:js-sys",
+  "dep:leptoskit_bridge",
+  "leptoskit_bridge/web",
   "dep:leptoskit_plugin_clipboard",
+  "dep:leptoskit_plugin_localization",
   "leptoskit_plugin_crypto/web",
   "dep:send_wrapper",
   "dep:wasm-bindgen",
@@ -91,6 +97,7 @@ native = [
   "dep:leptoskit_plugin_http",
   "dep:leptoskit_plugin_linking",
   "dep:leptoskit_plugin_local_authentication",
+  "dep:leptoskit_plugin_localization",
   "dep:leptoskit_plugin_location",
   "dep:leptoskit_plugin_permissions",
   "dep:leptoskit_plugin_recorder",
@@ -105,6 +112,7 @@ native = [
   "leptoskit_plugin_http/guest",
   "leptoskit_plugin_linking/guest",
   "leptoskit_plugin_local_authentication/guest",
+  "leptoskit_plugin_localization/guest",
   "leptoskit_plugin_location/guest",
   "leptoskit_plugin_permissions/guest",
   "leptoskit_plugin_recorder/guest",
@@ -126,6 +134,9 @@ devtools = ["leptoskit/devtools"]
 leptoskit_build = { workspace = true }
 
 [dev-dependencies]
+# The zones that a test puts someone in. The app itself knows only one, from
+# the browser or the server.
+chrono-tz = "0.10"
 leptoskit_testing = { workspace = true }
 # The codes a wallet refuses with. Only the Android guest talks to one.
 solana_kit_wallet = { workspace = true, features = ["mwa"] }

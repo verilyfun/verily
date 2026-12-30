@@ -14,6 +14,7 @@ pub mod id;
 pub mod motion;
 pub mod records;
 pub mod return_address;
+pub mod zone;
 
 pub use account::{Account, AccountClosure, AccountClosureStatus};
 pub use approval::{
@@ -47,3 +48,4 @@ pub use records::{
 	RewardPayoutStatus, RewardPayoutView, RewardPoolStatus, RewardPoolView, RewardProblem,
 	RewardSummary, RewardTermsDraft, Timestamp, payout_needs_person,
 };
+pub use zone::{LocalTime, Zone};

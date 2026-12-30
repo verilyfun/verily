@@ -17,6 +17,7 @@ uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 base64 = "0.22"
+chrono-tz = "0.10"
 
 [lints.rust]
 unsafe_code = "deny"

@@ -1141,6 +1141,34 @@ mod tests {
 	}
 
 	#[test]
+	fn a_phone_confirms_dates_in_its_own_time() {
+		crate::test_runtime::install();
+		let _here = crate::zone::somewhere::set_zone("Africa/Lagos");
+		let text = serde_json::to_string(&AgentChange::Create {
+			draft: agent_change::fixture::draft(),
+			publish: false,
+			app_name: None,
+		})
+		.unwrap();
+		let ui = tester(move || {
+			let _ = remember("approve.opened", || true);
+			let text = text.clone();
+			let _ = remember("approve.text", move || Text::Some(Ok(text)));
+			on_phone(Visit::current(&route()), &waiting())
+		});
+		for term in [
+			"Opens 2030-06-01 10:00",
+			"Closes 2030-06-30 18:00",
+			"Payouts end 2030-07-02 00:59",
+			"Times are in your time zone, Africa/Lagos.",
+		] {
+			ui.find(&Finder::text(term)).unwrap();
+		}
+		assert!(!ui.tree().contains("UTC"));
+		ui.find(&button("Confirm")).unwrap();
+	}
+
+	#[test]
 	fn a_published_action_says_when_it_opens() {
 		for (opens, says) in [
 			(

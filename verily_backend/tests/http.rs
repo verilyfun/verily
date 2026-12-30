@@ -204,6 +204,49 @@ async fn browser_sessions_work_on_app_and_legacy_routes() {
 	assert_eq!(garbage.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A phone asks for its zone as it starts, before anyone has signed in.
+#[tokio::test]
+async fn a_stranger_can_ask_when_the_clocks_change() {
+	let app = seeded_host().await.router;
+	let ask = async |name: &str| {
+		let arguments = json!({ "name": name }).to_string();
+		let answer = app
+			.clone()
+			.oneshot(post("/rpc/time_zone", &arguments, None))
+			.await
+			.unwrap();
+		(answer.status(), body(answer).await)
+	};
+	let at = |text: &str| text.parse::<verily_shared::Timestamp>().unwrap();
+	for (name, winter, summer) in [
+		("Europe/London", 0, 3600),
+		("America/New_York", -5 * 3600, -4 * 3600),
+		("Asia/Kolkata", 19_800, 19_800),
+		// The old name of Asia/Kolkata, which phones still use.
+		("Asia/Calcutta", 19_800, 19_800),
+		("Africa/Lagos", 3600, 3600),
+	] {
+		let (status, answer) = ask(name).await;
+		assert_eq!(status, StatusCode::OK, "{answer}");
+		let zone: verily_shared::Zone = serde_json::from_str(&answer).unwrap();
+		assert_eq!(zone.name(), name);
+		assert_eq!(zone.offset(at("2027-01-15T12:00:00Z")), winter, "{name}");
+		assert_eq!(zone.offset(at("2045-07-15T12:00:00Z")), summer, "{name}");
+	}
+	for name in [
+		"",
+		"Mars/Olympus",
+		"GMT+03:00",
+		"../etc/passwd",
+		&"x".repeat(65),
+		&"Europe/London".repeat(1000),
+	] {
+		let (status, answer) = ask(name).await;
+		assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+		assert!(answer.contains("invalidTimeZone"), "{answer}");
+	}
+}
+
 /// Rewards operations the app wraps with its own checks. The raw version
 /// must not answer at all: it would skip the closed-account check, the text
 /// policy, and the App ownership check that the wrapper runs first.

@@ -8,7 +8,7 @@ use leptoskit::native::{Live, Role};
 use leptoskit::prelude::{
 	DatePicker, Element, FocusRequest, Get, RwSignal, Set, Text, TimePicker, Update, View,
 };
-use verily_shared::Timestamp;
+use verily_shared::{LocalTime, Timestamp};
 
 use crate::availability;
 use crate::chrome;
@@ -16,6 +16,7 @@ use crate::editor::problems::{Issue, Problems, Spot};
 use crate::l10n::{L10n, use_l10n};
 use crate::state::remember;
 use crate::theme;
+use crate::zone;
 
 /// What a creator can choose for a date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +45,7 @@ impl Pick {
 
 	/// The day it stands for today, unless that isn't its own to say.
 	fn day(self, now: Timestamp) -> Option<String> {
+		let now = zone::local(now);
 		Some(match self {
 			Self::None => String::new(),
 			Self::Week => (now + Duration::from_secs(7 * 86_400))
@@ -56,7 +58,7 @@ impl Pick {
 }
 
 /// The same day next month, or the last day of a month that's too short.
-fn next_month(now: Timestamp) -> String {
+fn next_month(now: LocalTime) -> String {
 	let part = |format| now.format(format).to_string().parse::<u32>().unwrap_or(1);
 	let month = part("%m");
 	let (year, month) = (part("%Y") + month / 12, month % 12 + 1);
@@ -80,12 +82,25 @@ enum Source {
 	Closing,
 }
 
-/// A day as `YYYY-MM-DD` and maybe a time, both in UTC and as they were typed.
+/// A day as `YYYY-MM-DD` and maybe a time, both as they were typed and in the
+/// creator's own time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
 	source: Source,
 	day: String,
 	time: String,
+	/// The instant that is stored, until the creator changes the date. It can be
+	/// finer than the fields show, and it stays the same when they turn out to
+	/// be in another time zone.
+	stored: Option<Timestamp>,
+}
+
+/// What an [`Entry`] comes to, for telling whether anything was typed since.
+#[derive(Clone, PartialEq)]
+pub(super) struct Typed {
+	source: Source,
+	shown: (String, String),
+	at: Result<Option<Timestamp>, ()>,
 }
 
 impl Entry {
@@ -94,20 +109,43 @@ impl Entry {
 			source,
 			day: day.to_owned(),
 			time: time.to_owned(),
+			stored: None,
+		}
+	}
+
+	fn stored(source: Source, at: Timestamp) -> Self {
+		Self {
+			stored: Some(at),
+			..Self::new(source, "", "")
 		}
 	}
 
 	fn is_unfinished(&self) -> bool {
 		let early = || self.day.starts_with('0') && date(&self.day, true).is_ok();
-		self.source == Source::Fields && (self.day.trim().is_empty() || early())
+		self.stored.is_none()
+			&& self.source == Source::Fields
+			&& (self.day.trim().is_empty() || early())
 	}
 
-	/// The time as its field shows it. That has no room for the seconds of a
-	/// saved date, which it keeps until the creator changes it.
-	fn shown_time(&self) -> &str {
-		match self.source {
-			Source::Fields => &self.time,
-			Source::Choice | Source::Closing => self.time.get(..5).unwrap_or(&self.time),
+	/// The date, where one without a time is at the `end` of its day or at the
+	/// start.
+	fn read(&self, end: bool) -> Result<Option<Timestamp>, ()> {
+		match self.stored {
+			Some(at) => Ok(Some(at)),
+			None => parse(&self.day, &self.time, end),
+		}
+	}
+
+	/// The day and the time as their fields show them: as they were typed, while
+	/// that still means what is stored.
+	fn shown(&self, end: bool) -> (String, String) {
+		match self.stored {
+			Some(at) if parse(&self.day, &self.time, end) != Ok(Some(at)) => {
+				let at = zone::local(at);
+				let part = |format| at.format(format).to_string();
+				(part("%Y-%m-%d"), part("%H:%M"))
+			}
+			_ => (self.day.clone(), self.time.clone()),
 		}
 	}
 }
@@ -129,13 +167,23 @@ impl Date {
 		}
 	}
 
-	pub fn typed(self) -> Entry {
-		self.entry.get()
+	pub fn typed(self) -> Typed {
+		let entry = self.entry.get();
+		Typed {
+			source: entry.source,
+			shown: entry.shown(self.at_end()),
+			at: entry.read(self.at_end()),
+		}
+	}
+
+	/// Whether a day without a time stands for its end.
+	fn at_end(self) -> bool {
+		self.spot != Spot::Opens
 	}
 
 	/// The closing date, or in a month while there is none.
 	pub fn at_close(spot: Spot, key: &str) -> Self {
-		let month = || next_month(availability::now());
+		let month = || next_month(zone::local(availability::now()));
 		Self {
 			spot,
 			entry: remember(key, || Entry::new(Source::Closing, &month(), "")),
@@ -148,8 +196,29 @@ impl Date {
 		self.put(Source::Choice, day, time);
 	}
 
+	/// Shows a date that is stored. Text that isn't one stays, so that it gets a
+	/// message.
 	pub fn load(self, instant: Option<&str>) {
-		self.set(&display(instant));
+		let instant = instant.unwrap_or_default();
+		match instant.parse() {
+			Ok(at) => self.entry.set(Entry::stored(Source::Choice, at)),
+			Err(_) => self.set(instant),
+		}
+	}
+
+	/// What was typed is stored now as `instant`. From here on it's that moment,
+	/// also when the creator turns out to be in another time zone.
+	pub fn keep(self, instant: Option<&str>) {
+		let Some(at) = instant.and_then(|at| at.parse().ok()) else {
+			return;
+		};
+		let entry = self.entry.get();
+		if entry.stored.is_none() && entry.read(self.at_end()) == Ok(Some(at)) {
+			self.entry.set(Entry {
+				stored: Some(at),
+				..entry
+			});
+		}
 	}
 
 	/// Follows the closing date, and keeps its own for when there is none.
@@ -167,13 +236,8 @@ impl Date {
 		match closes {
 			Some(closes) if entry.source == Source::Closing => Ok(Some(closes)),
 			_ if entry.is_unfinished() => Err(Issue::DateUnfinished),
-			_ => self.parse(&entry.day, &entry.time),
+			_ => entry.read(self.at_end()).map_err(|()| Issue::Date),
 		}
-	}
-
-	fn parse(self, day: &str, time: &str) -> Result<Option<Timestamp>, Issue> {
-		let text = format!("{} {}", day.trim(), time.trim());
-		date(&text, self.spot != Spot::Opens).map_err(|()| Issue::Date)
 	}
 
 	fn offers(self, can_follow: bool) -> &'static [Pick] {
@@ -194,11 +258,14 @@ impl Date {
 			Source::Closing if closes.is_some() => return Pick::AtClose,
 			Source::Closing | Source::Choice => {}
 		}
-		let at = self.parse(&entry.day, &entry.time);
+		let at = entry.read(self.at_end());
 		self.offers(false)
 			.iter()
 			.copied()
-			.find(|pick| pick.day(now).is_some_and(|day| self.parse(&day, "") == at))
+			.find(|pick| {
+				pick.day(now)
+					.is_some_and(|day| date(&day, self.at_end()) == at)
+			})
 			.unwrap_or(Pick::Own)
 	}
 
@@ -207,12 +274,13 @@ impl Date {
 		match (pick, closes) {
 			(Pick::AtClose, _) => self.follow_close(),
 			// Their own starts from the one in force.
-			(Pick::Own, Some(closes)) if entry.source == Source::Closing => self.put(
-				Source::Fields,
-				&closes.format("%Y-%m-%d").to_string(),
-				&closes.format("%H:%M").to_string(),
-			),
-			(Pick::Own, _) => self.put(Source::Fields, &entry.day, entry.shown_time()),
+			(Pick::Own, Some(closes)) if entry.source == Source::Closing => {
+				self.entry.set(Entry::stored(Source::Fields, closes));
+			}
+			(Pick::Own, _) => self.entry.set(Entry {
+				source: Source::Fields,
+				..entry
+			}),
 			_ => self.set(&pick.day(availability::now()).unwrap_or_default()),
 		}
 	}
@@ -301,12 +369,11 @@ impl Date {
 	/// for the other. Phones show the form that each has to be typed in.
 	fn fields(self, words: &str, wrong: bool, locked: bool, problems: Problems) -> Element {
 		let l10n = use_l10n();
-		let entry = self.entry.get();
-		let (day, time) = (entry.day.clone(), entry.shown_time().to_owned());
+		let (day, time) = self.entry.get().shown(self.at_end());
 		// A day that can be read leaves only its time to be wrong.
 		let late = wrong
-			&& self.parse(&day, "").is_ok_and(|day| day.is_some())
-			&& self.parse(&day, &time).is_err();
+			&& date(&day, self.at_end()).is_ok_and(|day| day.is_some())
+			&& parse(&day, &time, self.at_end()).is_err();
 		let part = |name: &str, label: &'static str, wrong: bool, input: Element| {
 			let id = format!("{}-{name}", self.id());
 			let frame = View()
@@ -356,27 +423,23 @@ impl Date {
 	}
 }
 
-/// `Sunday 31 January 2027, 23:59 UTC, in 36 days`. Days are the calendar's.
+/// `Sunday 31 January 2027, 23:59, in 36 days`. Days are the calendar's where
+/// the creator is.
 fn in_words(at: Timestamp, now: Timestamp, l10n: &L10n) -> String {
+	let (here, today) = (zone::local(at), zone::local(now));
 	l10n.editor_date_means(
-		&at.format("%u").to_string(),
+		&here.format("%u").to_string(),
 		&availability::date(at, now, l10n),
 		if at <= now { "past" } else { "ahead" },
-		(at.date_naive() - now.date_naive()).num_days(),
+		(here.date() - today.date()).num_days(),
 	)
 }
 
-// Do not round an imported instant just because the creator edited another field.
-fn display(text: Option<&str>) -> String {
-	let Some(text) = text else {
-		return String::new();
-	};
-	text.parse::<Timestamp>().map_or_else(
-		|_| text.to_owned(),
-		|date| date.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
-	)
+fn parse(day: &str, time: &str, end: bool) -> Result<Option<Timestamp>, ()> {
+	date(&format!("{} {}", day.trim(), time.trim()), end)
 }
 
+/// The instant that `text` stands for where the creator is.
 fn date(text: &str, end: bool) -> Result<Option<Timestamp>, ()> {
 	let text = text.trim();
 	if text.is_empty() {
@@ -388,7 +451,9 @@ fn date(text: &str, end: bool) -> Result<Option<Timestamp>, ()> {
 		16 => format!("{text}:00Z"),
 		_ => format!("{text}Z"),
 	};
-	time.parse().map(Some).map_err(|_| ())
+	// The text is read as if it were in UTC, for the date and time that it says.
+	let said = time.parse::<Timestamp>().map_err(|_| ())?;
+	zone::instant(said.naive_utc()).map(Some).ok_or(())
 }
 
 #[cfg(test)]
@@ -408,6 +473,7 @@ pub(in crate::editor) mod tests {
 	use crate::partner_test::button;
 	use crate::routes::EditAction;
 	use crate::test_runtime::set_clock;
+	use crate::zone::somewhere::set_zone;
 
 	pub const OPENS: &str = "Opens";
 	pub const CLOSES: &str = "Closes";
@@ -557,11 +623,16 @@ pub(in crate::editor) mod tests {
 		assert_eq!(date("", false), Ok(None));
 		assert_eq!(date("2030-06-12", false), date("2030-06-12 00:00", false));
 		assert_eq!(date("2030-06-12", true), date("2030-06-12 23:59", false));
-		let instant = "2030-06-12T18:12:34.567891+03:00";
-		assert_eq!(
-			date(&display(Some(instant)), false),
-			Ok(Some(instant.parse().unwrap()))
-		);
+		Owner::new().with(|| {
+			let instant = "2030-06-12T18:12:34.567891+03:00";
+			let opens = Date::new(Spot::Opens, "opens");
+			opens.load(Some(instant));
+			assert_eq!(opens.read(None), Ok(Some(at(instant))));
+			opens.load(None);
+			assert_eq!(opens.read(None), Ok(None));
+			opens.load(Some("soon"));
+			assert_eq!(opens.read(None), Err(Issue::Date));
+		});
 		assert!(date("2030-02-30", false).is_err());
 		assert!(date("2030-12-01 25:00", true).is_err());
 	}
@@ -914,6 +985,209 @@ pub(in crate::editor) mod tests {
 			});
 			assert_eq!(wrong, [time.is_empty(), !time.is_empty()], "{text} {time}");
 		}
+	}
+
+	const UTC: &str = "Times are in UTC.";
+	const LAGOS: &str = "Times are in your time zone, Africa/Lagos.";
+
+	#[test]
+	fn dates_are_typed_and_said_in_the_creators_own_time() {
+		set_clock(at(NOW).timestamp_millis());
+		assert_eq!(editing(DraftSchedule::default()).shows(UTC), 1);
+		let _here = set_zone("Africa/Lagos");
+		let mut screen = editing(DraftSchedule::default());
+		assert_eq!([LAGOS, UTC].map(|says| screen.shows(says)), [1, 0]);
+		for date in [OPENS, CLOSES, ENDS] {
+			enter(&mut screen, date, "2027-02-10");
+			enter_time(&mut screen, date, "");
+		}
+		enter_time(&mut screen, ENDS, "18:30");
+		assert_eq!(
+			[OPENS, CLOSES, ENDS].map(|date| said(&screen, date)),
+			[
+				"Wednesday 10 February 2027, 00:00, in 46 days",
+				"Wednesday 10 February 2027, 23:59, in 46 days",
+				"Wednesday 10 February 2027, 18:30, in 46 days",
+			]
+		);
+		assert_eq!(
+			saved(&mut screen),
+			[
+				"2027-02-09T23:00:00Z",
+				"2027-02-10T22:59:00Z",
+				"2027-02-10T17:30:00Z",
+			]
+			.map(|instant| Some(at(instant)))
+		);
+	}
+
+	#[test]
+	fn a_choice_is_the_end_of_a_day_where_the_creator_is() {
+		for (zone, now, today, says, week, month) in [
+			// The year is over in UTC, but not in New York.
+			(
+				"America/New_York",
+				"2027-01-01T03:00:00Z",
+				"2026-12-31",
+				"Thursday 31 December, 23:59, today",
+				"2027-01-08T04:59:00Z",
+				"2027-02-01T04:59:00Z",
+			),
+			// And the other way around in Kolkata.
+			(
+				"Asia/Kolkata",
+				"2026-12-31T20:00:00Z",
+				"2027-01-01",
+				"Friday 1 January, 23:59, today",
+				"2027-01-08T18:29:00Z",
+				"2027-02-01T18:29:00Z",
+			),
+			// The clocks change in between.
+			(
+				"Europe/London",
+				"2027-03-25T12:00:00Z",
+				"2027-03-25",
+				"Thursday 25 March, 23:59, today",
+				"2027-04-01T22:59:00Z",
+				"2027-04-25T22:59:00Z",
+			),
+		] {
+			set_clock(at(now).timestamp_millis());
+			let _here = set_zone(zone);
+			let mut screen = editing(DraftSchedule::default());
+			enter(&mut screen, CLOSES, today);
+			assert_eq!(said(&screen, CLOSES), says);
+			for (choice, end) in [(WEEK, week), (MONTH, month)] {
+				for date in [CLOSES, ENDS] {
+					tap(&mut screen, date, choice);
+					assert_eq!(chosen(&screen, date), [choice], "{zone} {date}");
+				}
+				let end = Some(at(end));
+				assert_eq!(saved(&mut screen), [None, end, end], "{zone} {choice}");
+				assert_eq!(chosen(&screen, CLOSES), [choice], "{zone}, once saved");
+			}
+		}
+	}
+
+	#[test]
+	fn a_saved_date_is_shown_in_the_zone_that_arrives_later_and_stays_the_same_instant() {
+		set_clock(at(NOW).timestamp_millis());
+		let instants = [
+			"2027-01-10T23:15:30.123456Z",
+			"2027-02-11T18:12:34.567891Z",
+			"2027-02-12T23:59:59.999Z",
+		];
+		let [opens, closes, ends] = instants.map(|instant| Some(instant.to_owned()));
+		let mut screen = editing(DraftSchedule {
+			opens_at: opens,
+			closes_at: closes,
+			expires_at: ends,
+			..DraftSchedule::default()
+		});
+		let shown = |screen: &Screen| {
+			[OPENS, CLOSES].map(|date| (value(screen, &day(date)), value(screen, &time(date))))
+		};
+		let text = |day: &str, time: &str| (day.to_owned(), time.to_owned());
+		assert_eq!(
+			shown(&screen),
+			[text("2027-01-10", "23:15"), text("2027-02-11", "18:12")]
+		);
+		let _here = set_zone("Africa/Lagos");
+		screen.ui.pump();
+		assert_eq!(
+			shown(&screen),
+			[text("2027-01-11", "00:15"), text("2027-02-11", "19:12")]
+		);
+		assert_eq!(
+			said(&screen, OPENS),
+			"Monday 11 January 2027, 00:15, in 16 days"
+		);
+		assert_eq!(
+			saved(&mut screen),
+			instants.map(|instant| Some(at(instant)))
+		);
+		// A change starts from what the page shows.
+		enter(&mut screen, CLOSES, "2027-02-01");
+		assert_eq!(saved(&mut screen)[1], Some(at("2027-02-01T18:12:00Z")));
+	}
+
+	#[test]
+	fn what_was_typed_keeps_its_digits_when_the_zone_arrives() {
+		set_clock(at(NOW).timestamp_millis());
+		let mut screen = editing(DraftSchedule::default());
+		enter(&mut screen, OPENS, "2027-02-0");
+		enter(&mut screen, CLOSES, "2027-02-10");
+		enter_time(&mut screen, CLOSES, "18:30");
+		assert!(said(&screen, CLOSES).contains("18:30 UTC"));
+
+		let _here = set_zone("Africa/Lagos");
+		screen.ui.pump();
+		assert_eq!(value(&screen, &day(OPENS)), "2027-02-0");
+		assert_eq!(value(&screen, &day(CLOSES)), "2027-02-10");
+		assert_eq!(value(&screen, &time(CLOSES)), "18:30");
+		assert_eq!(
+			said(&screen, CLOSES),
+			"Wednesday 10 February 2027, 18:30, in 46 days"
+		);
+		tap(&mut screen, OPENS, STRAIGHT_AWAY);
+		assert_eq!(saved(&mut screen)[1], Some(at("2027-02-10T17:30:00Z")));
+	}
+
+	/// A creator who travels must not move the closing date of their draft.
+	#[test]
+	fn a_typed_date_stays_the_instant_it_was_saved_as() {
+		set_clock(at(NOW).timestamp_millis());
+		let mut screen = editing(DraftSchedule::default());
+		enter(&mut screen, CLOSES, "2027-02-10");
+		tap(&mut screen, ENDS, AT_CLOSE);
+		let end = Some(at("2027-02-10T23:59:00Z"));
+		assert_eq!(saved(&mut screen), [None, end, end]);
+		assert_eq!(value(&screen, &time(CLOSES)), "", "it stays as typed");
+
+		let _here = set_zone("Africa/Lagos");
+		screen.ui.pump();
+		assert_eq!(value(&screen, &day(CLOSES)), "2027-02-11");
+		assert_eq!(value(&screen, &time(CLOSES)), "00:59");
+		assert_eq!(chosen(&screen, ENDS), [AT_CLOSE]);
+		assert_eq!(saved(&mut screen), [None, end, end]);
+	}
+
+	#[test]
+	fn a_skipped_hour_and_a_doubled_one_say_which_moment_they_are() {
+		set_clock(at(NOW).timestamp_millis());
+		let _here = set_zone("Europe/London");
+		for (day, says, instant) in [
+			(
+				"2027-03-28",
+				"Sunday 28 March 2027, 02:00, in 92 days",
+				"2027-03-28T01:00:00Z",
+			),
+			(
+				"2027-10-31",
+				"Sunday 31 October 2027, 01:30, in 309 days",
+				"2027-10-31T00:30:00Z",
+			),
+		] {
+			let mut screen = editing(DraftSchedule::default());
+			enter(&mut screen, CLOSES, day);
+			enter_time(&mut screen, CLOSES, "01:30");
+			assert_eq!(value(&screen, &time(CLOSES)), "01:30");
+			assert_eq!(said(&screen, CLOSES), says);
+			tap(&mut screen, ENDS, AT_CLOSE);
+			assert_eq!(saved(&mut screen)[1..], [Some(at(instant)); 2]);
+		}
+
+		// The second 01:30 was saved, and stays the second one.
+		let second = "2027-10-31T01:30:00Z";
+		let mut screen = editing(DraftSchedule {
+			closes_at: Some(second.into()),
+			expires_at: Some(second.into()),
+			..DraftSchedule::default()
+		});
+		assert_eq!(value(&screen, &time(CLOSES)), "01:30");
+		tap(&mut screen, ENDS, OWN);
+		assert_eq!(value(&screen, &time(ENDS)), "01:30");
+		assert_eq!(saved(&mut screen)[1..], [Some(at(second)); 2]);
 	}
 
 	#[test]

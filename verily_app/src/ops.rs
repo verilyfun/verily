@@ -66,6 +66,7 @@ use crate::model::VerilyAppRow;
 use crate::model::VerilyAppSecretRotated;
 use crate::model::WalletChallenge;
 use crate::model::WalletLink;
+use verily_shared::Zone;
 
 /// Former service name retained for clients using the legacy URL prefix.
 pub const BACKEND: &str = "verily-backend";
@@ -117,6 +118,16 @@ pub async fn list_templates(
 	_cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<ActionTemplateItem>> {
 	Ok(verily_backend::serve::list_templates())
+}
+
+/// When the clocks change in the time zone called `name`. A phone asks this
+/// before anyone signs in, because it knows only its zone's name.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn time_zone(
+	_cx: &leptoskit::rpc::QueryCx,
+	name: String,
+) -> leptoskit::rpc::Result<Zone> {
+	verily_backend::serve::time_zone(&name)
 }
 
 /// Generates an editable draft suggestion from a creator's plain-language idea.
