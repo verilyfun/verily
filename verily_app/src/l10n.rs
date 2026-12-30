@@ -1381,7 +1381,7 @@ pub trait Messages: Send + Sync {
 	fn apps_delivery_http(&self, code: i64) -> String;
 	/// A pull check answer could not be parsed.
 	///
-	/// `Your server's answer wasn't the expected JSON verdict.`
+	/// `Your server answered, but not with the JSON that Verily expects: a verdict, maybe a reason, and nothing else.`
 	fn apps_delivery_invalid_response(&self) -> &'static str;
 	/// A webhook call had an invalid URL.
 	///
@@ -1445,7 +1445,7 @@ pub trait Messages: Send + Sync {
 	fn apps_event_attempt_verified(&self) -> &'static str;
 	/// A webhook call asking the App to confirm a participant's proof.
 	///
-	/// `Pull check: asked to confirm`
+	/// `Question about someone's proof`
 	fn apps_event_attempt_verify(&self) -> &'static str;
 	/// A webhook event of a type this version does not name.
 	///
@@ -1647,6 +1647,42 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{appName} is registered`
 	fn apps_next_title(&self, app_name: &str) -> String;
+	/// What came of a question about someone's proof: the App confirmed it.
+	///
+	/// `Your server said yes.`
+	fn apps_question_accepted(&self) -> &'static str;
+	/// An answer to a question that this version of the app doesn't know.
+	///
+	/// `Your server answered.`
+	fn apps_question_answered(&self) -> &'static str;
+	/// The App hadn't decided when the question stopped mattering.
+	///
+	/// `Your server was still checking when Verily stopped waiting, for example because the attempt had ended.`
+	fn apps_question_closed(&self) -> &'static str;
+	/// The App hadn't decided when asked, and confirmed afterwards.
+	///
+	/// `Your server was still checking, and confirmed it later.`
+	fn apps_question_confirmed(&self) -> &'static str;
+	/// The App hadn't decided when asked, and never confirmed in time.
+	///
+	/// `Your server was still checking, and didn't confirm it within 24 hours.`
+	fn apps_question_expired(&self) -> &'static str;
+	/// The App answered that it hasn't decided yet, and can still confirm.
+	///
+	/// `Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person hasn't removed their link to your App.`
+	fn apps_question_pending(&self) -> &'static str;
+	/// What came of a question about someone's proof: the App turned it down.
+	///
+	/// `Your server said no.`
+	fn apps_question_rejected(&self) -> &'static str;
+	/// A question about someone's proof was given up through no fault of the App: the attempt or the action ended, or the person unlinked the App.
+	///
+	/// `Verily no longer needed the answer, for example because the attempt had ended. This isn't a problem with your server.`
+	fn apps_question_withheld(&self) -> &'static str;
+	/// A question about someone's proof got another HTTP status than 200.
+	///
+	/// `Your server answered HTTP {code}. A question needs HTTP 200 and a verdict.`
+	fn apps_question_wrong_status(&self, code: i64) -> String;
 	/// The server is rate limiting the caller.
 	///
 	/// `That's a lot of requests in a short time. Wait a little, then try again.`
@@ -8125,7 +8161,7 @@ impl Messages for En {
 		format!("HTTP {code}")
 	}
 	fn apps_delivery_invalid_response(&self) -> &'static str {
-		"Your server's answer wasn't the expected JSON verdict."
+		"Your server answered, but not with the JSON that Verily expects: a verdict, maybe a reason, and nothing else."
 	}
 	fn apps_delivery_invalid_url(&self) -> &'static str {
 		"The webhook address isn't valid."
@@ -8173,7 +8209,7 @@ impl Messages for En {
 		"Attempt verified"
 	}
 	fn apps_event_attempt_verify(&self) -> &'static str {
-		"Pull check: asked to confirm"
+		"Question about someone's proof"
 	}
 	fn apps_event_other(&self) -> &'static str {
 		"Webhook event"
@@ -8330,6 +8366,33 @@ impl Messages for En {
 	}
 	fn apps_next_title(&self, app_name: &str) -> String {
 		format!("{app_name} is registered")
+	}
+	fn apps_question_accepted(&self) -> &'static str {
+		"Your server said yes."
+	}
+	fn apps_question_answered(&self) -> &'static str {
+		"Your server answered."
+	}
+	fn apps_question_closed(&self) -> &'static str {
+		"Your server was still checking when Verily stopped waiting, for example because the attempt had ended."
+	}
+	fn apps_question_confirmed(&self) -> &'static str {
+		"Your server was still checking, and confirmed it later."
+	}
+	fn apps_question_expired(&self) -> &'static str {
+		"Your server was still checking, and didn't confirm it within 24 hours."
+	}
+	fn apps_question_pending(&self) -> &'static str {
+		"Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person hasn't removed their link to your App."
+	}
+	fn apps_question_rejected(&self) -> &'static str {
+		"Your server said no."
+	}
+	fn apps_question_withheld(&self) -> &'static str {
+		"Verily no longer needed the answer, for example because the attempt had ended. This isn't a problem with your server."
+	}
+	fn apps_question_wrong_status(&self, code: i64) -> String {
+		format!("Your server answered HTTP {code}. A question needs HTTP 200 and a verdict.")
 	}
 	fn apps_rate_limited(&self) -> &'static str {
 		"That's a lot of requests in a short time. Wait a little, then try again."

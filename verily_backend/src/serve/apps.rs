@@ -12,6 +12,7 @@ use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
+use leptoskit_db::Timestamp;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use rand::RngCore;
@@ -48,6 +49,7 @@ use super::require_active;
 use super::requirements;
 use super::signed_in;
 use crate::events;
+use crate::jobs;
 use crate::partner_http::validate_outbound_url;
 use crate::schema::AccountClosureRow;
 use crate::schema::NewVerilyAppKeyRow;
@@ -60,6 +62,7 @@ use crate::schema::VerilyAppConfirmationRow;
 use crate::schema::VerilyAppKeyRow;
 use crate::schema::VerilyAppLinkCodeRow;
 use crate::schema::VerilyAppLinkRow;
+use crate::schema::VerilyAppPullCheckRow;
 use crate::schema::VerilyAppRedirectUriRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
@@ -493,13 +496,14 @@ async fn readable_app(cx: &rpc::QueryCx, app_id: &str) -> rpc::Result<VerilyAppR
 		.ok_or_else(|| rpc::Error::not_found("notFound"))
 }
 
-/// Lists recent webhook deliveries for a partner app.
+/// Lists the newest calls to a partner App's webhook: the events sent to it,
+/// and the questions about people's proof. It never says whom one was about.
 pub async fn list_app_deliveries(
 	cx: &rpc::QueryCx,
 	app_id: String,
 ) -> rpc::Result<Vec<VerilyAppDeliveryDto>> {
 	let app = readable_app(cx, &app_id).await?;
-	let rows = VerilyAppWebhookDeliveryRow::query()
+	let events = VerilyAppWebhookDeliveryRow::query()
 		.filter(|r| r.app_id.eq(app.id))
 		.order_by(|r| r.created_at.desc())
 		.order_by(|r| r.id.desc())
@@ -507,18 +511,81 @@ pub async fn list_app_deliveries(
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	Ok(rows
-		.into_iter()
-		.map(|r| VerilyAppDeliveryDto {
-			id: r.id.to_string(),
-			event_type: r.event_type,
-			status: r.status,
-			attempts: r.attempts,
-			last_status_code: r.last_status_code,
-			failure: r.failure,
-			created_at_unix: Some(r.created_at.timestamp()),
+	// Nothing is known of a question that ended before its calls were kept. While
+	// a deploy switches over, the server from then can still go on with one. Its
+	// own calls aren't kept either, so nobody can say why it ended without a yes.
+	let questions = VerilyAppPullCheckRow::query()
+		.filter(|r| {
+			let kept = r.calls.gt(0) | r.failure.is_not_null();
+			let clear = r.status.eq("verified") | r.attempts.lte(r.calls);
+			r.app_id.eq(app.id) & (r.status.eq("pending") | (kept & clear))
 		})
-		.collect())
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.limit(LISTED.into())
+		.all(cx.db())
+		.await
+		.map_err(db)?;
+	let mut calls: Vec<_> = events
+		.into_iter()
+		.map(|r| {
+			let key = (r.created_at, r.id.uuid());
+			let row = VerilyAppDeliveryDto {
+				id: r.id.to_string(),
+				event_type: r.event_type,
+				status: r.status,
+				attempts: r.attempts,
+				last_status_code: r.last_status_code,
+				failure: r.failure,
+				answer: None,
+				created_at_unix: Some(r.created_at.timestamp()),
+			};
+			(key, row)
+		})
+		.chain(questions.into_iter().map(question))
+		.collect();
+	calls.sort_by_key(|(key, _)| Reverse(*key));
+	calls.truncate(LISTED.into());
+	Ok(calls.into_iter().map(|(_, row)| row).collect())
+}
+
+/// A pull check as a call in the App's list, with what orders it there.
+fn question(check: VerilyAppPullCheckRow) -> ((Timestamp, uuid::Uuid), VerilyAppDeliveryDto) {
+	// The server from before answers were kept says only this much. What else is
+	// kept is about an older call then.
+	let settled = match check.status.as_str() {
+		"verified" => Some("accepted"),
+		"pending" if check.attempts > 0 => Some("pending"),
+		_ => None,
+	};
+	let kept = check.answer.is_some() || settled.is_none();
+	let said = check.answer.or_else(|| settled.map(str::to_owned));
+	let again = check.attempts == 0 && check.calls < jobs::PULL_CALLS;
+	let status = if check.status == "pending" && again {
+		"pending"
+	} else if said.is_some() {
+		"delivered"
+	} else {
+		"failed"
+	};
+	// What became of a check that the App said it was still looking at.
+	let answer = said.map(|said| match (said.as_str(), check.status.as_str()) {
+		("pending", "verified") => "confirmed".to_owned(),
+		("pending", "rejected") => "expired".to_owned(),
+		("pending", "failed") => "closed".to_owned(),
+		_ => said,
+	});
+	let row = VerilyAppDeliveryDto {
+		id: check.id.to_string(),
+		event_type: "attempt.verify".to_owned(),
+		status: status.to_owned(),
+		attempts: check.calls.max(check.attempts),
+		last_status_code: check.last_status_code.filter(|_| kept),
+		failure: check.failure.filter(|_| kept),
+		answer,
+		created_at_unix: Some(check.created_at.timestamp()),
+	};
+	((check.created_at, check.id.uuid()), row)
 }
 
 /// The owner's actions that name `app` in a requirement, newest first: at most

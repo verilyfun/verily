@@ -346,6 +346,8 @@ Content-Type: application/json
   acceptance. Decisions are recorded as `verily-app-pull`. The App's reason is
   checked, and then dropped.
 - A participant can ask at most 20 times per hour per App.
+- The App's page lists each question under **Webhook calls** with what the
+  server answered, and why an answer didn't count.
 
 ### Outbound events
 

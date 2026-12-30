@@ -1444,6 +1444,10 @@ async fn an_unlinked_app_hears_nothing_and_retention_respects_appeals() {
 		requirement_id: opened.requirement_id.clone(),
 		status: "pending".to_owned(),
 		attempts: 0,
+		calls: 0,
+		last_status_code: None,
+		failure: None,
+		answer: None,
 	}
 	.insert(&sys)
 	.await

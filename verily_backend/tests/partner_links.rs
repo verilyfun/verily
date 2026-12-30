@@ -43,6 +43,7 @@ use verily_api::ProofKind;
 use verily_api::ProofMeasurement;
 use verily_api::VerilyAppConfirmation;
 use verily_api::VerilyAppCreated;
+use verily_api::VerilyAppDeliveryRow;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::AppLinkCode;
 use verily_app::ops::AppProofStatus;
@@ -80,6 +81,8 @@ use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::NewVerilyAppConfirmationReceiptRow;
 use verily_backend::schema::NewVerilyAppConfirmationRow;
 use verily_backend::schema::NewVerilyAppLinkRow;
+use verily_backend::schema::NewVerilyAppPullCheckRow;
+use verily_backend::schema::NewVerilyAppWebhookDeliveryRow;
 use verily_backend::schema::VerificationRequestRow;
 use verily_backend::schema::VerilyAppConfirmationReceiptRow;
 use verily_backend::schema::VerilyAppConfirmationRow;
@@ -89,6 +92,7 @@ use verily_backend::schema::VerilyAppLinkRow;
 use verily_backend::schema::VerilyAppPullCheckRow;
 use verily_backend::schema::VerilyAppRedirectUriRow;
 use verily_backend::schema::VerilyAppRow;
+use verily_backend::schema::VerilyAppWebhookDeliveryRow;
 use verily_backend::serve::AbuseGate;
 use verily_verification::binding::sha256_hex;
 
@@ -2262,6 +2266,594 @@ async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call(
 			.verified_completions,
 		0
 	);
+}
+
+/// What a stand-in for the App answers one call with.
+type Said = Result<(u16, &'static str), &'static str>;
+
+const ACCEPTED: Said = Ok((200, r#"{"verdict":"accepted"}"#));
+const PENDING: Said = Ok((200, r#"{"verdict":"pending"}"#));
+
+/// Someone who asked for a pull check that nobody has called about yet.
+struct Asked {
+	world: World,
+	owner: Person,
+	walker: Person,
+	app: VerilyAppCreated,
+	subject: String,
+	opened: AttemptOpened,
+	check: Id<VerilyAppPullCheckRow>,
+}
+
+async fn asked() -> Asked {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = pull_action(&world, &owner, &app).await;
+	let opened = begin(&world, &walker, &action).await;
+	let subject = link(&world, &walker, &app, "member").await;
+	let request = RequestAppVerification {
+		reference: Some("order-123".into()),
+		..ask(&opened)
+	};
+	world.call(&walker.identity, request).await.unwrap();
+	let sys = world.db.system("find the pull check");
+	let check = VerilyAppPullCheckRow::query().one(&sys).await.unwrap().id;
+	Asked {
+		world,
+		owner,
+		walker,
+		app,
+		subject,
+		opened,
+		check,
+	}
+}
+
+impl Asked {
+	/// Call number `calls`, answered with `said`.
+	async fn call(&self, calls: i64, said: Said) -> leptoskit_rpc::Result<()> {
+		let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| {
+			said.map(|(code, body)| (code, body.as_bytes().to_vec()))
+		};
+		verily_backend::jobs::ask_app(
+			&self.world.db.system("ask the App"),
+			&self.world.backend,
+			self.check,
+			None,
+			calls,
+			|_| Ok(()),
+			&post,
+		)
+		.await
+	}
+
+	async fn row(&self) -> VerilyAppPullCheckRow {
+		let sys = self.world.db.system("read the pull check");
+		VerilyAppPullCheckRow::get(&sys, self.check).await.unwrap()
+	}
+
+	/// What the check's row says of the last call, and of the calls so far.
+	async fn told(&self) -> (i64, Option<i64>, Option<String>, Option<String>) {
+		let row = self.row().await;
+		(row.calls, row.last_status_code, row.failure, row.answer)
+	}
+
+	/// The check's status, the calls it was settled with, the attempt's
+	/// status, and why each decision was made.
+	async fn decided(&self) -> (String, i64, String, Vec<String>) {
+		let sys = self.world.db.system("read the decision");
+		let row = self.row().await;
+		let attempt = Attempt::query().one(&sys).await.unwrap();
+		let decisions = EvidenceDecision::query().all(&sys).await.unwrap();
+		let reasons = decisions.into_iter().map(|d| d.reason_code).collect();
+		(row.status, row.attempts, attempt.status, reasons)
+	}
+
+	async fn listed(&self) -> Vec<VerilyAppDeliveryRow> {
+		let list = ListAppDeliveries {
+			app_id: self.app.app.id.clone(),
+		};
+		self.world.call(&self.owner.identity, list).await.unwrap()
+	}
+
+	/// The one question in the App's list, beside what it was told.
+	async fn question(&self) -> VerilyAppDeliveryRow {
+		let mut rows = self.listed().await;
+		rows.retain(|row| row.event_type == "attempt.verify");
+		assert_eq!(rows.len(), 1);
+		rows.remove(0)
+	}
+
+	/// The listed question's status and answer.
+	async fn shown(&self) -> (String, Option<String>) {
+		let row = self.question().await;
+		(row.status, row.answer)
+	}
+
+	async fn unlink(&self) {
+		let revoke = RevokeAppLink {
+			app_id: self.app.app.id.clone(),
+		};
+		self.world
+			.call(&self.walker.identity, revoke)
+			.await
+			.unwrap();
+	}
+
+	/// Makes the check and the link as old as if they were made at `old`.
+	async fn asked_at(&self, old: chrono::DateTime<Utc>) {
+		let sys = self.world.db.system("age the pull check");
+		VerilyAppLinkRow::update()
+			.filter(|l| l.account_id.eq(self.walker.account()))
+			.set(|l| l.created_at, old)
+			.run(&sys)
+			.await
+			.unwrap();
+		VerilyAppPullCheckRow::update()
+			.filter(|c| c.id.eq(self.check))
+			.set(|c| c.created_at, old)
+			.run(&sys)
+			.await
+			.unwrap();
+	}
+
+	/// Makes the check and the link a day old, and sweeps.
+	async fn a_day_later(&self) {
+		self.asked_at(Utc::now() - chrono::Duration::hours(25))
+			.await;
+		verily_backend::jobs::run_pull_check_sweep(&self.world.db, &self.world.backend)
+			.await
+			.unwrap();
+	}
+}
+
+fn state(
+	check: &str,
+	calls: i64,
+	attempt: &str,
+	reasons: &[&str],
+) -> (String, i64, String, Vec<String>) {
+	let reasons = reasons.iter().map(|&reason| reason.to_owned()).collect();
+	(check.to_owned(), calls, attempt.to_owned(), reasons)
+}
+
+#[tokio::test]
+async fn a_question_keeps_what_each_call_was_answered() {
+	let asked = asked().await;
+	// Nobody has been called yet.
+	assert_eq!(asked.told().await, (0, None, None, None));
+	assert_eq!(asked.shown().await, ("pending".into(), None));
+	asked.call(1, Ok((500, "secret prose"))).await.unwrap_err();
+	assert_eq!(asked.told().await, (1, Some(500), None, None));
+	assert_eq!(asked.shown().await, ("pending".into(), None));
+	asked.call(2, ACCEPTED).await.unwrap();
+	assert_eq!(
+		asked.told().await,
+		(2, Some(200), None, Some("accepted".into()))
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("verified", 2, "verified", &["partner_verified"])
+	);
+	let row = asked.question().await;
+	assert_eq!(
+		(row.status.as_str(), row.attempts, row.last_status_code),
+		("delivered", 2, Some(200))
+	);
+	assert_eq!((row.failure, row.answer), (None, Some("accepted".into())));
+}
+
+#[tokio::test]
+async fn a_question_says_no_when_the_app_said_no() {
+	let asked = asked().await;
+	let said = Ok((200, r#"{"verdict":"rejected","reason":"too_slow"}"#));
+	asked.call(1, said).await.unwrap();
+	assert_eq!(
+		asked.shown().await,
+		("delivered".into(), Some("rejected".into()))
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("rejected", 1, "rejected", &["partner_rejected"])
+	);
+}
+
+#[tokio::test]
+async fn a_question_says_why_an_answer_did_not_count() {
+	let asked = asked().await;
+	for (call, (said, code, why)) in (1..).zip([
+		(
+			Ok((200, r#"{"verdict":"accepted","extra":1}"#)),
+			Some(200),
+			Some("invalid_answer"),
+		),
+		(Ok((204, "")), Some(204), None),
+		(Err("timeout"), None, Some("timeout")),
+		(Err("response_too_large"), None, Some("too_large")),
+		(Err("private_ip_forbidden"), None, Some("host_not_public")),
+		(Err("delivery_failed"), None, Some("other")),
+		// Only HTTP 200 carries a verdict.
+		(Ok((201, r#"{"verdict":"accepted"}"#)), Some(201), None),
+	]) {
+		asked.call(call, said).await.unwrap_err();
+		assert_eq!(
+			asked.told().await,
+			(call, code, why.map(str::to_owned), None),
+			"{said:?}"
+		);
+		assert_eq!(
+			asked.decided().await,
+			state("pending", 0, "collecting_evidence", &[])
+		);
+		let row = asked.question().await;
+		assert_eq!(
+			(row.status.as_str(), row.attempts, row.failure.as_deref()),
+			("pending", call, why)
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_question_that_verily_cannot_sign_says_so() {
+	let asked = asked().await;
+	let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| -> Result<_, &str> {
+		panic!("nothing is sent unsigned")
+	};
+	// The page doesn't promise another try after the last one.
+	for (call, status) in [(1, "pending"), (11, "pending"), (12, "failed")] {
+		verily_backend::jobs::ask_app(
+			&asked.world.db.system("ask the App"),
+			&asked.world.backend,
+			asked.check,
+			None,
+			call,
+			|_| Err("webhook_key_mismatch"),
+			&post,
+		)
+		.await
+		.unwrap_err();
+		assert_eq!(
+			asked.told().await,
+			(call, None, Some("unavailable".into()), None)
+		);
+		assert_eq!(asked.shown().await, (status.into(), None), "{call}");
+	}
+}
+
+#[tokio::test]
+async fn a_question_that_ran_out_of_calls_keeps_the_last_reason() {
+	let asked = asked().await;
+	for call in 1..12 {
+		asked.call(call, Err("timeout")).await.unwrap_err();
+	}
+	asked.call(12, Err("connection_failed")).await.unwrap();
+	assert_eq!(
+		asked.told().await,
+		(12, None, Some("connection_failed".into()), None)
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("failed", 12, "collecting_evidence", &[])
+	);
+	assert_eq!(asked.shown().await, ("failed".into(), None));
+}
+
+#[tokio::test]
+async fn a_pending_question_says_when_the_app_confirmed_it_later() {
+	let asked = asked().await;
+	asked.call(1, PENDING).await.unwrap();
+	assert_eq!(
+		asked.shown().await,
+		("delivered".into(), Some("pending".into()))
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("pending", 1, "collecting_evidence", &[])
+	);
+	let mut body = event(&asked.subject);
+	body["action"] = json!("pull-walk");
+	body["attempt"] = json!(asked.opened.attempt_id);
+	read(
+		deliver(&asked.world, &asked.app, &body).await,
+		StatusCode::ACCEPTED,
+	)
+	.await;
+	assert_eq!(
+		asked.told().await,
+		(1, Some(200), None, Some("pending".into()))
+	);
+	assert_eq!(
+		asked.shown().await,
+		("delivered".into(), Some("confirmed".into()))
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("verified", 1, "verified", &["partner_verified"])
+	);
+}
+
+#[tokio::test]
+async fn a_pending_question_says_when_a_day_passed_without_an_answer() {
+	let asked = asked().await;
+	asked.call(1, PENDING).await.unwrap();
+	asked.a_day_later().await;
+	assert_eq!(
+		asked.told().await,
+		(1, Some(200), None, Some("pending".into()))
+	);
+	assert_eq!(
+		asked.shown().await,
+		("delivered".into(), Some("expired".into()))
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("rejected", 1, "rejected", &["app_verification_expired"])
+	);
+}
+
+#[tokio::test]
+async fn a_pending_question_says_when_its_attempt_ended_first() {
+	let asked = asked().await;
+	asked.call(1, PENDING).await.unwrap();
+	asked.unlink().await;
+	asked.a_day_later().await;
+	assert_eq!(
+		asked.told().await,
+		(1, Some(200), None, Some("pending".into()))
+	);
+	assert_eq!(
+		asked.shown().await,
+		("delivered".into(), Some("closed".into()))
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("failed", 1, "collecting_evidence", &[])
+	);
+}
+
+#[tokio::test]
+async fn an_answer_that_came_after_the_link_was_removed_does_not_count() {
+	let asked = asked().await;
+	let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| {
+		asked.unlink().await;
+		Ok((200, br#"{"verdict":"accepted"}"#.to_vec()))
+	};
+	verily_backend::jobs::ask_app(
+		&asked.world.db.system("ask the App"),
+		&asked.world.backend,
+		asked.check,
+		None,
+		1,
+		|_| Ok(()),
+		&post,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		asked.told().await,
+		(1, Some(200), Some("withheld".into()), None)
+	);
+	assert_eq!(asked.shown().await, ("failed".into(), None));
+	assert_eq!(
+		asked.decided().await,
+		state("failed", 1, "collecting_evidence", &[])
+	);
+}
+
+/// Verily waits a day, and the App took a little longer.
+#[tokio::test]
+async fn an_answer_that_came_after_the_day_was_over_does_not_count() {
+	let asked = asked().await;
+	let end = Utc::now() + chrono::Duration::seconds(4);
+	asked.asked_at(end - chrono::Duration::hours(24)).await;
+	let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| {
+		while Utc::now() <= end {
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+		Ok((200, br#"{"verdict":"accepted"}"#.to_vec()))
+	};
+	verily_backend::jobs::ask_app(
+		&asked.world.db.system("ask the App"),
+		&asked.world.backend,
+		asked.check,
+		None,
+		1,
+		|_| Ok(()),
+		&post,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		asked.told().await,
+		(1, Some(200), Some("withheld".into()), None)
+	);
+	assert_eq!(asked.shown().await, ("failed".into(), None));
+	assert_eq!(
+		asked.decided().await,
+		state("rejected", 1, "rejected", &["app_verification_expired"])
+	);
+}
+
+#[tokio::test]
+async fn a_question_says_yes_only_once_that_is_decided() {
+	let asked = asked().await;
+	asked.call(1, Ok((500, ""))).await.unwrap_err();
+	let sys = asked.world.db.system("break the decisions table in a test");
+	let rename = async |from: &str, to: &str| {
+		let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+		sys.execute(Statement::new(rename, Vec::new()))
+			.await
+			.unwrap();
+	};
+	rename("evidence_decisions", "broken_decisions").await;
+	asked.call(2, ACCEPTED).await.unwrap_err();
+	assert_eq!(asked.told().await, (1, Some(500), None, None));
+	assert_eq!(asked.shown().await, ("pending".into(), None));
+	rename("broken_decisions", "evidence_decisions").await;
+	assert_eq!(
+		asked.decided().await,
+		state("pending", 0, "collecting_evidence", &[])
+	);
+	asked.call(3, ACCEPTED).await.unwrap();
+	assert_eq!(
+		asked.told().await,
+		(3, Some(200), None, Some("accepted".into()))
+	);
+	assert_eq!(
+		asked.decided().await,
+		state("verified", 3, "verified", &["partner_verified"])
+	);
+}
+
+#[tokio::test]
+async fn a_question_given_up_between_calls_keeps_what_went_wrong() {
+	let asked = asked().await;
+	asked.call(1, Ok((500, ""))).await.unwrap_err();
+	asked.unlink().await;
+	asked.call(2, ACCEPTED).await.unwrap();
+	assert_eq!(asked.told().await, (1, Some(500), None, None));
+	assert_eq!(
+		asked.decided().await,
+		state("failed", 0, "collecting_evidence", &[])
+	);
+}
+
+/// While a deploy switches over, the server from before can make a later call.
+/// It keeps the status and its number of the call, and nothing else.
+#[tokio::test]
+async fn a_question_that_an_older_server_went_on_with_forgets_the_call_before() {
+	let failed = ("failed", None, 1, Some(500));
+	for (status, attempts, shown) in [
+		(
+			"verified",
+			2,
+			Some(("delivered", Some("accepted"), 2, None)),
+		),
+		("pending", 2, Some(("delivered", Some("pending"), 2, None))),
+		// The App said no then, or it said nothing until the day was over.
+		("rejected", 2, None),
+		// It gave up, and nobody knows what its own calls got.
+		("failed", 2, None),
+		// It made no other call, so this is still what's known.
+		("failed", 0, Some(failed)),
+		("rejected", 0, Some(failed)),
+		("pending", 0, Some(("pending", None, 1, Some(500)))),
+	] {
+		let asked = asked().await;
+		asked.call(1, Ok((500, ""))).await.unwrap_err();
+		let sys = asked.world.db.system("settle it as an older server does");
+		VerilyAppPullCheckRow::update()
+			.filter(|c| c.id.eq(asked.check))
+			.set(|c| c.status, status)
+			.set(|c| c.attempts, attempts)
+			.run(&sys)
+			.await
+			.unwrap();
+		let listed = asked.listed().await;
+		let listed = listed.iter().map(|row| {
+			let answer = row.answer.as_deref();
+			let status = row.status.as_str();
+			(status, answer, row.attempts, row.last_status_code)
+		});
+		let shown = Vec::from_iter(shown);
+		assert_eq!(listed.collect::<Vec<_>>(), shown, "{status} {attempts}");
+	}
+}
+
+#[tokio::test]
+async fn an_app_sees_its_newest_events_and_questions_together() {
+	let asked = asked().await;
+	asked.call(1, PENDING).await.unwrap();
+	let sys = asked.world.db.system("fill an App's calls");
+	let first = asked.row().await;
+	let app_id = first.app_id;
+	let start = first.created_at;
+	let at = |minute: i64| start + chrono::Duration::minutes(minute);
+	let question = async |minute: i64, status: &str, attempts: i64, calls: i64| {
+		let row = NewVerilyAppPullCheckRow {
+			app_id,
+			attempt_id: first.attempt_id,
+			requirement_id: first.requirement_id.clone(),
+			status: status.into(),
+			attempts,
+			calls,
+			last_status_code: None,
+			failure: None,
+			answer: None,
+		}
+		.insert(&sys)
+		.await
+		.unwrap();
+		VerilyAppPullCheckRow::update()
+			.filter(|c| c.id.eq(row.id))
+			.set(|c| c.created_at, at(minute))
+			.run(&sys)
+			.await
+			.unwrap();
+		row.id.to_string()
+	};
+	let event = async |minute: i64| {
+		let row = NewVerilyAppWebhookDeliveryRow {
+			app_id,
+			event_type: "attempt.verified".into(),
+			dedupe_key: None,
+			payload_json: "{}".into(),
+			status: "pending".into(),
+			attempts: 0,
+			last_status_code: None,
+			failure: None,
+		}
+		.insert(&sys)
+		.await
+		.unwrap();
+		VerilyAppWebhookDeliveryRow::update()
+			.filter(|d| d.id.eq(row.id))
+			.set(|d| d.created_at, at(minute))
+			.run(&sys)
+			.await
+			.unwrap();
+		row.id.to_string()
+	};
+	let mut newest = Vec::new();
+	for minute in 1..=60 {
+		let id = if minute % 3 == 0 {
+			question(minute, "failed", 1, 1).await
+		} else {
+			event(minute).await
+		};
+		newest.insert(0, id);
+	}
+	// Finished before calls were kept, so nothing is known about them.
+	for (minute, status) in [(70, "verified"), (71, "rejected"), (72, "failed")] {
+		question(minute, status, 1, 0).await;
+	}
+	let listed = asked.listed().await;
+	let ids: Vec<_> = listed.iter().map(|row| row.id.clone()).collect();
+	assert_eq!(ids, newest[..50]);
+	// One still waiting from then is one that the App called `pending`.
+	let waiting = question(80, "pending", 1, 0).await;
+	let row = asked.listed().await.remove(0);
+	assert_eq!(row.id, waiting);
+	assert_eq!(
+		(row.status.as_str(), row.answer),
+		("delivered", Some("pending".into()))
+	);
+	let sent = serde_json::to_string(&asked.listed().await).unwrap();
+	for secret in [
+		&asked.opened.attempt_id,
+		&asked.subject,
+		"order-123",
+		"member",
+	] {
+		assert!(!sent.contains(secret), "{secret}");
+	}
+	let other = asked.world.person("other@example.test").await;
+	let list = ListAppDeliveries {
+		app_id: asked.app.app.id.clone(),
+	};
+	assert_not_found(asked.world.call(&other.identity, list).await);
 }
 
 fn event(subject: &str) -> Value {

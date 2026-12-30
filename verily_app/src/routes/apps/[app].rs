@@ -1258,6 +1258,8 @@ impl Log<'_> {
 
 /// The event that a press of "Send a test" makes.
 const TEST_EVENT: &str = "webhook.test";
+/// A call that asks the App about someone's proof, not one that reports to it.
+const QUESTION_EVENT: &str = "attempt.verify";
 
 /// How long the page waits for a test's result. The call itself ends after ten
 /// seconds, so then Verily is busy or the network is slow.
@@ -1414,8 +1416,24 @@ async fn patiently(result: impl Future<Output = Test>) -> Test {
 
 /// What came of a call that has ended, in plain words.
 fn outcome(row: &VerilyAppDeliveryRow, l10n: L10n) -> String {
+	let question = row.event_type == QUESTION_EVENT;
+	if let Some(answer) = row.answer.as_deref() {
+		let said = match answer {
+			"accepted" => l10n.apps_question_accepted(),
+			"rejected" => l10n.apps_question_rejected(),
+			"pending" => l10n.apps_question_pending(),
+			"confirmed" => l10n.apps_question_confirmed(),
+			"expired" => l10n.apps_question_expired(),
+			"closed" => l10n.apps_question_closed(),
+			_ => l10n.apps_question_answered(),
+		};
+		return said.to_owned();
+	}
 	let why = match (row.failure.as_deref(), row.last_status_code) {
 		(None, _) if row.status == "delivered" => l10n.apps_delivery_succeeded(),
+		(None, Some(code)) if question && code != 200 => {
+			return l10n.apps_question_wrong_status(code);
+		}
 		(None, Some(code)) => return l10n.apps_delivery_refused(code),
 		// From before Verily kept the reason.
 		(None, None) => l10n.apps_delivery_no_answer(),
@@ -1426,7 +1444,10 @@ fn outcome(row: &VerilyAppDeliveryRow, l10n: L10n) -> String {
 		(Some("invalid_url"), _) => l10n.apps_delivery_invalid_url(),
 		(Some("no_secret"), _) => l10n.apps_delivery_no_secret(),
 		(Some("unavailable"), _) => l10n.apps_delivery_unavailable(),
+		(Some("withheld"), _) if question => l10n.apps_question_withheld(),
 		(Some("withheld"), _) => l10n.apps_delivery_withheld(),
+		(Some("invalid_answer"), _) => l10n.apps_delivery_invalid_response(),
+		(Some("too_large"), _) => l10n.apps_delivery_too_large(),
 		(Some(_), _) => l10n.apps_delivery_failed_other(),
 	};
 	why.to_owned()
@@ -1441,6 +1462,7 @@ fn DeliveryCard(row: VerilyAppDeliveryRow) -> Element {
 		"attempt.rejected" => l10n.apps_event_attempt_rejected(),
 		"payout.released" => l10n.apps_event_payout_released(),
 		"verification_request.completed" => l10n.apps_event_request_completed(),
+		QUESTION_EVENT => l10n.apps_event_attempt_verify(),
 		TEST_EVENT => l10n.apps_event_test(),
 		_ => l10n.apps_event_other(),
 	};
@@ -2830,6 +2852,7 @@ mod tests {
 			attempts: 1,
 			last_status_code: None,
 			failure: None,
+			answer: None,
 			created_at_unix: None,
 		}
 	}
@@ -2980,6 +3003,87 @@ mod tests {
 				"Test call",
 				"Your server didn't answer within 10 seconds.",
 				"Event: webhook.test"
+			]
+		);
+	}
+
+	fn question(status: &str, answer: &str) -> VerilyAppDeliveryRow {
+		VerilyAppDeliveryRow {
+			answer: Some(answer.into()),
+			..answered("attempt.verify", status, 200)
+		}
+	}
+
+	#[test]
+	fn a_question_says_which_answer_it_got() {
+		for (answer, said) in [
+			("accepted", "Your server said yes."),
+			("rejected", "Your server said no."),
+			(
+				"pending",
+				"Your server is still checking. A confirmation counts for 24 hours after the question, \
+				 as long as the attempt is open and the person hasn't removed their link to your App.",
+			),
+			(
+				"confirmed",
+				"Your server was still checking, and confirmed it later.",
+			),
+			(
+				"expired",
+				"Your server was still checking, and didn't confirm it within 24 hours.",
+			),
+			(
+				"closed",
+				"Your server was still checking when Verily stopped waiting, for example because the \
+				 attempt had ended.",
+			),
+			("an_answer_of_tomorrow", "Your server answered."),
+		] {
+			assert_eq!(
+				card(question("delivered", answer)),
+				[
+					"Question about someone's proof",
+					said,
+					"HTTP 200",
+					"Event: attempt.verify",
+				],
+				"{answer}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_question_says_why_an_answer_did_not_count() {
+		let name = "Question about someone's proof";
+		let event = "Event: attempt.verify";
+		let failed = [
+			(
+				answered("attempt.verify", "failed", 204),
+				"Your server answered HTTP 204. A question needs HTTP 200 and a verdict.",
+			),
+			(
+				unanswered("attempt.verify", "failed", "invalid_answer"),
+				"Your server answered, but not with the JSON that Verily expects: a verdict, maybe a reason, and nothing else.",
+			),
+			(
+				unanswered("attempt.verify", "failed", "too_large"),
+				"Your server's answer was too large.",
+			),
+		];
+		for (mut row, why) in failed {
+			assert_eq!(
+				card(row.clone()),
+				[name, why, "Verily stopped trying.", event]
+			);
+			row.status = "pending".into();
+			assert_eq!(card(row), [name, why, "Verily will try again.", event]);
+		}
+		assert_eq!(
+			card(unanswered("attempt.verify", "failed", "withheld")),
+			[
+				name,
+				"Verily no longer needed the answer, for example because the attempt had ended. This isn't a problem with your server.",
+				event
 			]
 		);
 	}

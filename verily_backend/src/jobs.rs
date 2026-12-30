@@ -1272,14 +1272,13 @@ pub(crate) async fn creator_link(
 }
 
 // The leased job asks for a retry. Error codes never include key material.
-fn job_webhook_keys(master: &WebhookMaster, app: &VerilyAppRow) -> Option<WebhookKeys> {
-	match master.keys(app) {
-		Ok(keys) => Some(keys),
-		Err(code) => {
-			tracing::error!(app_id = %app.id, code, "Webhook signing unavailable");
-			None
-		}
-	}
+fn job_webhook_keys(
+	master: &WebhookMaster,
+	app: &VerilyAppRow,
+) -> Result<WebhookKeys, &'static str> {
+	master.keys(app).inspect_err(|code| {
+		tracing::error!(app_id = %app.id, code, "Webhook signing unavailable");
+	})
 }
 
 /// What a pull check asks the App. All seven fields are always there.
@@ -1301,6 +1300,60 @@ fn pull_question(
 	})
 }
 
+/// What came of one call about a pull check. Of the answer's body only the
+/// verdict is left.
+#[derive(Default)]
+struct Heard {
+	code: Option<u16>,
+	failure: Option<&'static str>,
+	verdict: Option<PullCheckVerdict>,
+}
+
+impl Heard {
+	fn from(response: Result<(u16, Vec<u8>), &'static str>) -> Self {
+		match response {
+			Ok((code, body)) => {
+				let verdict = parse_pull_check_verdict(&body).filter(|_| code == 200);
+				Self {
+					code: Some(code),
+					failure: (code == 200 && verdict.is_none()).then_some("invalid_answer"),
+					verdict,
+				}
+			}
+			Err(error) => Self::silent(error),
+		}
+	}
+
+	fn silent(error: &str) -> Self {
+		Self {
+			failure: Some(crate::events::failure(error)),
+			..Self::default()
+		}
+	}
+
+	/// Keeps it on the check, for the App's page, as call number `calls`. That's
+	/// for a call without a verdict. [`finish_pull`] keeps a verdict.
+	async fn record(
+		&self,
+		db: &Db,
+		check_id: Id<VerilyAppPullCheckRow>,
+		calls: i64,
+	) -> Result<(), DbError> {
+		VerilyAppPullCheckRow::update()
+			.filter(|r| r.id.eq(check_id) & r.status.eq("pending") & r.attempts.eq(0))
+			.set(|r| r.calls, calls)
+			.set(|r| r.last_status_code, self.code.map(i64::from))
+			.set(|r| r.failure, self.failure.map(str::to_owned))
+			.run(db)
+			.await?;
+		Ok(())
+	}
+}
+
+/// How often Verily asks an App about one proof before it gives up. [`ask_partner`]
+/// has one retry less.
+pub(crate) const PULL_CALLS: i64 = 12;
+
 /// The RPC worker leases this job and backs off between transport failures.
 /// A successful pending response finishes the job. Only an authenticated
 /// callback for the same attempt can then decide it before the deadline.
@@ -1313,7 +1366,40 @@ pub async fn ask_partner(
 	let backend = cx
 		.state::<BackendHandle>()
 		.ok_or_else(|| rpc::Error::retry("backendUnavailable"))?;
-	let db = cx.db();
+	let keys = |app: &VerilyAppRow| job_webhook_keys(&backend.0.webhook_master, app);
+	let post = async |url: &str, keys: &WebhookKeys, id: Uuid, body: &[u8]| {
+		post_pull_check(url, keys, Some(id), body).await
+	};
+	let calls = i64::from(cx.attempt());
+	ask_app(
+		cx.db(),
+		backend,
+		check_id,
+		reference.as_deref(),
+		calls,
+		keys,
+		&post,
+	)
+	.await
+}
+
+/// Makes call number `calls` about a pull check, records on it what came of
+/// that, and settles what it can. `keys` signs for the App and `post` calls it.
+/// `db` bypasses policies, as a job's does.
+///
+/// # Errors
+///
+/// Returns a temporary failure while the check has calls left, so the job that
+/// runs this waits and tries again.
+pub async fn ask_app<K: Send + Sync>(
+	db: &Db,
+	backend: &BackendHandle,
+	check_id: Id<VerilyAppPullCheckRow>,
+	reference: Option<&str>,
+	calls: i64,
+	keys: impl Fn(&VerilyAppRow) -> Result<K, &'static str>,
+	post: &impl AsyncFn(&str, &K, Uuid, &[u8]) -> Result<(u16, Vec<u8>), &'static str>,
+) -> rpc::Result<()> {
 	let Some(row) = VerilyAppPullCheckRow::query()
 		.filter(|r| r.id.eq(check_id) & r.status.eq("pending") & r.attempts.eq(0))
 		.first(db)
@@ -1323,35 +1409,33 @@ pub async fn ask_partner(
 	};
 	let response = match external::pull_target(db, &row).await {
 		Ok((attempt, app, link)) if row.created_at + PULL_LIFETIME > Utc::now() => {
-			let keys = job_webhook_keys(&backend.0.webhook_master, &app)
-				.ok_or_else(|| rpc::Error::retry("webhooksUnavailable"))?;
+			let keys = match keys(&app) {
+				Ok(keys) => keys,
+				Err(code) => {
+					Heard::silent(code).record(db, row.id, calls).await?;
+					return Err(rpc::Error::retry("webhooksUnavailable"));
+				}
+			};
 			let action = ActionRow::get(db, attempt.action_id).await?;
-			let payload = pull_question(&row, &attempt, &action, &link, reference.as_deref());
+			let payload = pull_question(&row, &attempt, &action, &link, reference);
 			let url = app
 				.webhook_url
 				.as_deref()
 				.ok_or_else(|| rpc::Error::invalid("missingWebhook"))?;
-			let verdict = match post_pull_check(
-				url,
-				&keys,
-				Some(row.id.uuid()),
-				payload.to_string().as_bytes(),
-			)
-			.await
-			{
-				Ok((200, body)) => parse_pull_check_verdict(&body),
-				_ => None,
-			};
-			if verdict.is_none() && cx.attempt() < 12 && row.created_at + PULL_LIFETIME > Utc::now()
-			{
-				return Err(rpc::Error::retry("appUnreachable"));
+			let body = payload.to_string();
+			let heard = Heard::from(post(url, &keys, row.id.uuid(), body.as_bytes()).await);
+			if heard.verdict.is_none() {
+				heard.record(db, row.id, calls).await?;
+				if calls < PULL_CALLS && row.created_at + PULL_LIFETIME > Utc::now() {
+					return Err(rpc::Error::retry("appUnreachable"));
+				}
 			}
-			Some((link, app, verdict))
+			Some((link, app, heard.verdict))
 		}
 		Err(error) if error.status() >= 500 || error.is_contended() => return Err(error),
 		_ => None,
 	};
-	finish_pull(db, backend, &row, i64::from(cx.attempt()), response).await
+	finish_pull(db, backend, &row, calls, response).await
 }
 
 /// A positive call count on a still-pending row means the app acknowledged
@@ -1366,6 +1450,10 @@ async fn finish_pull(
 	let tx = db.begin_serializable().await?;
 	let mut status = "failed";
 	let mut decision = None;
+	let called = response.is_some();
+	let verdict = response.as_ref().and_then(|(_, _, verdict)| *verdict);
+	// What the App said, when that settles the check.
+	let mut answer = None;
 	match external::pull_target(&tx, row).await {
 		Ok((attempt, app, link)) => {
 			if row.created_at + PULL_LIFETIME <= Utc::now() {
@@ -1381,13 +1469,18 @@ async fn finish_pull(
 				match verdict {
 					Some(PullCheckVerdict::Accepted) => {
 						status = "verified";
+						answer = Some("accepted");
 						decision = Some((attempt, AppDecision::Accepted));
 					}
 					Some(PullCheckVerdict::Rejected) => {
 						status = "rejected";
+						answer = Some("rejected");
 						decision = Some((attempt, AppDecision::Rejected));
 					}
-					Some(PullCheckVerdict::Pending) => status = "pending",
+					Some(PullCheckVerdict::Pending) => {
+						status = "pending";
+						answer = Some("pending");
+					}
 					None => {}
 				}
 			}
@@ -1395,7 +1488,7 @@ async fn finish_pull(
 		Err(error) if error.status() >= 500 || error.is_contended() => return Err(error),
 		Err(_) => {}
 	}
-	let changed = VerilyAppPullCheckRow::update()
+	let update = VerilyAppPullCheckRow::update()
 		.filter(|r| {
 			r.id.eq(row.id)
 				& r.status.eq("pending")
@@ -1404,10 +1497,29 @@ async fn finish_pull(
 				& r.attempt_id.eq(row.attempt_id)
 				& r.requirement_id.eq(row.requirement_id.clone())
 		})
-		.set(|r| r.attempts, calls)
-		.set(|r| r.status, status)
-		.run(&tx)
-		.await?;
+		.set(|r| r.attempts, if called { calls } else { row.attempts })
+		.set(|r| r.status, status);
+	// A verdict is kept together with what it led to. Otherwise the App's page
+	// could say "yes" about a check that is still open or went another way.
+	let withheld = || Some("withheld".to_owned());
+	let update = if verdict.is_some() {
+		update
+			.set(|r| r.calls, calls)
+			.set(|r| r.last_status_code, Some(200_i64))
+			.set(|r| r.failure, withheld().filter(|_| answer.is_none()))
+			.set(|r| r.answer, answer.map(str::to_owned))
+	} else if status == "failed"
+		&& !called
+		&& row.attempts == 0
+		&& row.failure.is_none()
+		&& row.last_status_code.is_none()
+	{
+		// Given up without a call that went wrong, so the App has nothing to fix.
+		update.set(|r| r.failure, withheld())
+	} else {
+		update
+	};
+	let changed = update.run(&tx).await?;
 	if changed == 1
 		&& let Some((mut attempt, outcome)) = decision
 	{
@@ -1837,6 +1949,10 @@ mod tests {
 			requirement_id: "situps".into(),
 			status: "pending".into(),
 			attempts: 0,
+			calls: 0,
+			last_status_code: None,
+			failure: None,
+			answer: None,
 			created_at: now,
 			updated_at: now,
 		};

@@ -8278,7 +8278,7 @@
       }
     }
   },
-  "appsEventAttemptVerify": "Pull check: asked to confirm",
+  "appsEventAttemptVerify": "Question about someone's proof",
   "@appsEventAttemptVerify": {
     "description": "A webhook call asking the App to confirm a participant's proof."
   },
@@ -8330,7 +8330,7 @@
   "@appsDeliveryTooLarge": {
     "description": "A webhook answer exceeded the size limit."
   },
-  "appsDeliveryInvalidResponse": "Your server's answer wasn't the expected JSON verdict.",
+  "appsDeliveryInvalidResponse": "Your server answered, but not with the JSON that Verily expects: a verdict, maybe a reason, and nothing else.",
   "@appsDeliveryInvalidResponse": {
     "description": "A pull check answer could not be parsed."
   },
@@ -8362,6 +8362,47 @@
   "appsDeliveryFailedOther": "The call didn't go through.",
   "@appsDeliveryFailedOther": {
     "description": "A webhook call failed for another reason."
+  },
+  "appsQuestionAccepted": "Your server said yes.",
+  "@appsQuestionAccepted": {
+    "description": "What came of a question about someone's proof: the App confirmed it."
+  },
+  "appsQuestionRejected": "Your server said no.",
+  "@appsQuestionRejected": {
+    "description": "What came of a question about someone's proof: the App turned it down."
+  },
+  "appsQuestionPending": "Your server is still checking. A confirmation counts for 24 hours after the question, as long as the attempt is open and the person hasn't removed their link to your App.",
+  "@appsQuestionPending": {
+    "description": "The App answered that it hasn't decided yet, and can still confirm."
+  },
+  "appsQuestionConfirmed": "Your server was still checking, and confirmed it later.",
+  "@appsQuestionConfirmed": {
+    "description": "The App hadn't decided when asked, and confirmed afterwards."
+  },
+  "appsQuestionExpired": "Your server was still checking, and didn't confirm it within 24 hours.",
+  "@appsQuestionExpired": {
+    "description": "The App hadn't decided when asked, and never confirmed in time."
+  },
+  "appsQuestionClosed": "Your server was still checking when Verily stopped waiting, for example because the attempt had ended.",
+  "@appsQuestionClosed": {
+    "description": "The App hadn't decided when the question stopped mattering."
+  },
+  "appsQuestionWithheld": "Verily no longer needed the answer, for example because the attempt had ended. This isn't a problem with your server.",
+  "@appsQuestionWithheld": {
+    "description": "A question about someone's proof was given up through no fault of the App: the attempt or the action ended, or the person unlinked the App."
+  },
+  "appsQuestionAnswered": "Your server answered.",
+  "@appsQuestionAnswered": {
+    "description": "An answer to a question that this version of the app doesn't know."
+  },
+  "appsQuestionWrongStatus": "Your server answered HTTP {code}. A question needs HTTP 200 and a verdict.",
+  "@appsQuestionWrongStatus": {
+    "description": "A question about someone's proof got another HTTP status than 200.",
+    "placeholders": {
+      "code": {
+        "type": "int"
+      }
+    }
   },
   "appsEventStatusPending": "Verily will try again.",
   "@appsEventStatusPending": {
