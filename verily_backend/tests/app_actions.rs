@@ -596,7 +596,7 @@ async fn only_apps_that_can_still_be_on_the_page_are_read() {
 }
 
 #[tokio::test]
-async fn the_newest_fifty_among_the_owners_newest_two_hundred_are_listed() {
+async fn the_newest_fifty_that_the_app_confirms_are_listed_however_old() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "club").await;
@@ -606,8 +606,9 @@ async fn the_newest_fifty_among_the_owners_newest_two_hundred_are_listed() {
 		save(&world, &owner, &format!("Photo {number}"), None).await;
 	}
 	assert_eq!(titles(&list(&world, &owner, &app).await), ["The first"]);
+	// Nothing else its owner posted since pushes it out.
 	save(&world, &owner, "Photo 200", None).await;
-	assert_eq!(list(&world, &owner, &app).await, []);
+	assert_eq!(titles(&list(&world, &owner, &app).await), ["The first"]);
 
 	for number in 1..=51 {
 		save(&world, &owner, &format!("Walk {number}"), push).await;

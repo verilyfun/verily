@@ -155,13 +155,18 @@ Content-Type: application/json
 - `GET /api/v1/actions/<id>` returns the same shape and changes nothing, also
   for an action made in the app that names this App. `status` is `draft`,
   `active`, `paused`, or `completed`.
+- `GET /api/v1/actions` lists this App's actions, newest first, at most 50 at a
+  time. The response is `{"actions":[…],"hasMore":false}`, where each action has
+  the same fields as above but without the outer `action`. When `hasMore` is
+  `true`, `GET /api/v1/actions?before=<id of the last one>` lists the older ones.
+  `before` has to be the id of one of this App's actions.
 - `GET /api/v1/actions?actionKey=<key>` finds an action by the App's own key for
   it, so an App that lost the answer to its first request can get the `id` back.
-  The response is `{"actions":[…]}`. The list holds that one action, with the
-  same fields but without the outer `action`, or nothing when this App has none
-  with that key. `actionKey` is required, and there are no other parameters.
-- Both reads need the App key and `Verily-Timestamp`, and no body. Every answer
-  to them has `Cache-Control: no-store`.
+  The response has the same shape. The list holds that one action, or nothing
+  when this App has none with that key. `actionKey` can't be combined with
+  `before`, and there are no other parameters.
+- All these reads need the App key and `Verily-Timestamp`, and no body. Every
+  answer to them has `Cache-Control: no-store`.
 - Rewards are not attached through the API in v1: the creator adds and funds
   them in the Verily app. Saving there raises the revision and funding doesn't,
   so read the action again before you publish it. The answer doesn't mention the
@@ -256,8 +261,8 @@ Content-Type: application/json
 ```
 
 `action` is the action's key: its `actionKey`, or for an action made in the app,
-the key on the App's page under **Actions this App confirms**. That list has up
-to 50 of the creator's newest 200 actions.
+the key on the App's page under **Actions this App confirms**. That list has the
+50 newest actions that this App confirms.
 
 `occurredAt` is an RFC 3339 time with an offset or `Z`, and at most six digits
 after the second.

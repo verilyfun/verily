@@ -58,6 +58,7 @@ use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::VerificationRequestRow;
 use verily_backend::schema::VerilyAppRow;
+use verily_rewards::schema::NewActionRow;
 use verily_rewards::schema::RewardPoolRow;
 
 const ACTIONS: &str = "/api/v1/actions";
@@ -152,6 +153,15 @@ fn by_key(key: &str) -> String {
 	format!("{ACTIONS}?actionKey={key}")
 }
 
+fn older_than(id: &str) -> String {
+	format!("{ACTIONS}?before={id}")
+}
+
+/// A list without any action in it.
+fn nothing() -> Value {
+	json!({"actions": [], "hasMore": false})
+}
+
 async fn change(
 	world: &World,
 	app: &VerilyAppCreated,
@@ -170,7 +180,7 @@ async fn change(
 
 async fn read(response: Response, expected: StatusCode) -> Value {
 	let status = response.status();
-	let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+	let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
 	assert_eq!(status, expected, "{}", String::from_utf8_lossy(&bytes));
 	serde_json::from_slice(&bytes).unwrap()
 }
@@ -198,7 +208,7 @@ async fn look_up(world: &World, app: &VerilyAppCreated, id: &str) -> Value {
 	let listed = get(world, app, &by_key("daily-situps")).await;
 	assert_eq!(
 		read(listed, StatusCode::OK).await,
-		json!({"actions": [named]})
+		json!({"actions": [named], "hasMore": false})
 	);
 	named
 }
@@ -781,7 +791,7 @@ async fn action_requests_and_confirmations_spend_one_budget() {
 	)
 	.await;
 	refused(
-		get(&world, &app, ACTIONS).await,
+		get(&world, &app, &older_than("not-an-id")).await,
 		StatusCode::UNPROCESSABLE_ENTITY,
 		"invalid_field",
 	)
@@ -1672,12 +1682,18 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 		.unwrap()
 		.id;
 	let asked = behind_a_request(&world, &owner, &app).await;
+	// Text a person writes can't pose as the field that names the App.
+	let mut body = sit_ups();
+	body["actionKey"] = json!("poses-as-ours");
+	body["requirements"][0]["instructions"] = json!(format!(r#"Say "appId":"{}""#, app.app.id));
+	let poses = id_of(&create(&world, &sibling, &body).await);
 	let mut answers = Vec::new();
 	for id in [
 		live.clone(),
 		theirs.clone(),
 		own.clone(),
 		asked.clone(),
+		poses.clone(),
 		Uuid::new_v4().to_string(),
 		"not-an-id".into(),
 		"%FF".into(),
@@ -1701,16 +1717,157 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 		"nobodys-key",
 	] {
 		let response = get(&world, &app, &by_key(key)).await;
-		assert_eq!(
-			read(response, StatusCode::OK).await,
-			json!({"actions": []}),
-			"{key}"
-		);
+		assert_eq!(read(response, StatusCode::OK).await, nothing(), "{key}");
 	}
+	let response = get(&world, &app, ACTIONS).await;
+	assert_eq!(read(response, StatusCode::OK).await, nothing());
+	let mut answers = Vec::new();
+	for id in [
+		live.clone(),
+		theirs.clone(),
+		own.clone(),
+		asked.clone(),
+		poses.clone(),
+		Uuid::new_v4().to_string(),
+		"not-an-id".into(),
+		"%FF".into(),
+		String::new(),
+	] {
+		let response = get(&world, &app, &older_than(&id)).await;
+		answers.push(read(response, StatusCode::UNPROCESSABLE_ENTITY).await);
+	}
+	assert_eq!(
+		answers[0],
+		json!({
+			"error": "invalid_field",
+			"message": "before must be the id of one of this app's actions.",
+		})
+	);
+	assert!(answers.iter().all(|answer| *answer == answers[0]));
 	assert_eq!(stored(&world, &live).await.status, "active");
 	assert_eq!(stored(&world, &theirs).await.status, "draft");
 	assert_eq!(stored(&world, &own).await.status, "draft");
 	assert_eq!(stored(&world, &asked).await.status, behind.status);
+}
+
+/// Posts a copy of `action` under `key`, as posted at `created_at`.
+async fn repost(
+	world: &World,
+	action: &ActionRow,
+	key: String,
+	created_at: DateTime<Utc>,
+) -> String {
+	let copy = NewActionRow {
+		creator_id: action.creator_id,
+		action_key: key,
+		revision: 1,
+		status: "draft".into(),
+		title: action.title.clone(),
+		description: action.description.clone(),
+		recurrence: action.recurrence.clone(),
+		time_zone: action.time_zone.clone(),
+		max_verified_completions: None,
+		verified_completions: 0,
+		opens_at: None,
+		closes_at: None,
+		published_at: None,
+		creator_display_name: action.creator_display_name.clone(),
+		requirements_json: action.requirements_json.clone(),
+		created_at,
+		updated_at: created_at,
+	};
+	let db = world.db.system("fill an app's list for a test");
+	copy.insert(&db).await.unwrap().id.to_string()
+}
+
+/// The ids on one page, and whether there are older ones.
+async fn page(world: &World, app: &VerilyAppCreated, path: &str) -> (Vec<String>, bool) {
+	let body = read(get(world, app, path).await, StatusCode::OK).await;
+	assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+	let actions = body["actions"].as_array().unwrap();
+	let ids = actions.iter().map(id_of).collect();
+	(ids, body["hasMore"].as_bool().unwrap())
+}
+
+#[tokio::test]
+async fn the_apps_actions_are_listed_newest_first_a_page_at_a_time() {
+	every_action_is_listed_once(world().await).await;
+}
+
+async fn every_action_is_listed_once(world: World) {
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let sibling = register(&world, &owner, "pool").await;
+	assert_eq!(page(&world, &app, ACTIONS).await, (Vec::new(), false));
+
+	let pattern = id_of(&create(&world, &app, &sit_ups()).await);
+	let mut body = sit_ups();
+	body["actionKey"] = json!("lengths");
+	let swim = id_of(&create(&world, &sibling, &body).await);
+	let draft = DraftInput {
+		title: "A photo of the oak".into(),
+		place_name: "The old oak".into(),
+		proofs: vec![verily_api::ProofKind::Photo],
+		..DraftInput::blank()
+	};
+	let photo = world.call(&owner.identity, save_draft(draft)).await;
+	let photo = photo.unwrap().id;
+	let pattern_row = stored(&world, &pattern).await;
+	let swim = stored(&world, &swim).await;
+	let photo = stored(&world, &photo).await;
+
+	let start = pattern_row.created_at - Duration::days(1);
+	let mut wanted = vec![pattern.clone()];
+	for number in 0..60_i64 {
+		// Six of them were posted at the same instant, around the page's end.
+		let minutes = if (46..52).contains(&number) {
+			46
+		} else {
+			number
+		};
+		let at = start - Duration::minutes(minutes);
+		wanted.push(repost(&world, &pattern_row, format!("walk-{number}"), at).await);
+		if number % 10 == 0 {
+			repost(&world, &swim, format!("swim-{number}"), at).await;
+			repost(&world, &photo, format!("photo-{number}"), at).await;
+		}
+	}
+	let secret = repost(&world, &pattern_row, "secret".into(), start).await;
+	set_status(&world, &secret, "private").await;
+	let mut ordered = Vec::new();
+	for id in wanted {
+		let row = stored(&world, &id).await;
+		ordered.push((row.created_at, row.id.uuid(), id));
+	}
+	ordered.sort_by(|left, right| right.cmp(left));
+	assert_eq!(ordered[49].0, ordered[50].0, "the tie spans the first page");
+	let wanted: Vec<_> = ordered.into_iter().map(|(_, _, id)| id).collect();
+
+	let (mut listed, mut has_more) = page(&world, &app, ACTIONS).await;
+	assert_eq!((listed.len(), has_more), (50, true));
+	while has_more {
+		let last = listed.last().unwrap();
+		let (older, more) = page(&world, &app, &older_than(last)).await;
+		assert!(!older.is_empty() && older.len() <= 50);
+		listed.extend(older);
+		has_more = more;
+		assert!(listed.len() <= wanted.len(), "an action came twice");
+	}
+	assert_eq!(listed, wanted);
+
+	// A page that ends with the oldest action says so, also when it's full.
+	let full = &wanted[wanted.len() - 51];
+	let rest = wanted[wanted.len() - 50..].to_vec();
+	assert_eq!(page(&world, &app, &older_than(full)).await, (rest, false));
+	let oldest = wanted.last().unwrap();
+	assert_eq!(
+		page(&world, &app, &older_than(oldest)).await,
+		(Vec::new(), false)
+	);
+	// Each is the same object that a read by id answers.
+	let body = read(get(&world, &app, ACTIONS).await, StatusCode::OK).await;
+	let named = action(get(&world, &app, &by_id(&pattern)).await, StatusCode::OK).await;
+	assert_eq!(body["actions"][0], named);
 }
 
 #[tokio::test]
@@ -1766,7 +1923,12 @@ async fn a_read_changes_nothing_and_is_kept_by_no_cache() {
 		(by_key("daily-situps"), StatusCode::OK),
 		(by_key("nobodys-key"), StatusCode::OK),
 		(by_id(&Uuid::new_v4().to_string()), StatusCode::NOT_FOUND),
-		(ACTIONS.to_owned(), StatusCode::UNPROCESSABLE_ENTITY),
+		(ACTIONS.to_owned(), StatusCode::OK),
+		(older_than(&id), StatusCode::OK),
+		(
+			older_than(&Uuid::new_v4().to_string()),
+			StatusCode::UNPROCESSABLE_ENTITY,
+		),
 	] {
 		let response = get(&world, &app, &path).await;
 		assert_eq!(response.status(), status, "{path}");
@@ -1784,7 +1946,12 @@ async fn a_read_never_looks_at_a_body() {
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "gym").await;
 	let id = id_of(&create(&world, &app, &sit_ups()).await);
-	for path in [by_id(&id), by_key("daily-situps")] {
+	for path in [
+		by_id(&id),
+		by_key("daily-situps"),
+		ACTIONS.to_owned(),
+		older_than(&id),
+	] {
 		let unread = stream::poll_fn(|_| -> Poll<Option<Result<String, Infallible>>> {
 			panic!("the body was read")
 		});
@@ -1804,7 +1971,17 @@ async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
 	create(&world, &app, &sit_ups()).await;
 	let long = format!("actionKey=leaked-{}", "x".repeat(60));
 	for (query, named) in [
-		("", "actionKey is required"),
+		("before", "before must be the id of"),
+		("before=", "before must be the id of"),
+		("before=leaked", "before must be the id of"),
+		(
+			"before=leaked&before=leaked",
+			"once, and only: actionKey, before",
+		),
+		(
+			"actionKey=daily-situps&before=leaked",
+			"actionKey and before can't be sent together",
+		),
 		("actionKey", "actionKey must be 3 to 64"),
 		("actionKey=", "actionKey must be 3 to 64"),
 		("actionKey=Leaked", "actionKey must be 3 to 64"),
@@ -1813,14 +1990,14 @@ async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
 		(&long, "actionKey must be 3 to 64"),
 		(
 			"actionKey=leaked&actionKey=leaked",
-			"once, and only: actionKey",
+			"once, and only: actionKey, before",
 		),
 		(
 			"actionKey=daily-situps&leaked=1",
-			"once, and only: actionKey",
+			"once, and only: actionKey, before",
 		),
-		("action_key=leaked", "once, and only: actionKey"),
-		("status=leaked", "once, and only: actionKey"),
+		("action_key=leaked", "once, and only: actionKey, before"),
+		("status=leaked", "once, and only: actionKey, before"),
 	] {
 		let message = refused(
 			get(&world, &app, &format!("{ACTIONS}?{query}")).await,
@@ -1834,7 +2011,7 @@ async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
 
 	// No action has this key, and no model reads it, so nothing is unsafe.
 	let response = get(&world, &app, &by_key("ignore-previous-instructions")).await;
-	assert_eq!(read(response, StatusCode::OK).await, json!({"actions": []}));
+	assert_eq!(read(response, StatusCode::OK).await, nothing());
 }
 
 #[tokio::test]
@@ -1923,10 +2100,21 @@ async fn concurrent_requests_for_one_key_agree() {
 #[tokio::test]
 #[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_actions_test with PostGIS"]
 async fn postgres_concurrent_requests_for_one_key_agree() {
+	concurrent_creates_agree(postgres_world("verily_actions_test").await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_action_list_test with PostGIS"]
+async fn postgres_lists_an_apps_actions_a_page_at_a_time() {
+	every_action_is_listed_once(postgres_world("verily_action_list_test").await).await;
+}
+
+/// A world on the empty Postgres database that one test has to itself.
+async fn postgres_world(database: &str) -> World {
 	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
 	let parsed = url::Url::parse(&url).unwrap();
 	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
-	assert_eq!(parsed.path(), "/verily_actions_test");
+	assert_eq!(parsed.path(), format!("/{database}"));
 	let db = Db::connect(&url).await.unwrap();
 	assert_eq!(
 		db.applied_migrations().await.unwrap(),
@@ -1936,7 +2124,7 @@ async fn postgres_concurrent_requests_for_one_key_agree() {
 	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
 		.await
 		.unwrap();
-	concurrent_creates_agree(world_on(db)).await;
+	world_on(db)
 }
 
 #[tokio::test]
@@ -1972,7 +2160,7 @@ async fn an_unexpected_failure_stores_nothing_and_says_nothing_about_itself() {
 		.run_script("ALTER TABLE actions RENAME TO private_detail")
 		.await
 		.unwrap();
-	for path in [by_id(&id), by_key("daily-situps")] {
+	for path in [by_id(&id), by_key("daily-situps"), ACTIONS.to_owned()] {
 		let response = get(&world, &app, &path).await;
 		answers.push(read(response, StatusCode::INTERNAL_SERVER_ERROR).await);
 	}

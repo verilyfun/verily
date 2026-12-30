@@ -2022,18 +2022,18 @@
   "@appsActionsRevoked": {
     "description": "Explains the list of actions that a revoked App confirmed. Each says where it stands, and those that were live say hubStatusAppUnavailable."
   },
-  "appsActionsEmpty": "None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App.",
+  "appsActionsEmpty": "None of your actions uses this App. Post one, tick “{proof}” as its proof and choose this App.",
   "@appsActionsEmpty": {
-    "description": "Shown when none of a creator's recent actions names the App. proof is what the editor calls an App's confirmation.",
+    "description": "Shown when none of a creator's actions names the App. proof is what the editor calls an App's confirmation.",
     "placeholders": {
       "proof": {
         "type": "String"
       }
     }
   },
-  "appsActionsNone": "None of your recent actions uses this App.",
+  "appsActionsNone": "None of your actions uses this App.",
   "@appsActionsNone": {
-    "description": "Shown when none of a creator's recent actions names a revoked App."
+    "description": "Shown when none of a creator's actions names a revoked App."
   },
   "appsActionKeyLabel": "Key for “{title}”",
   "@appsActionKeyLabel": {
