@@ -58,9 +58,14 @@ impl Follow {
 	}
 
 	/// Moves the focus there, as soon as the page shows it.
+	///
+	/// An answer can come after somebody left the page or signed out. The form is
+	/// gone then, and this does nothing.
 	pub(crate) fn to(self, at: At) {
-		self.next.set(Some((self.form.get_untracked(), at)));
-		self.focus.request();
+		if let Some(form) = self.form.try_get_untracked() {
+			self.next.set(Some((form, at)));
+			self.focus.request();
+		}
 	}
 
 	/// The `element` that is there.

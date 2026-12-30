@@ -425,6 +425,9 @@ mod tests {
 	use leptoskit::native::KeyPress;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryScope;
+	use leptoskit::query::try_sleep;
+	use leptoskit::reactive::Owner;
+	use leptoskit::reactive::provide_context;
 	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
@@ -436,6 +439,7 @@ mod tests {
 	use crate::partner_test::ButtonState;
 	use crate::partner_test::button;
 	use crate::partner_test::tester_with_height;
+	use crate::state::Store;
 
 	const WORDS: &str = "The crossing has no signal at night.";
 
@@ -805,6 +809,67 @@ mod tests {
 			assert_eq!(ButtonState::of(&send), ButtonState::BUSY, "{answer:?}");
 			let field = ui.find(&Finder::label("Why should we look again?"));
 			assert_eq!(field.unwrap().props.value.as_deref(), Some(WORDS));
+		}
+	}
+
+	/// An App's page forgets its forms as soon as somebody leaves it, and signing
+	/// out forgets all of them.
+	#[test]
+	fn an_answer_that_comes_after_the_form_is_gone_changes_nothing() {
+		let later = async |answer: Result<ModerationCaseRow, FnError>| {
+			let _ = try_sleep(Duration::from_secs(1)).await;
+			answer
+		};
+		let refused = || Err(FnError::Server("cannotAppeal".into()));
+		let reports = MutationScope::new(move |_: ReportContent| later(Ok(case("open", false))));
+		let accepts =
+			MutationScope::new(move |_: AppealModeration| later(Ok(case("appealed", false))));
+		let refuses = MutationScope::new(move |_: AppealModeration| later(refused()));
+		let forms: [(&str, Box<dyn Fn() -> Element>); 3] = [
+			(
+				"Send report",
+				Box::new(move || report_form("mural".into(), reports.clone())),
+			),
+			(
+				"Send appeal",
+				Box::new(move || decision(case("held", true), accepts.clone())),
+			),
+			(
+				"Send appeal",
+				Box::new(move || decision(case("held", true), refuses.clone())),
+			),
+		];
+		for (send, form) in forms {
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			let owner = Owner::new();
+			let visit = owner.with(|| RwSignal::new(Some(Store::default())));
+			let mut ui = tester_with_height(
+				move || {
+					let Some(store) = visit.get() else {
+						return chrome::Body("Another page");
+					};
+					provide_context(store);
+					form()
+				},
+				1600.0,
+			);
+			if send == "Send report" {
+				write_report(&mut ui);
+			} else {
+				ui.tap(&button("Appeal")).unwrap();
+				ui.pump();
+				ui.enter_text(&Finder::label("Why should we look again?"), WORDS)
+					.unwrap();
+				ui.pump();
+			}
+			ui.tap(&button(send)).unwrap();
+			crate::test_runtime::advance(Duration::ZERO);
+			ui.pump();
+			visit.set(None);
+			ui.pump();
+			crate::test_runtime::advance(Duration::from_secs(1));
+			ui.pump();
+			assert!(ui.find(&Finder::text("Another page")).is_ok());
 		}
 	}
 
