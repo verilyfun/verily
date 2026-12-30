@@ -1316,8 +1316,9 @@ where
 				match sent.await {
 					Ok(id) => follow(&id, look, waiting).await,
 					Err(error) => {
-						if error.message() == "appInactive" {
-							// The rest of the page doesn't know yet that it's revoked.
+						if matches!(error.message(), "appInactive" | "safetyHold") {
+							// The rest of the page doesn't know yet that it's revoked
+							// or stopped.
 							drop(refresh(&client));
 						}
 						Test::Refused(refusal(l10n, &error, l10n.error_generic()))
@@ -3192,11 +3193,16 @@ mod tests {
 	}
 
 	#[test]
-	fn a_test_of_a_revoked_app_reads_your_apps_again() {
+	fn a_test_of_a_revoked_or_stopped_app_reads_your_apps_again() {
 		for (code, text, again) in [
 			(
 				"appInactive",
 				"This app was revoked. Its keys no longer work and people can no longer link their accounts to it.",
+				true,
+			),
+			(
+				"safetyHold",
+				"We've stopped this App for safety, so it gets no calls. The top of this page says why.",
 				true,
 			),
 			(

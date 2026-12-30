@@ -93,10 +93,10 @@ These codes mean the same on every route:
 | 500    | `internal_error`         | Send the same request again later. Verily failed, and logged why.                                                                                                                                         |
 | 503    | `unavailable`            | Send the same request again. Verily is busy.                                                                                                                                                              |
 
-Each route's own codes are listed with that route below. Only the search by
-`actionKey` checks query parameters. An App can make 120 requests a minute, over
-action reads, action writes, and confirmations together, so another key doesn't
-add more. Verification requests have [their own limit](#request).
+Each route's own codes are listed with that route below. Only
+`GET /api/v1/actions` checks query parameters. An App can make 120 requests a
+minute, over action reads, action writes, and confirmations together, so another
+key doesn't add more. Verification requests have [their own limit](#request).
 
 ## Trust tiers
 
