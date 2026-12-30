@@ -86,7 +86,8 @@ pub(super) struct Pin {
 	/// Whether the creator opened the two fields.
 	open: RwSignal<bool>,
 	/// Whether the radius was changed before there was a pin. It's in sight then
-	/// only for what's wrong with it, and has to stay once that is right.
+	/// only for what's wrong with it, and has to stay once that is right. A pin
+	/// takes that over.
 	radius_first: RwSignal<bool>,
 }
 
@@ -195,10 +196,17 @@ impl Pin {
 			true => (next.to_owned(), longitude),
 			false => (latitude, next.to_owned()),
 		});
-		// The pin is somewhere else now, so show its whole area.
 		if self.point().is_some() {
+			self.radius_first.set(false);
+			// The pin is somewhere else now, so show its whole area.
 			self.view.set(None);
 		}
+	}
+
+	/// Puts the pin there, from anything but the two fields.
+	fn put(self, (latitude, longitude): Point) {
+		self.radius_first.set(false);
+		self.text.set((typed(latitude), typed(longitude)));
 	}
 
 	/// Where the pin is, once both coordinates make sense.
@@ -255,7 +263,7 @@ impl Pin {
 				let status = match result {
 					Ok(fix) if valid((fix.latitude, fix.longitude)) && now_ms() < deadline => {
 						self.view.set(None);
-						self.text.set((typed(fix.latitude), typed(fix.longitude)));
+						self.put((fix.latitude, fix.longitude));
 						#[expect(
 							clippy::cast_possible_truncation,
 							reason = "the accuracy is a distance on Earth"
@@ -272,20 +280,20 @@ impl Pin {
 		});
 	}
 
-	/// Whether the coordinates say something that is no pin.
-	fn is_unfinished(self) -> bool {
+	fn is_blank(self) -> bool {
 		let (latitude, longitude) = self.text.get();
-		let is_blank = latitude.trim().is_empty() && longitude.trim().is_empty();
-		!is_blank && self.point().is_none()
+		latitude.trim().is_empty() && longitude.trim().is_empty()
 	}
 
-	/// `located` is whether proof has to come from the place.
+	/// `located` is whether proof has to come from the place. Nothing in a form
+	/// that is `fixed` can be pressed, so the coordinates are in sight there.
 	pub(super) fn fields(
 		self,
 		located: bool,
 		radius: RwSignal<i64>,
 		saved: Option<i64>,
 		problems: Problems,
+		fixed: bool,
 	) -> Element {
 		let l = use_l10n();
 		let map = pin_map(
@@ -294,18 +302,19 @@ impl Pin {
 			located,
 			self.view,
 			problems,
-			move |(latitude, longitude)| {
+			move |point| {
 				self.cancel();
-				self.text.set((typed(latitude), typed(longitude)));
+				self.put(point);
 			},
 		);
 		let (here, news) = cfg!(target_arch = "wasm32")
 			.then(|| self.use_my_location(&l))
 			.unzip();
 		let is_wrong = |spot| problems.at(spot).is_some();
-		// Nothing wrong is ever hidden.
-		let stays_open =
-			self.is_unfinished() || is_wrong(Spot::Latitude) || is_wrong(Spot::Longitude);
+		// Nothing wrong is ever hidden, nor coordinates that are no pin yet.
+		let stays_open = !self.is_blank() && (fixed || self.point().is_none())
+			|| is_wrong(Spot::Latitude)
+			|| is_wrong(Spot::Longitude);
 		let is_open = stays_open || self.open.get();
 		let coordinates = chrome::Quiet::builder()
 			.label(l.editor_coordinates())
@@ -454,8 +463,8 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::editor::problems::tests::ready as draft;
-	use crate::editor::status::tests::{SAVE, Screen};
-	use crate::model::DraftInput;
+	use crate::editor::status::tests::{SAVE, Screen, action};
+	use crate::model::{DraftInput, DraftStatus};
 	use crate::partner_test::{ButtonState, button};
 	use crate::state::Store;
 	use crate::test_runtime;
@@ -625,6 +634,27 @@ pub(super) mod tests {
 		}
 	}
 
+	/// Nobody can open them there, so they're in sight like everything else.
+	#[test]
+	fn an_action_that_cant_change_shows_its_coordinates() {
+		let l = L10n::new(&[]);
+		for pin in [Some((51.5, -0.12)), None] {
+			let mut action = action(DraftStatus::Live);
+			(action.latitude, action.longitude) = pin.unzip();
+			let screen = Screen::editing(action);
+			let toggle = screen.ui.find(&button(l.editor_coordinates())).unwrap();
+			assert_eq!(toggle.props.aria().expanded, Some(pin.is_some()));
+			let labels = [l.editor_latitude_label(), l.editor_longitude_label()];
+			let shown = labels.map(|label| {
+				let field = Finder::aria_role(Role::TextBox, label);
+				let found = screen.ui.find_all(&field);
+				found.first().and_then(|field| field.props.value.clone())
+			});
+			let expected = pin.map(|(lat, lon)| [lat, lon].map(|v: f64| v.to_string()));
+			assert_eq!(shown, expected.map_or([None, None], |pin| pin.map(Some)));
+		}
+	}
+
 	#[test]
 	fn save_requires_a_complete_finite_pair_and_a_radius_for_presence() {
 		Owner::new().with(|| {
@@ -767,7 +797,7 @@ pub(super) mod tests {
 			let mut ui = WidgetTester::new(
 				move || {
 					l.provide();
-					pin.fields(true, radius, Some(120), problems)
+					pin.fields(true, radius, Some(120), problems, false)
 				},
 				320.0,
 				2400.0,
@@ -879,7 +909,7 @@ pub(super) mod tests {
 				move || {
 					owner.with(|| {
 						l.provide();
-						pin.fields(located.get(), radius, None, problems)
+						pin.fields(located.get(), radius, None, problems, false)
 					})
 				},
 				360.0,

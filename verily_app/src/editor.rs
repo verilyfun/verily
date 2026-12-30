@@ -1211,6 +1211,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 											radius,
 											saved_radius,
 											problems,
+											fixed,
 										)),
 								)),
 						)

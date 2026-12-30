@@ -209,6 +209,11 @@ impl Problem {
 	pub const fn new(spot: Spot, issue: Issue) -> Self {
 		Self { spot, issue }
 	}
+
+	/// Whether the pin isn't all there yet.
+	const fn lacks_pin(self) -> bool {
+		matches!(self.issue, Issue::NoPin | Issue::HalfAPin)
+	}
 }
 
 /// What passed a check. What didn't joins the problems already `found`, so
@@ -370,14 +375,22 @@ impl Problems {
 
 	/// Fixing one field can settle another: an earlier opening makes a closing
 	/// date right, and dropping a proof takes its fields away. `check` is only
-	/// asked while there is something to settle, and never adds a problem.
+	/// asked while there is something to settle, and never adds a problem. A pin
+	/// that's still missing moves to where the rest of it goes.
 	pub fn settle(self, check: impl FnOnce() -> Vec<Problem>) {
 		let shown = self.shown.get();
 		if shown.refused || shown.problems.is_empty() {
 			return;
 		}
 		let left = check();
-		self.keep(|problem| left.iter().find(|now| now.spot == problem.spot).copied());
+		self.keep(|problem| {
+			let same = left.iter().find(|now| now.spot == problem.spot);
+			let rest = || {
+				left.iter()
+					.find(|now| problem.lacks_pin() && now.lacks_pin())
+			};
+			same.or_else(rest).copied()
+		});
 	}
 
 	fn keep(self, change: impl Fn(Problem) -> Option<Problem>) {
@@ -1370,6 +1383,14 @@ pub(super) mod tests {
 			assert_eq!(screen.part("Larger radius"), pressed);
 		}
 		assert_eq!(screen.shows("Within 25 m of the pin"), 1);
+
+		// From then on it comes and goes with the pin.
+		screen.press("Coordinates");
+		enter(&mut screen, "Latitude", "51.507, -0.128");
+		assert_eq!(screen.buttons(&["Larger radius"]), [1]);
+		enter(&mut screen, "Latitude", "");
+		enter(&mut screen, "Longitude", "");
+		assert_eq!(screen.buttons(&["Larger radius"]), [0]);
 	}
 
 	const MAP: &str = "Map for placing the pin";
@@ -1460,15 +1481,29 @@ pub(super) mod tests {
 		let mut screen = Screen::editing(draft);
 		screen.press(SAVE);
 		screen.press(l10n.editor_coordinates());
-		enter(&mut screen, "Latitude", "51.5");
-		assert_eq!(said(&screen, MAP), None);
+		let check = |screen: &Screen, half: bool| {
+			let fix = if half {
+				"One thing to fix: Longitude."
+			} else {
+				"One thing to fix: Pin on the map."
+			};
+			assert_eq!(summary(screen).as_deref(), Some(fix));
+			assert_eq!(said(screen, MAP).is_none(), half);
+			assert_eq!(wrong(screen, "Latitude"), None);
+			let half = half.then_some("Enter both latitude and longitude to set the pin.");
+			assert_eq!(wrong(screen, "Longitude").as_deref(), half);
+		};
+		// It's still one thing to fix, before anybody saves again.
+		for text in ["51.5", "", "-", "51.5"] {
+			enter(&mut screen, "Latitude", text);
+			check(&screen, !text.is_empty());
+		}
 		screen.press(SAVE);
-		assert_eq!(said(&screen, MAP), None);
-		assert_eq!(wrong(&screen, "Latitude"), None);
-		assert_eq!(
-			wrong(&screen, "Longitude").as_deref(),
-			Some("Enter both latitude and longitude to set the pin.")
-		);
+		check(&screen, true);
+		enter(&mut screen, "Latitude", "");
+		check(&screen, false);
+		enter(&mut screen, "Latitude", "51.507, -0.128");
+		assert_eq!(summary(&screen), None);
 	}
 
 	#[test]
