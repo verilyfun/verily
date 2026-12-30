@@ -18,6 +18,7 @@ mod creator_name;
 mod editor;
 mod escrow;
 mod external;
+mod follow;
 mod handoff;
 mod host;
 #[allow(dead_code)]
@@ -165,6 +166,7 @@ impl Shared {
 		leptoskit::reactive::provide_context(state::Session(cache.state.clone()));
 		leptoskit::reactive::provide_context(cache.state.clone());
 		leptoskit::reactive::provide_context(cache.places.clone());
+		follow::request(&cache.state);
 	}
 
 	fn synchronize_session(&self, session: Option<leptoskit::auth::PublicSession>) {
