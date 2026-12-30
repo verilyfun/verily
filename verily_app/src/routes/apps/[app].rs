@@ -3547,7 +3547,7 @@ mod tests {
 	const EXAMPLE: &str = "Send a confirmation";
 	const SHOW: &str = "Show an example";
 	const COPY: &str = "Copy example";
-	const NO_ACTIONS: &str = "None of your recent actions uses this App. Post one, tick “App confirms” as its proof and choose this App.";
+	const NO_ACTIONS: &str = "None of your actions uses this App. Post one, tick “App confirms” as its proof and choose this App.";
 
 	/// An action whose key is its title in small letters.
 	fn action(
@@ -3671,7 +3671,7 @@ mod tests {
 		let page = page_with(Vec::new(), true);
 		assert_eq!(page.shows(NO_ACTIONS), 1);
 		let page = page_with(Vec::new(), false);
-		assert_eq!(page.shows("None of your recent actions uses this App."), 1);
+		assert_eq!(page.shows("None of your actions uses this App."), 1);
 	}
 
 	#[test]

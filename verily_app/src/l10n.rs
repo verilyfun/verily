@@ -1259,17 +1259,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The newest ones, each with the key that your server names it by.`
 	fn apps_actions_body(&self) -> &'static str;
-	/// Shown when none of a creator's recent actions names the App. proof is what the editor calls an App's confirmation.
+	/// Shown when none of a creator's actions names the App. proof is what the editor calls an App's confirmation.
 	///
-	/// `None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App.`
+	/// `None of your actions uses this App. Post one, tick “{proof}” as its proof and choose this App.`
 	fn apps_actions_empty(&self, proof: &str) -> String;
 	/// Heading of the list of a creator's own actions that an App confirms.
 	///
 	/// `Actions this App confirms`
 	fn apps_actions_heading(&self) -> &'static str;
-	/// Shown when none of a creator's recent actions names a revoked App.
+	/// Shown when none of a creator's actions names a revoked App.
 	///
-	/// `None of your recent actions uses this App.`
+	/// `None of your actions uses this App.`
 	fn apps_actions_none(&self) -> &'static str;
 	/// Explains the list of actions that a revoked App confirmed. Each says where it stands, and those that were live say hubStatusAppUnavailable.
 	///
@@ -8016,14 +8016,14 @@ impl Messages for En {
 	}
 	fn apps_actions_empty(&self, proof: &str) -> String {
 		format!(
-			"None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App."
+			"None of your actions uses this App. Post one, tick “{proof}” as its proof and choose this App."
 		)
 	}
 	fn apps_actions_heading(&self) -> &'static str {
 		"Actions this App confirms"
 	}
 	fn apps_actions_none(&self) -> &'static str {
-		"None of your recent actions uses this App."
+		"None of your actions uses this App."
 	}
 	fn apps_actions_revoked(&self) -> &'static str {
 		"Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live."

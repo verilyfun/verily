@@ -80,9 +80,6 @@ const WEBHOOK_TEST_WINDOW: Duration = Duration::minutes(10);
 /// each.
 const LISTED: u8 = 50;
 
-/// How many of an owner's actions are read to find those that an App confirms.
-const ACTIONS_READ: u64 = 200;
-
 /// The longest name of an App or a creator, as their tables limit it.
 const NAME_LENGTH: usize = 80;
 
@@ -524,23 +521,46 @@ pub async fn list_app_deliveries(
 		.collect())
 }
 
+/// The owner's actions that name `app` in a requirement, newest first: at most
+/// `limit`, and only those that come after `before` in that order. Private
+/// actions are left out.
+///
+/// An action names its App only inside its requirements' JSON. JSON escapes
+/// every quote in the text a person writes, so no such text matches. The caller
+/// still checks that the App is the one that confirms each action.
+pub(crate) async fn actions_confirmed_by(
+	db: &impl Read,
+	app: &VerilyAppRow,
+	before: Option<&ActionRow>,
+	limit: u64,
+) -> Result<Vec<ActionRow>, DbError> {
+	let private = name(&ActionDefinitionStatus::Private);
+	let named = format!(r#""appId":"{}""#, app.id.uuid());
+	let mut actions = ActionRow::query()
+		.filter(|r| r.creator_id.eq(app.owner_id.uuid()) & r.status.ne(private))
+		.filter(|r| r.requirements_json.contains(named.as_str()));
+	if let Some(before) = before {
+		actions = actions.filter(|r| {
+			r.created_at.lt(before.created_at)
+				| (r.created_at.eq(before.created_at) & r.id.lt(before.id))
+		});
+	}
+	actions
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.limit(limit)
+		.all(db)
+		.await
+}
+
 /// Lists the newest of the owner's actions that this App confirms, also once
 /// it's revoked, because the live ones still have to be paused.
-///
-/// Only an action's own requirements name its App, so this reads the owner's
-/// newest [`ACTIONS_READ`] actions. An older one isn't found.
 pub async fn list_app_actions(
 	cx: &rpc::QueryCx,
 	app_id: String,
 ) -> rpc::Result<Vec<VerilyAppAction>> {
 	let app = readable_app(cx, &app_id).await?;
-	let private = name(&ActionDefinitionStatus::Private);
-	let actions = ActionRow::query()
-		.filter(|r| r.creator_id.eq(app.owner_id.uuid()) & r.status.ne(private))
-		.order_by(|r| r.created_at.desc())
-		.order_by(|r| r.id.desc())
-		.limit(ACTIONS_READ)
-		.all(cx.db())
+	let actions = actions_confirmed_by(cx.db(), &app, None, LISTED.into())
 		.await
 		.map_err(db)?;
 	let mut bound = Vec::new();
@@ -556,9 +576,6 @@ pub async fn list_app_actions(
 			ConfirmationMode::Push
 		};
 		bound.push((action, mode));
-		if bound.len() == usize::from(LISTED) {
-			break;
-		}
 	}
 	let actions = bound.iter().map(|(action, _)| action);
 	let standings = standings(cx.db(), actions, Utc::now()).await?;

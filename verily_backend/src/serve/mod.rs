@@ -96,6 +96,7 @@ pub use agent_requests::decline_agent_request;
 pub use agent_requests::get_agent_request;
 pub use agent_requests::list_agent_requests;
 pub use appeal_proof::get_appeal_proof;
+pub(crate) use apps::actions_confirmed_by;
 pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
 pub use apps::create_app;

@@ -69,6 +69,7 @@ use super::refusal::Refusal;
 use super::refusal::required;
 use super::wait_for_winner;
 use crate::schema::VerilyAppRow;
+use crate::serve::actions_confirmed_by;
 use crate::serve::active_owner;
 use crate::serve::catalogue::display_name;
 use crate::serve::catalogue::proof_rules;
@@ -76,6 +77,9 @@ use crate::serve::catalogue::schedule;
 use crate::serve::external::bound_rule;
 use crate::serve::is_action_safety_held;
 use crate::serve::name;
+
+/// How many actions one page of the list holds.
+const PAGE: usize = 50;
 
 /// `POST /api/v1/actions`: a draft under a new key, or an edit of the App's
 /// own draft under a key it already used.
@@ -129,8 +133,9 @@ pub(super) async fn read(
 	.await
 }
 
-/// `GET /api/v1/actions?actionKey=…`: the App's own action under that key, in
-/// a list that is empty when it has none.
+/// `GET /api/v1/actions`: the App's own actions, newest first, a page at a
+/// time, where `?before=<id>` asks for older ones. `?actionKey=…` lists the one
+/// under that key instead, or nothing.
 pub(super) async fn find(
 	State(state): State<Arc<HttpState>>,
 	query: Result<Query<FindFields>, QueryRejection>,
@@ -139,10 +144,16 @@ pub(super) async fn find(
 	answer_read(state, headers, || {
 		let Query(fields) = query.map_err(|_| {
 			Refusal::invalid_field(
-				"The query takes each of these parameters once, and only: actionKey.",
+				"The query takes each of these parameters once, and only: actionKey, before.",
 			)
 		})?;
-		Ok(Command::Find(slug("actionKey", fields.action_key)?))
+		match (fields.action_key, fields.before) {
+			(Some(_), Some(_)) => {
+				Err(Refusal::invalid_field("actionKey and before can't be sent together.").into())
+			}
+			(None, before) => Ok(Command::List(before.as_ref().map(cursor).transpose()?)),
+			(key, None) => Ok(Command::Find(slug("actionKey", key)?)),
+		}
 	})
 	.await
 }
@@ -154,6 +165,8 @@ enum Command {
 	Pause(Target),
 	Read(Uuid),
 	Find(String),
+	/// A page of the App's actions: those older than the one named, if any.
+	List(Option<Uuid>),
 }
 
 /// Why a request was not carried out.
@@ -186,6 +199,20 @@ fn not_found() -> Failure {
 		"not_found",
 		"No action with that id belongs to this app.",
 	)
+}
+
+/// The one answer to a `before` that names no action this App can read, so it
+/// says nothing about anybody else's.
+fn unknown_cursor() -> Failure {
+	wrong("before", "must be the id of one of this app's actions")
+}
+
+/// The action id that `before` names.
+fn cursor(value: &Value) -> Result<Uuid, Failure> {
+	value
+		.as_str()
+		.and_then(|id| Uuid::parse_str(id).ok())
+		.ok_or_else(unknown_cursor)
 }
 
 fn revision_conflict() -> Failure {
@@ -399,11 +426,36 @@ async fn perform(
 				Some(action) if bound(&action, &app)? => vec![view(&action)?],
 				_ => Vec::new(),
 			};
-			return Ok((StatusCode::OK, Json(json!({"actions": actions}))));
+			return Ok(listed(&actions, false));
+		}
+		Command::List(before) => {
+			let before = match before {
+				Some(id) => Some(find_own(tx, &app, *id).await?.ok_or_else(unknown_cursor)?),
+				None => None,
+			};
+			// One more than the page tells whether there are older ones.
+			let mut rows = actions_confirmed_by(tx, &app, before.as_ref(), PAGE as u64 + 1).await?;
+			let has_more = rows.len() > PAGE;
+			rows.truncate(PAGE);
+			let mut actions = Vec::with_capacity(rows.len());
+			for action in &rows {
+				if bound(action, &app)? {
+					actions.push(view(action)?);
+				}
+			}
+			return Ok(listed(&actions, has_more));
 		}
 	};
 	let action = ActionRow::get(tx, id).await?;
 	Ok((status, Json(json!({"action": view(&action)?}))))
+}
+
+/// The answer of both lists, which is always this shape.
+fn listed(actions: &[Value], has_more: bool) -> (StatusCode, Json<Value>) {
+	(
+		StatusCode::OK,
+		Json(json!({"actions": actions, "hasMore": has_more})),
+	)
 }
 
 /// The action the App's creator keeps under `key`, whoever verifies it.
@@ -420,17 +472,21 @@ async fn keyed_action(
 
 /// The App's own action, or not found: anyone else's looks like no action.
 async fn own_action(tx: &Tx, app: &VerilyAppRow, id: Uuid) -> Result<ActionRow, Failure> {
+	find_own(tx, app, id).await?.ok_or_else(not_found)
+}
+
+/// The action with that id, if it is one the App can read.
+async fn find_own(tx: &Tx, app: &VerilyAppRow, id: Uuid) -> Result<Option<ActionRow>, Failure> {
 	let action = ActionRow::query()
 		.filter(|row| {
 			row.id.eq(Id::<ActionRow>::from_uuid(id)) & row.creator_id.eq(app.owner_id.uuid())
 		})
 		.first(tx)
-		.await?
-		.ok_or_else(not_found)?;
-	if !bound(&action, app)? {
-		return Err(not_found());
-	}
-	Ok(action)
+		.await?;
+	Ok(match action {
+		Some(action) if bound(&action, app)? => Some(action),
+		_ => None,
+	})
 }
 
 /// An action as an App sees it: what the App declared, and where it stands.
@@ -506,6 +562,7 @@ struct RequirementFields {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct FindFields {
 	action_key: Option<Value>,
+	before: Option<Value>,
 }
 
 /// The fields of publish and pause.

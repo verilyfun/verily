@@ -703,6 +703,7 @@ curl "$VERILY_URL/api/v1/actions/$ACTION_ID" \
   --header "Verily-Timestamp: $(date +%s)"
 
 # If you lost the "id", find the action by its key. It comes back in a list.
+# Without the query, the same route lists all of your App's actions, 50 at a time.
 curl "$VERILY_URL/api/v1/actions?actionKey=guided-walk-january" \
   --header "Authorization: Bearer $VERILY_APP_KEY" \
   --header "Verily-Timestamp: $(date +%s)"
