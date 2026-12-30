@@ -2,6 +2,7 @@
 //! send complete instants and integers when the creator saves.
 
 pub(super) mod dates;
+mod day;
 
 use leptoskit::prelude::Element;
 use leptoskit::prelude::FocusRequest;
@@ -19,6 +20,9 @@ use verily_shared::RewardTermsDraft;
 use verily_shared::Timestamp;
 
 use self::dates::Date;
+use self::day::chosen_zone;
+use self::day::is_utc;
+use self::day::zone_issue;
 use super::budget;
 use super::notice::Notice;
 use super::problems::Issue;
@@ -40,7 +44,11 @@ const MAX_WINS: i64 = RewardTermsDraft::MAX_WINS_PER_ACCOUNT;
 #[derive(Clone, Copy)]
 pub(super) struct Schedule {
 	recurrence: RwSignal<DraftRecurrence>,
-	zone: RwSignal<String>,
+	/// The time zone that somebody chose, as it was typed. See
+	/// [`time_zone`](Self::time_zone) for when nobody did.
+	zone: RwSignal<Option<String>>,
+	/// Whether the creator opened the field for it.
+	zone_open: RwSignal<bool>,
 	opens: Date,
 	closes: Date,
 	capacity: RwSignal<String>,
@@ -57,7 +65,8 @@ pub(super) struct Schedule {
 #[derive(Clone, PartialEq)]
 pub(super) struct Typed {
 	recurrence: DraftRecurrence,
-	texts: [String; 5],
+	zone: Option<String>,
+	texts: [String; 4],
 	dates: [dates::Typed; 3],
 }
 
@@ -66,7 +75,8 @@ impl Schedule {
 		let defaults = DraftSchedule::default();
 		Self {
 			recurrence: remember(&format!("{key}.recurrence"), || defaults.recurrence),
-			zone: remember(&format!("{key}.zone"), || defaults.time_zone),
+			zone: remember(&format!("{key}.zone"), || None),
+			zone_open: remember(&format!("{key}.zone_open"), || false),
 			opens: Date::new(Spot::Opens, &format!("{key}.opens")),
 			closes: Date::new(Spot::Closes, &format!("{key}.closes")),
 			capacity: remember(&format!("{key}.capacity"), String::new),
@@ -111,7 +121,8 @@ impl Schedule {
 	/// When it runs and whether that was funded stay behind.
 	pub fn copy(self, amount: &str, other: &DraftSchedule) {
 		self.recurrence.set(other.recurrence);
-		self.zone.set(other.time_zone.clone());
+		self.zone.set(chosen_zone(other));
+		self.zone_open.set(false);
 		self.capacity.set(
 			other
 				.max_verified_completions
@@ -134,29 +145,27 @@ impl Schedule {
 		}
 		match drafted {
 			Some(daily) if daily.recurrence == DraftRecurrence::Daily => {
-				self.zone.set(daily.time_zone);
+				// It says UTC when the idea named no place.
+				let named = Some(daily.time_zone).filter(|zone| !is_utc(zone));
+				self.zone.set(named);
+				self.zone_open.set(false);
 				self.recurrence.set(DraftRecurrence::Daily);
 			}
 			_ => self.once(),
 		}
 	}
 
-	/// The time zone of an action that happens daily, which is all that
-	/// [`suggest`](Self::suggest) replaces.
-	pub fn daily(self) -> Option<String> {
+	/// The time zone chosen for an action that happens daily, if any was. This is
+	/// all that [`suggest`](Self::suggest) replaces.
+	pub fn daily(self) -> Option<Option<String>> {
 		(self.recurrence.get() == DraftRecurrence::Daily).then(|| self.zone.get())
 	}
 
 	pub fn typed(self) -> Typed {
-		let texts = [
-			self.zone,
-			self.capacity,
-			self.payouts,
-			self.wins,
-			self.delay,
-		];
+		let texts = [self.capacity, self.payouts, self.wins, self.delay];
 		Typed {
 			recurrence: self.recurrence.get(),
+			zone: self.zone.get(),
 			texts: texts.map(|text| text.get()),
 			dates: [self.opens, self.closes, self.expiry].map(Date::typed),
 		}
@@ -165,11 +174,8 @@ impl Schedule {
 	/// Discards an unfinished zone, because choosing once hides the field.
 	fn once(self) {
 		if self.recurrence.get() != DraftRecurrence::Once {
-			self.zone.set(
-				self.saved
-					.get()
-					.map_or_else(|| "UTC".to_owned(), |(_, saved)| saved.time_zone),
-			);
+			self.zone.set(None);
+			self.zone_open.set(false);
 			self.recurrence.set(DraftRecurrence::Once);
 		}
 	}
@@ -230,14 +236,12 @@ impl Schedule {
 		let mut wrong = |spot, issue| found.push(Problem::new(spot, issue));
 		let mut terms = DraftSchedule {
 			recurrence: self.recurrence.get(),
-			time_zone: self.zone.get().trim().to_owned(),
+			time_zone: self.time_zone().trim().to_owned(),
 			funding: self.funding.get(),
 			..DraftSchedule::default()
 		};
-		if terms.time_zone.is_empty() {
-			wrong(Spot::TimeZone, Issue::Empty);
-		} else if terms.time_zone.len() > 64 {
-			wrong(Spot::TimeZone, Issue::TimeZone);
+		if let Some(issue) = zone_issue(&terms.time_zone) {
+			wrong(Spot::TimeZone, issue);
 		}
 		let opens = self.opens.read(None);
 		let closes = self.closes.read(None);
@@ -374,12 +378,7 @@ impl Schedule {
 						.child(choice(DraftRecurrence::Once, l10n.editor_once(), 301))
 						.child(choice(DraftRecurrence::Daily, l10n.editor_daily(), 302)),
 				)
-				.with((self.recurrence.get() == DraftRecurrence::Daily).then(|| {
-					View()
-						.class(theme::STACK)
-						.child(self.field(Spot::TimeZone, self.zone, problems))
-						.child(chrome::Muted(l10n.editor_time_zone_help()))
-				}))
+				.with((self.recurrence.get() == DraftRecurrence::Daily).then(|| self.day(problems)))
 				.with(self.opens.field(None, self.locked(), problems, None))
 				.with(self.closes.field(None, self.locked(), problems, None))
 				.with(self.field(Spot::Capacity, self.capacity, problems)),
@@ -1060,7 +1059,7 @@ mod tests {
 			assert_eq!(found(""), []);
 			assert_eq!(found("2.5"), []);
 
-			editor.zone.set("x".repeat(65));
+			editor.zone.set(Some("x".repeat(65)));
 			editor.opens.set("soon");
 			editor.closes.set("2030-02-30");
 			editor.capacity.set("0".into());
@@ -1085,7 +1084,7 @@ mod tests {
 			];
 			assert_eq!(found("two"), [&timing[..], &reward[..]].concat());
 
-			editor.zone.set("UTC".into());
+			editor.zone.set(Some("UTC".into()));
 			editor.opens.set("2030-06-12");
 			editor.closes.set("2030-06-11");
 			editor.capacity.set(String::new());

@@ -3051,6 +3051,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `In a week`
 	fn editor_date_week(&self) -> &'static str;
+	/// Under editorDaily: when each person can do it again. The zone is an IANA name, which editorTimeZoneChange changes.
+	///
+	/// `{zone, select, UTC{A new day starts at midnight UTC.} other{A new day starts at midnight, {zone} time.}}`
+	fn editor_day_starts(&self, zone: &str) -> String;
+	/// Takes the place of editorDayStarts while the time zone's own field is open under it.
+	///
+	/// `A new day starts at midnight in this time zone.`
+	fn editor_day_starts_there(&self) -> &'static str;
 	/// Label of the action description field.
 	///
 	/// `What people do`
@@ -4023,6 +4031,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{count, plural, =1{Too long by 1 character.} other{Too long by {count} characters.}}`
 	fn editor_text_too_long(&self, count: i64) -> String;
+	/// Button beside editorDayStarts that opens the time zone field, and closes it again.
+	///
+	/// `Change`
+	fn editor_time_zone_change(&self) -> &'static str;
+	/// Accessible name of editorTimeZoneChange. It starts with the same word.
+	///
+	/// `Change the time zone`
+	fn editor_time_zone_change_semantic(&self) -> &'static str;
 	/// Helper for the time zone field.
 	///
 	/// `An IANA name, such as Europe/London or America/New_York.`
@@ -9547,6 +9563,16 @@ impl Messages for En {
 	fn editor_date_week(&self) -> &'static str {
 		"In a week"
 	}
+	fn editor_day_starts(&self, zone: &str) -> String {
+		if zone == "UTC" {
+			"A new day starts at midnight UTC.".to_owned()
+		} else {
+			format!("A new day starts at midnight, {zone} time.")
+		}
+	}
+	fn editor_day_starts_there(&self) -> &'static str {
+		"A new day starts at midnight in this time zone."
+	}
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
 	}
@@ -10299,6 +10325,12 @@ impl Messages for En {
 		} else {
 			format!("Too long by {count} characters.")
 		}
+	}
+	fn editor_time_zone_change(&self) -> &'static str {
+		"Change"
+	}
+	fn editor_time_zone_change_semantic(&self) -> &'static str {
+		"Change the time zone"
 	}
 	fn editor_time_zone_help(&self) -> &'static str {
 		"An IANA name, such as Europe/London or America/New_York."

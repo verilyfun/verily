@@ -1009,6 +1009,28 @@
   "@editorDaily": {
     "description": "Recurrence: each person can do it once a day."
   },
+  "editorDayStarts": "{zone, select, UTC{A new day starts at midnight UTC.} other{A new day starts at midnight, {zone} time.}}",
+  "@editorDayStarts": {
+    "description": "Under editorDaily: when each person can do it again. The zone is an IANA name, which editorTimeZoneChange changes.",
+    "placeholders": {
+      "zone": {
+        "type": "String",
+        "example": "Africa/Lagos"
+      }
+    }
+  },
+  "editorDayStartsThere": "A new day starts at midnight in this time zone.",
+  "@editorDayStartsThere": {
+    "description": "Takes the place of editorDayStarts while the time zone's own field is open under it."
+  },
+  "editorTimeZoneChange": "Change",
+  "@editorTimeZoneChange": {
+    "description": "Button beside editorDayStarts that opens the time zone field, and closes it again."
+  },
+  "editorTimeZoneChangeSemantic": "Change the time zone",
+  "@editorTimeZoneChangeSemantic": {
+    "description": "Accessible name of editorTimeZoneChange. It starts with the same word."
+  },
   "editorTimeZoneLabel": "Time zone for daily resets",
   "@editorTimeZoneLabel": {
     "description": "Label of the time zone field."

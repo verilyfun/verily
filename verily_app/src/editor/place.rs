@@ -81,7 +81,8 @@ pub(super) struct Pin {
 	request: RwSignal<(u64, Status)>,
 	// Screen-scoped so leaving the editor also invalidates a pending request.
 	visit: RwSignal<()>,
-	/// What the creator chose to look at on the map.
+	/// What the creator chose to look at on the map. Until then it shows where
+	/// they are, also when that becomes known only later.
 	view: RwSignal<Option<Camera>>,
 	/// Whether the creator opened the two fields.
 	open: RwSignal<bool>,
@@ -1012,5 +1013,53 @@ pub(super) mod tests {
 			test_runtime::settle();
 			assert_eq!(pin.point(), Some((1.0, 2.0)));
 		});
+	}
+
+	/// Opens a new action and does `before`. Then the phone turns out to be in
+	/// `zone`. Returns how many presses on "Zoom in" it takes until a pin can be
+	/// placed, and where that is without moving the map.
+	fn zoom_in_and_place(zone: &str, before: fn(&mut Screen, &L10n)) -> (usize, Point) {
+		let l = L10n::new(&[]);
+		let mut screen = Screen::open(crate::Route::NewAction);
+		screen
+			.owner
+			.with(|| crate::street_map::Room::new("editor.pin").set((358.0, 286.0)));
+		screen.ui.pump();
+		before(&mut screen, &l);
+		let _here = crate::zone::somewhere::set_zone(zone);
+		screen.ui.pump();
+		let mut presses = 0;
+		while screen.buttons(&[l.editor_pin_map_place()]) == [0] {
+			assert_eq!(screen.shows(l.editor_pin_map_find()), 1);
+			assert!(!shows_radius(&screen), "no pin is set");
+			screen.press(l.map_zoom_in());
+			presses += 1;
+		}
+		screen.press(l.editor_pin_map_place());
+		let key = crate::editor::copy::blank_key;
+		let pin = screen.owner.with(|| Pin::new(&key()));
+		(presses, pin.point().unwrap())
+	}
+
+	#[test]
+	fn the_map_moves_to_the_creators_city_until_they_move_it_themselves() {
+		let near = |(latitude, longitude): Point, city: Point| {
+			(latitude - city.0).abs() < 1e-3 && (longitude - city.1).abs() < 1e-3
+		};
+		let (presses, pin) = zoom_in_and_place("Africa/Lagos", |_, _| {});
+		assert_eq!(presses, 4);
+		assert!(near(pin, (6.45, 3.4)), "{pin:?}");
+
+		// Zooming is already looking somewhere.
+		let (presses, pin) = zoom_in_and_place("Africa/Lagos", |screen, l| {
+			screen.press(l.map_zoom_in());
+		});
+		assert_eq!(presses, 5);
+		assert!(near(pin, (25.0, 10.0)), "{pin:?}");
+
+		// Nobody's city: the whole world, as without a zone.
+		let (presses, pin) = zoom_in_and_place("Etc/GMT+5", |_, _| {});
+		assert_eq!(presses, 6);
+		assert!(near(pin, (25.0, 10.0)), "{pin:?}");
 	}
 }

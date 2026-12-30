@@ -88,6 +88,7 @@ mod tests {
 	use crate::partner_test::button;
 	use crate::state::query_scope;
 	use crate::test_runtime::set_clock;
+	use crate::zone::somewhere::set_zone;
 	use crate::{CopyAction, EditAction, Route};
 
 	const COPY: &str = "Make a copy";
@@ -251,6 +252,31 @@ mod tests {
 		assert_eq!(save.draft, expected);
 		assert_eq!(save.new_id.expect("an id of its own").len(), 36);
 		assert_eq!(times_sent::<SaveAction>(), 1);
+	}
+
+	/// Its creator can be somewhere else by now.
+	#[test]
+	fn a_copy_of_a_daily_action_keeps_its_day_and_any_other_gets_their_own() {
+		let l10n = L10n::new(&[]);
+		let _here = set_zone("Africa/Lagos");
+		for (recurrence, zone, day) in [
+			(DraftRecurrence::Daily, "Europe/London", "Europe/London"),
+			(DraftRecurrence::Daily, "UTC", "UTC"),
+			(DraftRecurrence::Once, "UTC", "Africa/Lagos"),
+		] {
+			let mut original = published(DraftStatus::Live);
+			let terms = original.schedule.as_mut().unwrap();
+			terms.recurrence = recurrence;
+			terms.time_zone = zone.into();
+			let mut screen = copying(original);
+			let terms = save_as(&mut screen, "lake").draft.schedule.unwrap();
+			assert_eq!(
+				(terms.recurrence, terms.time_zone.as_str()),
+				(recurrence, zone)
+			);
+			screen.press(l10n.editor_daily());
+			assert_eq!(screen.shows(&l10n.editor_day_starts(day)), 1, "{zone}");
+		}
 	}
 
 	/// The dates that make a reward impossible to earn stay with the original.

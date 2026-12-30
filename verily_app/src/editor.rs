@@ -1489,6 +1489,8 @@ mod tests {
 			.unwrap();
 		ui.tap(&Finder::aria_role(Role::Button, l.editor_daily()))
 			.unwrap();
+		let change = l.editor_time_zone_change_semantic();
+		ui.tap(&Finder::aria_role(Role::Button, change)).unwrap();
 		ui.tap(&Finder::aria_role(Role::Button, l.editor_coordinates()))
 			.unwrap();
 		ui.enter_text(&input(l.editor_reward_amount_label()), "1.25")

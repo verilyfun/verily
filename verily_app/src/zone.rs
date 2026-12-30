@@ -41,6 +41,71 @@ pub(crate) fn instant(local: LocalTime) -> Option<Timestamp> {
 	current().map_or_else(|| Some(local.and_utc()), |zone| zone.instant(local))
 }
 
+/// Where the city is that the person's zone is named after, in degrees north and
+/// east. Nothing while the zone isn't known, or for one without a city.
+pub(crate) fn city() -> Option<(f64, f64)> {
+	find(current()?.name())
+}
+
+/// A line for each zone: its name, and where its city is.
+const CITIES: &str = include_str!("zone/cities.txt");
+
+fn find(zone: &str) -> Option<(f64, f64)> {
+	CITIES.lines().find_map(|line| {
+		let at = line.strip_prefix(zone)?.strip_prefix(' ')?;
+		let (north, east) = at.split_once(' ')?;
+		north.parse().ok().zip(east.parse().ok())
+	})
+}
+
+/// The names that browsers still give some zones, and what those are called
+/// today.
+#[cfg(any(
+	test,
+	all(target_arch = "wasm32", any(feature = "native", feature = "web"))
+))]
+const RENAMED: [(&str, &str); 19] = [
+	("Africa/Asmera", "Africa/Asmara"),
+	("America/Buenos_Aires", "America/Argentina/Buenos_Aires"),
+	("America/Catamarca", "America/Argentina/Catamarca"),
+	("America/Coral_Harbour", "America/Atikokan"),
+	("America/Cordoba", "America/Argentina/Cordoba"),
+	("America/Godthab", "America/Nuuk"),
+	("America/Indianapolis", "America/Indiana/Indianapolis"),
+	("America/Jujuy", "America/Argentina/Jujuy"),
+	("America/Louisville", "America/Kentucky/Louisville"),
+	("America/Mendoza", "America/Argentina/Mendoza"),
+	("Asia/Calcutta", "Asia/Kolkata"),
+	("Asia/Katmandu", "Asia/Kathmandu"),
+	("Asia/Rangoon", "Asia/Yangon"),
+	("Asia/Saigon", "Asia/Ho_Chi_Minh"),
+	("Atlantic/Faeroe", "Atlantic/Faroe"),
+	("Europe/Kiev", "Europe/Kyiv"),
+	("Pacific/Enderbury", "Pacific/Kanton"),
+	("Pacific/Ponape", "Pacific/Pohnpei"),
+	("Pacific/Truk", "Pacific/Chuuk"),
+];
+
+/// What the zone `name` is called today. People read that name, and it's stored
+/// with an action that happens daily.
+#[cfg(any(
+	test,
+	all(target_arch = "wasm32", any(feature = "native", feature = "web"))
+))]
+fn todays_name(name: String) -> String {
+	RENAMED
+		.iter()
+		.find(|(old, _)| *old == name)
+		.map_or(name, |(_, today)| (*today).to_owned())
+}
+
+/// The name of the zone that the device is in. Everything here goes by this one,
+/// so that a zone is never known, asked for or compared by an old name.
+#[cfg(all(target_arch = "wasm32", any(feature = "native", feature = "web")))]
+fn name_of(here: leptoskit_plugin_localization::Snapshot) -> Option<String> {
+	here.time_zone.map(todays_name)
+}
+
 /// Takes in where the device is now, or that it can't tell.
 #[cfg(any(
 	test,
@@ -69,9 +134,8 @@ fn is_known(name: &str) -> bool {
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 pub(crate) fn watch() {
 	fn learn() {
-		let name = leptoskit_plugin_localization::web::snapshot()
-			.ok()
-			.and_then(|here| here.time_zone);
+		let here = leptoskit_plugin_localization::web::snapshot();
+		let name = here.ok().and_then(name_of);
 		if !name.as_deref().is_some_and(is_known) {
 			know(name.and_then(|name| Zone::known(&name, crate::availability::now(), offset)));
 		}
@@ -110,7 +174,7 @@ pub(crate) fn watch() {
 		};
 		loop {
 			learn(
-				async || plugin.snapshot().await.ok()?.time_zone,
+				async || plugin.snapshot().await.ok().and_then(name_of),
 				async |name| leptoskit::rpc::client::call(crate::ops::TimeZone { name }).await,
 			)
 			.await;
@@ -277,6 +341,63 @@ mod tests {
 			let _here = set_zone(name);
 			assert_eq!(current(), None, "{name}");
 		}
+	}
+
+	/// A name that isn't known there can't be stored, and one that means another
+	/// zone would move everybody's day.
+	#[test]
+	fn an_old_name_becomes_the_one_the_zone_has_today() {
+		set_clock(1_798_000_000_000);
+		for (old, today) in RENAMED {
+			assert_eq!(todays_name(old.to_owned()), today);
+			assert_eq!(todays_name(today.to_owned()), today);
+			assert_eq!(find(old), None, "{old}");
+			assert!(find(today).is_some(), "{today}");
+			let [old, today] = [old, today].map(|name| {
+				let zone = real_zone(name);
+				["2026-01-15T12:00:00Z", "2026-07-15T12:00:00Z"]
+					.map(|at| zone.offset(at.parse().unwrap()))
+			});
+			assert_eq!(old, today);
+		}
+		assert_eq!(todays_name(LAGOS.to_owned()), LAGOS);
+	}
+
+	#[test]
+	fn every_zone_in_the_table_exists_and_has_a_city_on_the_map() {
+		let zones = CITIES.lines().filter(|line| !line.starts_with('#'));
+		let zones = zones
+			.map(|line| line.split_once(' ').expect(line).0)
+			.collect::<Vec<_>>();
+		assert_eq!(zones.len(), 418);
+		assert!(zones.is_sorted_by(|before, after| before < after));
+		for zone in zones {
+			assert!(zone.parse::<chrono_tz::Tz>().is_ok(), "{zone}");
+			let (north, east) = find(zone).expect(zone);
+			assert!(
+				north.abs() < leptoskit_skribble::maps::MAX_LATITUDE,
+				"{zone}"
+			);
+			assert!(east.abs() <= 180.0, "{zone}");
+		}
+	}
+
+	#[test]
+	fn the_city_is_the_one_of_the_zone_the_person_is_in() {
+		install();
+		assert_eq!(city(), None);
+		for (zone, at) in [
+			(LAGOS, Some((6.45, 3.4))),
+			(LONDON, Some((51.51, -0.13))),
+			("America/Argentina/Buenos_Aires", Some((-34.6, -58.45))),
+			// Neither names a city.
+			("Etc/GMT+5", None),
+			("America", None),
+		] {
+			assert_eq!(find(zone), at, "{zone}");
+		}
+		let _here = set_zone(LAGOS);
+		assert_eq!(city(), find(LAGOS));
 	}
 
 	#[test]

@@ -158,11 +158,13 @@ name. It's required even if you don't check location.
 
 For a **Be there** check, also set:
 
-- **The pin.** Zoom in on the map until you see streets, move the map until the
-  pin is on your place, and select **Place the pin here**. The pin stays in the
-  middle, so from then on moving the map moves the pin. The arrow buttons move it
-  in small steps. You can also select **Use my location** while you're standing
-  there. Or select **Coordinates** and paste them from another map app, such as
+- **The pin.** The map starts with the region around the city that your time zone
+  is named after, or with the whole world if the app can't tell. Zoom in until
+  you see streets, move the map until the pin is on your place, and select
+  **Place the pin here**. The pin stays in the middle, so from then on moving the
+  map moves the pin. The arrow buttons move it in small steps. You can also
+  select **Use my location** while you're standing there. Or select
+  **Coordinates** and paste them from another map app, such as
   `55.9441, -3.1618`, into **Latitude**. That fills in **Longitude** too.
 - **The radius**, from 10 m to 5,000 m. It's under the map once the pin is
   placed, such as **Within 100 m of the pin**. The minus and plus buttons beside
@@ -201,8 +203,11 @@ In the example:
 ## 5. Set the dates and the limit
 
 Under **When**, choose **Once** or **Every day**. **Once** gives each person
-one attempt, ever. **Every day** gives them one attempt a day, and asks for the
-time zone in which the day starts.
+one attempt, ever. **Every day** gives them one attempt a day, and says where
+it's midnight when a new day starts. That's your own time zone, or UTC if the app
+can't tell where you are. Select **Change** to type another one, such as
+`Europe/London`. Once you've saved the action, its day stays the same wherever
+you travel.
 
 - **Opens** and **Closes** start with choices to tap, such as **Straight away**
   or **In a week**. **Pick a date** asks for a day and, if it matters, a time. In
