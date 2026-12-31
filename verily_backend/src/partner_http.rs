@@ -1315,6 +1315,37 @@ mod tests {
 		}
 	}
 
+	/// The call that `docs/platform.md` gives an App's developer to try their own
+	/// check with.
+	#[test]
+	fn the_call_in_the_docs_is_signed_like_a_real_one() {
+		const SECRET: &str = "whsec_example";
+		const TIME: i64 = 1_791_820_900;
+		let docs = include_str!("../../docs/platform.md");
+		let (_, section) = docs.split_once("### Check a webhook's signature").unwrap();
+		let (words, example) = section.split_once("```http\n").unwrap();
+		assert!(words.contains(&format!("Its secret is `{SECRET}`")));
+		assert!(words.contains(&format!("has to stand at {TIME}:")));
+		let (example, _) = example.split_once("\n```").unwrap();
+		let (header, body) = example.split_once("\n\n").unwrap();
+		let event = WebhookEvent {
+			kind: "webhook.test",
+			id: None,
+			attempt: None,
+		};
+		let request = event
+			.signed_request(
+				reqwest::Client::new().post("https://example.invalid/"),
+				&WebhookKeys::single(SECRET),
+				chrono::DateTime::from_timestamp(TIME, 0).unwrap(),
+				body.as_bytes(),
+			)
+			.build()
+			.unwrap();
+		let signature = request.headers()["verily-signature"].to_str().unwrap();
+		assert_eq!(header, format!("Verily-Signature: {signature}"));
+	}
+
 	fn check_webhook_headers(
 		event: &WebhookEvent<'_>,
 		keys: &WebhookKeys,

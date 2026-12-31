@@ -792,8 +792,9 @@ These catch people out:
   or read [the numbers in Verily](#see-who-takes-it-up).
 
 You don't need a webhook for any of this, because the answer to each confirmation
-says where the attempt stands. If you add one, check the signature on every
-call. See [outbound events](platform.md#outbound-events).
+says where the attempt stands. If you add one,
+[check the signature](platform.md#check-a-webhooks-signature) on every call. See
+[outbound events](platform.md#outbound-events) for what arrives.
 
 ## Do it with an agent
 
