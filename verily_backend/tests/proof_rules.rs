@@ -144,6 +144,11 @@ async fn every_starter_survives_a_save_read_and_edit() {
 					repetitions: 10
 				}
 			);
+			// Kick-ups are counted from the ball, so it has to be in the picture.
+			assert_eq!(
+				input.proof_rules[0].instructions.contains("the ball"),
+				movement == CameraMovement::FootballKickUps
+			);
 		}
 		for _ in 0..2 {
 			let loaded = round_trip(&world, &creator, input.clone()).await;

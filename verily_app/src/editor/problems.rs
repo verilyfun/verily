@@ -299,6 +299,9 @@ pub(super) struct Problems {
 	focus: FocusRequest,
 }
 
+/// Room for two lines of text. `app.css` sets a browser's own by this name.
+const TWO_LINES: &str = "min-h-14";
+
 #[derive(Clone, Default)]
 struct Shown {
 	problems: Vec<Problem>,
@@ -473,7 +476,8 @@ impl Problems {
 	}
 
 	/// The field at `spot` with room for several lines, and for more as they are
-	/// written. Its whole frame takes the focus.
+	/// written. Its whole frame takes the focus. A proof has two of these, which
+	/// mostly say one sentence, so they start with [`TWO_LINES`].
 	pub fn text_area(
 		self,
 		spot: Spot,
@@ -482,6 +486,10 @@ impl Problems {
 	) -> Element {
 		let tapped = FocusRequest::new();
 		let focus = self.focus_at(spot).unwrap_or(tapped);
+		let height = match spot {
+			Spot::Proof(..) => TWO_LINES,
+			_ => "min-h-28",
+		};
 		self.found(
 			spot,
 			chrome::framed(
@@ -490,7 +498,7 @@ impl Problems {
 				TextArea()
 					.focus_on(focus)
 					.class(theme::INPUT)
-					.class("min-h-28 leading-[1.45]")
+					.class(format!("{height} leading-[1.45]"))
 					.class(theme::ink())
 					.value(value)
 					.on_change(move |next: &str| {
@@ -548,6 +556,7 @@ pub(super) mod tests {
 	use super::*;
 	use crate::Route;
 	use crate::editor::place::{self, Pin};
+	use crate::editor::replace::tests::TEMPLATES;
 	use crate::editor::schedule::dates::tests as dates;
 	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action, times_sent};
 	use crate::model::{
@@ -659,6 +668,44 @@ pub(super) mod tests {
 				grown.frame
 			);
 		}
+	}
+
+	/// They mostly hold one sentence, so the page stays short. More of it is never
+	/// out of sight.
+	#[test]
+	fn the_texts_of_a_proof_start_with_two_lines_and_the_description_with_more() {
+		const LINE: f32 = 16.0 * 1.45;
+		let mut screen = Screen::editing(ready());
+		for (label, start) in [
+			("What people do for it", 56.0),
+			(CHECK, 56.0),
+			("What people do", 112.0),
+		] {
+			for short in ["", "One photo."] {
+				enter(&mut screen, label, short);
+				let height = field(&screen, label).frame.height;
+				assert!((height - start).abs() < 0.5, "{label} {short:?}: {height}");
+				assert!(height >= 2.0 * LINE, "{label}");
+			}
+			let long = ["Show the river."; 9].join("\n");
+			enter(&mut screen, label, &long);
+			let grown = field(&screen, label).frame.height;
+			assert!(grown > 9.0 * LINE - 0.5, "{label}: {grown}");
+		}
+	}
+
+	/// A browser that can't let a field grow keeps the room it had.
+	#[test]
+	fn a_browser_starts_with_two_lines_only_where_a_field_grows() {
+		let ours = include_str!("../../../assets/app.css");
+		let grows = "\tfield-sizing: content;\n\tmin-height: 8rem;\n";
+		let small = format!(
+			"\n@supports (field-sizing: content) {{\n\t[data-lk-root] textarea.{TWO_LINES} \
+			 {{\n\t\tmin-height: 4.5rem;\n"
+		);
+		let (before, _) = ours.split_once(&small).expect(&small);
+		assert!(before.contains(grows));
+		assert_eq!(ours.matches(TWO_LINES).count(), 1);
 	}
 
 	/// Around it, typing would do nothing, and a screen reader wouldn't say which
@@ -1084,7 +1131,7 @@ pub(super) mod tests {
 				vec![river_template()],
 			);
 		});
-		screen.press("Or start from a template");
+		screen.press(TEMPLATES);
 		screen.press("Photograph a river");
 		enter(&mut screen, AMOUNT, "2.5");
 		screen.press(SAVE);
@@ -1577,7 +1624,7 @@ pub(super) mod tests {
 				vec![river_template()],
 			);
 		});
-		screen.press("Or start from a template");
+		screen.press(TEMPLATES);
 		screen.press("Photograph a river");
 		assert_eq!(screen.shows(READY), 1);
 		for (label, text) in [(TITLE, ""), (TITLE, "Film a river"), (PLACE, "The Thames")] {

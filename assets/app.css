@@ -72,6 +72,13 @@ main[data-lk-style] {
 	resize: vertical;
 }
 
+/* Two lines are enough to start with, but only where a field grows with its text. */
+@supports (field-sizing: content) {
+	[data-lk-root] textarea.min-h-14 {
+		min-height: 4.5rem;
+	}
+}
+
 [data-lk-root] :is(input, textarea)::placeholder {
 	color: currentColor;
 	opacity: 0.7;

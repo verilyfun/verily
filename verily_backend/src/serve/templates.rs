@@ -33,11 +33,14 @@ fn media(kind: ProofKind, title: &str, instructions: &str) -> ProofRule {
 }
 
 fn reps(movement: CameraMovement) -> ProofRule {
-	let mut rule = ProofRule::new(
-		ProofKind::Video,
-		"Record the movement",
-		"Keep your whole body in view and complete the target in one continuous take.",
-	);
+	let instructions = match movement {
+		// The ball is what gets counted.
+		CameraMovement::FootballKickUps => {
+			"Keep your whole body and the ball in view, and complete the target in one continuous take."
+		}
+		_ => "Keep your whole body in view and complete the target in one continuous take.",
+	};
+	let mut rule = ProofRule::new(ProofKind::Video, "Record the movement", instructions);
 	rule.check = ProofCheck::Repetitions {
 		movement,
 		repetitions: 10,
@@ -96,7 +99,8 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 		ActionTemplateItem {
 			id: "event-check-in".into(),
 			title: "Check in at a live venue".into(),
-			summary: "Scan the host's rotating QR code while standing inside the venue.".into(),
+			summary: "Check in at the venue and scan the code that the host shows on a screen."
+				.into(),
 			category: "venue".into(),
 			place_name: "Community Hall".into(),
 			radius_meters: 100,
@@ -125,7 +129,8 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 		ActionTemplateItem {
 			id: "spoken-pledge".into(),
 			title: "Read a live audio note".into(),
-			summary: "Record a short voice clip speaking the challenge word clearly.".into(),
+			summary: "Read the note aloud and say the word on the screen, all in one recording."
+				.into(),
 			category: "audio".into(),
 			place_name: "Anywhere".into(),
 			radius_meters: 0,
@@ -182,7 +187,7 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 		ActionTemplateItem {
 			id: "coffee-shop-stamp".into(),
 			title: "Local cafe visit".into(),
-			summary: "Visit the cafe and scan the counter code for a verified visit.".into(),
+			summary: "Visit the cafe and scan the code on the screen at the counter.".into(),
 			category: "venue".into(),
 			place_name: "Corner Roasters".into(),
 			radius_meters: 80,
@@ -193,7 +198,8 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 		ActionTemplateItem {
 			id: "app-milestone".into(),
 			title: "Complete a partner app milestone".into(),
-			summary: "Link your partner app account and verify the completed milestone.".into(),
+			summary: "Link your account and reach the milestone. The partner app confirms it."
+				.into(),
 			category: "app".into(),
 			place_name: "Online".into(),
 			radius_meters: 0,

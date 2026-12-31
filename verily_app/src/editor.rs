@@ -1040,8 +1040,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					status::part("", fixed)
 						.child(
 							View()
-								.class("pb-2")
-								.child(chrome::Label(l10n.action_proof_optional())),
+								.class("pb-3")
+								.child(chrome::Title(l10n.editor_start_heading())),
 						)
 						.child(
 							View().class(theme::ROW).children(
@@ -1143,26 +1143,29 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													move || templates.data().unwrap_or_default(),
 													|tpl: &ActionTemplateItem| tpl.id.clone(),
 													move |tpl| {
-														let (id, title) =
-															(tpl.id.clone(), tpl.title.clone());
-														let seed = chrome::seed_for(&id);
-														let button = chrome::Quiet(
-															title,
+														let id = tpl.id.clone();
+														let button = chrome::Explained(
+															tpl.title.clone(),
+															tpl.summary.clone(),
+															format!("template-{id}"),
 															move || start_from(&tpl),
-															false,
-															seed,
 														);
+														// Two in a row are as tall as each
+														// other, but not as the question
+														// under one of them.
+														let button = if replacing.is_asking() {
+															button
+														} else {
+															button.class("grow")
+														};
 														replacing
-															.with_question(
-																&id,
-																button.class("w-full"),
-															)
-															.class(
-																"grow shrink basis-56 min-w-0 max-w-full",
-															)
+															.with_question(&id, button)
+															.class("min-w-0")
 													},
 												)
-												.class("flex flex-row flex-wrap gap-3"),
+												.class(
+													"grid grid-cols-1 sm:grid-cols-2 items-stretch gap-3",
+												),
 											),
 									),
 								)

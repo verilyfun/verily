@@ -245,7 +245,7 @@ pub(super) mod tests {
 	use crate::partner_test::{ButtonState, button};
 	use crate::state::query_scope;
 
-	pub(in crate::editor) const TEMPLATES: &str = "Or start from a template";
+	pub(in crate::editor) const TEMPLATES: &str = "Start from a template";
 	pub(in crate::editor) const DESCRIBE: &str = "Describe the action";
 	pub(in crate::editor) const DRAFT: &str = "Draft it for me";
 	pub(in crate::editor) const LAKE: &str = "Film a lake";
@@ -276,15 +276,20 @@ pub(super) mod tests {
 	}
 
 	pub(in crate::editor) fn blank() -> Screen {
+		offering(vec![
+			template("lake", LAKE, ProofKind::Video),
+			template("squats", SQUATS, ProofKind::Movement),
+		])
+	}
+
+	/// A new action, with these `templates` to start from.
+	fn offering(templates: Vec<ActionTemplateItem>) -> Screen {
 		let mut screen = Screen::open(Route::NewAction);
 		screen.owner.with(|| {
 			use_query_client().set_query_data(
 				&query_scope::<ListTemplates>(),
 				ListTemplates {}.into(),
-				vec![
-					template("lake", LAKE, ProofKind::Video),
-					template("squats", SQUATS, ProofKind::Movement),
-				],
+				templates,
 			);
 		});
 		screen.ui.pump();
@@ -473,6 +478,121 @@ pub(super) mod tests {
 			choose(&mut untouched, LAKE);
 			assert_eq!(form(&screen), form(&untouched), "{what}");
 		}
+	}
+
+	/// It goes by its title alone, also for the question that it asks.
+	#[test]
+	fn a_template_says_under_its_title_what_people_would_do() {
+		let mut screen = blank();
+		screen.type_title("Film the river");
+		assert_eq!(screen.shows("Film a lake, and take your time."), 0);
+		screen.press(TEMPLATES);
+		for title in [LAKE, SQUATS] {
+			let line = format!("{title}, and take your time.");
+			let found = screen.ui.find(&button(title)).unwrap();
+			let says = found.props.aria().description.as_deref();
+			assert_eq!(says, Some(line.as_str()));
+			assert_eq!(screen.shows(&line), 1);
+		}
+
+		screen.press(LAKE);
+		assert_eq!(
+			(screen.title().as_str(), asks(&screen)),
+			("Film the river", [1, 0, 0])
+		);
+		assert_eq!(screen.shows("Film a lake, and take your time."), 1);
+		screen.press(REPLACE);
+		assert_eq!((screen.title().as_str(), asks(&screen)), (LAKE, [0; 3]));
+	}
+
+	#[test]
+	fn a_template_without_a_summary_is_only_its_title() {
+		for summary in ["", " "] {
+			let bare = ActionTemplateItem {
+				summary: summary.into(),
+				..template("lake", LAKE, ProofKind::Video)
+			};
+			let mut screen = offering(vec![bare, template("squats", SQUATS, ProofKind::Movement)]);
+			screen.press(TEMPLATES);
+			let [lake, squats] =
+				[LAKE, SQUATS].map(|title| screen.ui.find(&button(title)).unwrap());
+			assert_eq!(lake.props.aria().description, None, "{summary:?}");
+			assert!(lake.frame.height >= 44.0, "{:?}", lake.frame);
+			assert!(lake.frame.height < squats.frame.height, "{:?}", lake.frame);
+			screen.press(LAKE);
+			assert_eq!(screen.title(), LAKE);
+		}
+	}
+
+	#[test]
+	fn templates_are_one_under_another_on_a_phone_and_two_alike_in_a_row_with_more_room() {
+		let long = "Walk all the way around it, and film the water from each side. ".repeat(4);
+		let wordy = ActionTemplateItem {
+			summary: long.trim().into(),
+			..template("lake", LAKE, ProofKind::Video)
+		};
+		let mut screen = offering(vec![wordy, template("squats", SQUATS, ProofKind::Movement)]);
+		screen.press(TEMPLATES);
+		let frames = |screen: &Screen| {
+			[LAKE, SQUATS].map(|title| screen.ui.find(&button(title)).unwrap().frame)
+		};
+		for (width, in_a_row) in [
+			(320.0, false),
+			(390.0, false),
+			(700.0, true),
+			(1280.0, true),
+		] {
+			screen.ui.resize(width, 6000.0).unwrap();
+			let [lake, squats] = frames(&screen);
+			assert_eq!(lake.width.to_bits(), squats.width.to_bits(), "{width}");
+			if in_a_row {
+				assert_eq!(lake.y.to_bits(), squats.y.to_bits(), "{width}");
+				assert_eq!(lake.height.to_bits(), squats.height.to_bits(), "{width}");
+				assert!(squats.x >= lake.x + lake.width, "{width}");
+			} else {
+				assert_eq!(lake.x.to_bits(), squats.x.to_bits(), "{width}");
+				assert!(squats.y >= lake.y + lake.height, "{width}");
+			}
+			// All of a long line is on its button.
+			let line = screen.ui.find(&Finder::text(long.trim())).unwrap().frame;
+			let columns = (line.width / 8.0).floor();
+			let lines = (long.trim().len() as f32 / columns).ceil();
+			assert!(line.height >= lines * 16.0, "{width}: {line:?}");
+			assert!(
+				line.y >= lake.y && line.y + line.height <= lake.y + lake.height,
+				"{width}"
+			);
+			assert!(
+				line.x >= lake.x && line.x + line.width <= lake.x + lake.width,
+				"{width}"
+			);
+		}
+
+		// The question makes only the side it's on taller.
+		screen.type_title("Film the river");
+		screen.press(SQUATS);
+		let [lake, squats] = frames(&screen);
+		assert!(squats.height < lake.height, "{squats:?} {lake:?}");
+	}
+
+	/// The two ways to fill the form have one heading, which says that they're
+	/// extra.
+	#[test]
+	fn what_can_be_skipped_says_so_once() {
+		let mut screen = blank();
+		let heading = Finder::aria_role(Role::Heading, "Need a head start? (optional)");
+		let heading = screen.ui.find(&heading).unwrap().frame;
+		for name in [DESCRIBE, TEMPLATES] {
+			let starter = screen.ui.find(&button(name)).unwrap().frame;
+			assert!(starter.y >= heading.y + heading.height, "{name}");
+		}
+		assert_eq!(screen.shows("Optional"), 0);
+		// A stored action has something to change already.
+		screen = Screen::editing(DraftInput {
+			id: Some("river".into()),
+			..DraftInput::blank()
+		});
+		assert_eq!(screen.shows("Need a head start? (optional)"), 0);
 	}
 
 	/// A template says nothing about any of these.

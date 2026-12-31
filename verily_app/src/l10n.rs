@@ -323,10 +323,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `That proof wasn't accepted.`
 	fn action_proof_not_accepted(&self) -> &'static str;
-	/// Marks a step that is not required.
-	///
-	/// `Optional`
-	fn action_proof_optional(&self) -> &'static str;
 	/// How many repetitions a movement step needs.
 	///
 	/// `{count, plural, =1{1 rep} other{{count} reps}}`
@@ -3143,9 +3139,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Confirmed by your App`
 	fn editor_kind_app_default_title(&self) -> &'static str;
-	/// One-line explanation of the 'Confirmed by your App' proof kind.
+	/// Tells a creator who chose the 'Confirmed by your App' proof what people do for it, and what that shows.
 	///
-	/// `One of your Verily Apps tells Verily it happened. Verily doesn't check the act itself.`
+	/// `Your App confirms to Verily that people did it. Verily doesn't check the act itself.`
 	fn editor_kind_app_help(&self) -> &'static str;
 	/// Takes the place of editorKindAppDefaultInstructions once an App is chosen. Participants read it before they start.
 	///
@@ -3167,9 +3163,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Record it`
 	fn editor_kind_audio_default_title(&self) -> &'static str;
-	/// One-line explanation of the 'Record audio' proof kind.
+	/// Tells a creator who chose the 'Record audio' proof what people do for it, and what that shows.
 	///
-	/// `Recorded live in Verily.`
+	/// `People record it in Verily while it happens, and can't pick an older recording. It shows what could be heard, not what could be seen.`
 	fn editor_kind_audio_help(&self) -> &'static str;
 	/// Name of the 'Be at a place' proof kind.
 	///
@@ -3183,9 +3179,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Check in at the place`
 	fn editor_kind_location_default_title(&self) -> &'static str;
-	/// One-line explanation of the 'Be at a place' proof kind.
+	/// Tells a creator who chose the 'Be at a place' proof what people do for it, and what that shows.
 	///
-	/// `A pin and a radius. People share a fresh location from inside it.`
+	/// `People share their location while they're there. It shows that their phone was inside your radius, but phones are less exact indoors.`
 	fn editor_kind_location_help(&self) -> &'static str;
 	/// Name of the 'Move the phone' proof kind.
 	///
@@ -3199,9 +3195,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Move the phone`
 	fn editor_kind_motion_default_title(&self) -> &'static str;
-	/// One-line explanation of the 'Move the phone' proof kind.
+	/// Tells a creator who chose the 'Move the phone' proof what people do for it, and what that shows.
 	///
-	/// `Spins, flips, shakes, a gentle toss, or holding still, felt by the phone.`
+	/// `People turn the phone, shake it or hold it still, the way you ask. It shows how the phone moved, not where they were.`
 	fn editor_kind_motion_help(&self) -> &'static str;
 	/// Name of the 'Count reps' proof kind.
 	///
@@ -3215,9 +3211,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Do the reps`
 	fn editor_kind_movement_reps_default_title(&self) -> &'static str;
-	/// One-line explanation of the 'Count reps' proof kind.
+	/// Tells a creator who chose the 'Count reps' proof what people do for it, and what that shows.
 	///
-	/// `Squats, press-ups and more, counted live by the camera and checked from the video.`
+	/// `People film themselves doing the reps in one take. The phone can count along, but the recording is what gets checked.`
 	fn editor_kind_movement_reps_help(&self) -> &'static str;
 	/// Name of the 'Take a photo' proof kind.
 	///
@@ -3231,9 +3227,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Take the photo`
 	fn editor_kind_photo_default_title(&self) -> &'static str;
-	/// One-line explanation of the 'Take a photo' proof kind.
+	/// Tells a creator who chose the 'Take a photo' proof what people do for it, and what that shows.
 	///
-	/// `Taken live in Verily, never picked from the gallery.`
+	/// `People take a new photo in Verily, and can't pick one from their gallery. It shows what you asked for at that moment.`
 	fn editor_kind_photo_help(&self) -> &'static str;
 	/// Name of the 'Scan a venue code' proof kind.
 	///
@@ -3263,9 +3259,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Record it`
 	fn editor_kind_video_default_title(&self) -> &'static str;
-	/// One-line explanation of the 'Record a video' proof kind.
+	/// Tells a creator who chose the 'Record a video' proof what people do for it, and what that shows.
 	///
-	/// `Filmed live in Verily, never uploaded.`
+	/// `People film it in Verily while they do it, and can't pick an older video. It shows the action happening, not just the result.`
 	fn editor_kind_video_help(&self) -> &'static str;
 	/// Label of the latitude field.
 	///
@@ -3571,9 +3567,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Proof`
 	fn editor_proof_heading(&self) -> &'static str;
-	/// Explains the proof section.
+	/// Under the heading of the proof section. What each proof asks of people is said once it is chosen, by a text such as editorKindPhotoHelp.
 	///
-	/// `Up to five. Every proof is captured live in Verily, or confirmed by one of your Apps.`
+	/// `Choose up to five.`
 	fn editor_proof_help(&self) -> &'static str;
 	/// Label of a proof's instructions field.
 	///
@@ -3975,17 +3971,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Ask for a spoken word`
 	fn editor_spoken_challenge(&self) -> &'static str;
-	/// Explains the spoken challenge.
+	/// Right under the switch "Ask for a spoken word", on or off.
 	///
-	/// `Verily gives each person a fresh word to say while recording, so an old or generated clip can't pass.`
+	/// `Each person says a new word that Verily gives them while they record. That makes an old or generated clip hard to pass off as new.`
 	fn editor_spoken_challenge_help(&self) -> &'static str;
 	/// Button that starts an empty action.
 	///
 	/// `Start from scratch`
 	fn editor_start_blank(&self) -> &'static str;
-	/// Heading above the ways to start a new action.
+	/// Heading above the two ways to fill a new action's form, which are describing it and starting from a template. Says that they can be skipped.
 	///
-	/// `How do you want to start?`
+	/// `Need a head start? (optional)`
 	fn editor_start_heading(&self) -> &'static str;
 	/// Button that discards the unsaved draft and returns to the starting choices.
 	///
@@ -4011,9 +4007,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Templates didn't load.`
 	fn editor_templates_failed(&self) -> &'static str;
-	/// Heading above the action templates.
+	/// Button that opens and closes the action templates, beside editorPromptLabel.
 	///
-	/// `Or start from a template`
+	/// `Start from a template`
 	fn editor_templates_heading(&self) -> &'static str;
 	/// Shown while templates load.
 	///
@@ -7362,9 +7358,6 @@ impl Messages for En {
 	fn action_proof_not_accepted(&self) -> &'static str {
 		"That proof wasn't accepted."
 	}
-	fn action_proof_optional(&self) -> &'static str {
-		"Optional"
-	}
 	fn action_proof_reps(&self, count: i64) -> String {
 		if count == 1 {
 			"1 rep".to_owned()
@@ -9625,7 +9618,7 @@ impl Messages for En {
 		"Confirmed by your App"
 	}
 	fn editor_kind_app_help(&self) -> &'static str {
-		"One of your Verily Apps tells Verily it happened. Verily doesn't check the act itself."
+		"Your App confirms to Verily that people did it. Verily doesn't check the act itself."
 	}
 	fn editor_kind_app_named_instructions(&self, app_name: &str) -> String {
 		format!("Do it in {app_name}. It confirms with Verily for you.")
@@ -9643,7 +9636,7 @@ impl Messages for En {
 		"Record it"
 	}
 	fn editor_kind_audio_help(&self) -> &'static str {
-		"Recorded live in Verily."
+		"People record it in Verily while it happens, and can't pick an older recording. It shows what could be heard, not what could be seen."
 	}
 	fn editor_kind_location(&self) -> &'static str {
 		"Be at a place"
@@ -9655,7 +9648,7 @@ impl Messages for En {
 		"Check in at the place"
 	}
 	fn editor_kind_location_help(&self) -> &'static str {
-		"A pin and a radius. People share a fresh location from inside it."
+		"People share their location while they're there. It shows that their phone was inside your radius, but phones are less exact indoors."
 	}
 	fn editor_kind_motion(&self) -> &'static str {
 		"Move the phone"
@@ -9667,7 +9660,7 @@ impl Messages for En {
 		"Move the phone"
 	}
 	fn editor_kind_motion_help(&self) -> &'static str {
-		"Spins, flips, shakes, a gentle toss, or holding still, felt by the phone."
+		"People turn the phone, shake it or hold it still, the way you ask. It shows how the phone moved, not where they were."
 	}
 	fn editor_kind_movement_reps(&self) -> &'static str {
 		"Count reps"
@@ -9679,7 +9672,7 @@ impl Messages for En {
 		"Do the reps"
 	}
 	fn editor_kind_movement_reps_help(&self) -> &'static str {
-		"Squats, press-ups and more, counted live by the camera and checked from the video."
+		"People film themselves doing the reps in one take. The phone can count along, but the recording is what gets checked."
 	}
 	fn editor_kind_photo(&self) -> &'static str {
 		"Take a photo"
@@ -9691,7 +9684,7 @@ impl Messages for En {
 		"Take the photo"
 	}
 	fn editor_kind_photo_help(&self) -> &'static str {
-		"Taken live in Verily, never picked from the gallery."
+		"People take a new photo in Verily, and can't pick one from their gallery. It shows what you asked for at that moment."
 	}
 	fn editor_kind_venue_code(&self) -> &'static str {
 		"Scan a venue code"
@@ -9715,7 +9708,7 @@ impl Messages for En {
 		"Record it"
 	}
 	fn editor_kind_video_help(&self) -> &'static str {
-		"Filmed live in Verily, never uploaded."
+		"People film it in Verily while they do it, and can't pick an older video. It shows the action happening, not just the result."
 	}
 	fn editor_latitude_label(&self) -> &'static str {
 		"Latitude"
@@ -9950,7 +9943,7 @@ impl Messages for En {
 		"Proof"
 	}
 	fn editor_proof_help(&self) -> &'static str {
-		"Up to five. Every proof is captured live in Verily, or confirmed by one of your Apps."
+		"Choose up to five."
 	}
 	fn editor_proof_instructions_label(&self) -> &'static str {
 		"What people do for it"
@@ -10261,13 +10254,13 @@ impl Messages for En {
 		"Ask for a spoken word"
 	}
 	fn editor_spoken_challenge_help(&self) -> &'static str {
-		"Verily gives each person a fresh word to say while recording, so an old or generated clip can't pass."
+		"Each person says a new word that Verily gives them while they record. That makes an old or generated clip hard to pass off as new."
 	}
 	fn editor_start_blank(&self) -> &'static str {
 		"Start from scratch"
 	}
 	fn editor_start_heading(&self) -> &'static str {
-		"How do you want to start?"
+		"Need a head start? (optional)"
 	}
 	fn editor_start_over(&self) -> &'static str {
 		"Start over"
@@ -10288,7 +10281,7 @@ impl Messages for En {
 		"Templates didn't load."
 	}
 	fn editor_templates_heading(&self) -> &'static str {
-		"Or start from a template"
+		"Start from a template"
 	}
 	fn editor_templates_loading(&self) -> &'static str {
 		"Loading templates…"
