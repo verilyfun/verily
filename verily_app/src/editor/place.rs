@@ -12,7 +12,7 @@ use leptoskit::query::{now_ms, try_sleep};
 use leptoskit::reactive::Executor;
 use leptoskit_skribble::maps::Camera;
 
-use super::pin_map::pin_map;
+use super::pin_map::{can_show, pin_map};
 use super::problems::{Issue, Problem, Problems, Spot};
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
@@ -81,7 +81,8 @@ pub(super) struct Pin {
 	request: RwSignal<(u64, Status)>,
 	// Screen-scoped so leaving the editor also invalidates a pending request.
 	visit: RwSignal<()>,
-	/// What the creator chose to look at on the map.
+	/// What the creator chose to look at on the map. Until then it shows where
+	/// they are, also when that becomes known only later.
 	view: RwSignal<Option<Camera>>,
 	/// Whether the creator opened the two fields.
 	open: RwSignal<bool>,
@@ -311,8 +312,9 @@ impl Pin {
 			.then(|| self.use_my_location(&l))
 			.unzip();
 		let is_wrong = |spot| problems.at(spot).is_some();
-		// Nothing wrong is ever hidden, nor coordinates that are no pin yet.
-		let stays_open = !self.is_blank() && (fixed || self.point().is_none())
+		// Nothing wrong is ever hidden, nor coordinates that the map doesn't show.
+		let is_on_map = self.point().is_some_and(can_show);
+		let stays_open = !self.is_blank() && (fixed || !is_on_map)
 			|| is_wrong(Spot::Latitude)
 			|| is_wrong(Spot::Longitude);
 		let is_open = stays_open || self.open.get();
@@ -611,8 +613,16 @@ pub(super) mod tests {
 		}
 		assert!(!shows_radius(&screen));
 
-		// A pin that was saved needs no fields. What can't be one does, and stays
-		// open while it's put right.
+		// A pin that was saved needs no fields, unless the map ends before it. What
+		// can't be a pin does, and stays open while it's put right.
+		let mut far = Screen::editing(DraftInput {
+			latitude: Some(89.5),
+			longitude: Some(-0.12),
+			..draft()
+		});
+		assert!(is_open(&far) && shows_radius(&far));
+		enter(&mut far, latitude, "8");
+		assert!(is_open(&far) && shows_radius(&far));
 		for (saved, opens) in [(Some(51.5), false), (Some(91.0), true), (None, true)] {
 			let mut screen = Screen::editing(DraftInput {
 				latitude: saved,
@@ -1012,5 +1022,53 @@ pub(super) mod tests {
 			test_runtime::settle();
 			assert_eq!(pin.point(), Some((1.0, 2.0)));
 		});
+	}
+
+	/// Opens a new action and does `before`. Then the phone turns out to be in
+	/// `zone`. Returns how many presses on "Zoom in" it takes until a pin can be
+	/// placed, and where that is without moving the map.
+	fn zoom_in_and_place(zone: &str, before: fn(&mut Screen, &L10n)) -> (usize, Point) {
+		let l = L10n::new(&[]);
+		let mut screen = Screen::open(crate::Route::NewAction);
+		screen
+			.owner
+			.with(|| crate::street_map::Room::new("editor.pin").set((358.0, 286.0)));
+		screen.ui.pump();
+		before(&mut screen, &l);
+		let _here = crate::zone::somewhere::set_zone(zone);
+		screen.ui.pump();
+		let mut presses = 0;
+		while screen.buttons(&[l.editor_pin_map_place()]) == [0] {
+			assert_eq!(screen.shows(l.editor_pin_map_find()), 1);
+			assert!(!shows_radius(&screen), "no pin is set");
+			screen.press(l.map_zoom_in());
+			presses += 1;
+		}
+		screen.press(l.editor_pin_map_place());
+		let key = crate::editor::copy::blank_key;
+		let pin = screen.owner.with(|| Pin::new(&key()));
+		(presses, pin.point().unwrap())
+	}
+
+	#[test]
+	fn the_map_moves_to_the_creators_city_until_they_move_it_themselves() {
+		let near = |(latitude, longitude): Point, city: Point| {
+			(latitude - city.0).abs() < 1e-3 && (longitude - city.1).abs() < 1e-3
+		};
+		let (presses, pin) = zoom_in_and_place("Africa/Lagos", |_, _| {});
+		assert_eq!(presses, 4);
+		assert!(near(pin, (6.45, 3.4)), "{pin:?}");
+
+		// Zooming is already looking somewhere.
+		let (presses, pin) = zoom_in_and_place("Africa/Lagos", |screen, l| {
+			screen.press(l.map_zoom_in());
+		});
+		assert_eq!(presses, 5);
+		assert!(near(pin, (25.0, 10.0)), "{pin:?}");
+
+		// Nobody's city: the whole world, as without a zone.
+		let (presses, pin) = zoom_in_and_place("Etc/GMT+5", |_, _| {});
+		assert_eq!(presses, 6);
+		assert!(near(pin, (25.0, 10.0)), "{pin:?}");
 	}
 }

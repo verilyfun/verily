@@ -25,9 +25,9 @@ pub(super) struct Written {
 	pub proofs: Vec<ProofKind>,
 	pub rules: Vec<Form>,
 	pub motion: Option<PhoneMotion>,
-	/// The time zone of an action that happens daily. Only an AI draft fills
-	/// that in.
-	pub daily: Option<String>,
+	/// The time zone of an action that happens daily, or none when nobody chose
+	/// it. Only an AI draft fills that in.
+	pub daily: Option<Option<String>>,
 }
 
 /// What else can be typed while an AI draft is on its way. That never replaces
@@ -244,6 +244,7 @@ pub(super) mod tests {
 	use crate::ops::{DraftActionFromPrompt, ListTemplates, SaveAction};
 	use crate::partner_test::{ButtonState, button};
 	use crate::state::query_scope;
+	use crate::zone::somewhere::set_zone;
 
 	pub(in crate::editor) const TEMPLATES: &str = "Or start from a template";
 	pub(in crate::editor) const DESCRIBE: &str = "Describe the action";
@@ -482,6 +483,7 @@ pub(super) mod tests {
 		let mut screen = blank();
 		enter(&mut screen, l10n.editor_reward_amount_label(), "1.25");
 		screen.press(l10n.editor_daily());
+		screen.press(l10n.editor_time_zone_change_semantic());
 		enter(&mut screen, l10n.editor_time_zone_label(), "Europe/London");
 		choose(&mut screen, LAKE);
 		assert_eq!((screen.title().as_str(), asks(&screen)), (LAKE, [0; 3]));
@@ -500,6 +502,34 @@ pub(super) mod tests {
 		assert_eq!(asks(&screen), [0, 1, 0]);
 		screen.settle();
 		assert_eq!(drafts_sent(), 0);
+	}
+
+	/// The phone can learn where it is while the draft is on its way, and after.
+	#[test]
+	fn a_time_zone_that_becomes_known_is_nothing_the_creator_wrote() {
+		let day = |zone| L10n::new(&[]).editor_day_starts(zone);
+		let mut screen = blank();
+		describe(&mut screen);
+		for (zone, title) in [("Africa/Lagos", "Walk"), ("Asia/Tokyo", "Run")] {
+			server_answers::<DraftActionFromPrompt>(Ok(drafted(title, daily("UTC"))));
+			screen.press(DRAFT);
+			let _here = set_zone(zone);
+			screen.ui.pump();
+			screen.settle();
+			assert_eq!((screen.title().as_str(), asks(&screen)), (title, [0; 3]));
+			assert_eq!(screen.shows(&day(zone)), 1);
+		}
+		assert_eq!(screen.shows(&day("UTC")), 0);
+		screen.ui.pump();
+		assert_eq!(screen.shows(&day("UTC")), 1);
+
+		// Another zone that the idea names is one to look at, and stays.
+		let _here = set_zone("Africa/Lagos");
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Swim", daily("Europe/London"))));
+		screen.press(DRAFT);
+		screen.settle();
+		assert_eq!((screen.title().as_str(), asks(&screen)), ("Swim", [0; 3]));
+		assert_eq!(screen.shows(&day("Europe/London")), 1);
 	}
 
 	/// Drafts are limited, so none is asked for before the creator says yes.

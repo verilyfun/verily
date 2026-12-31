@@ -18,6 +18,7 @@ use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::street_map::{self, Room, Size, StreetMap};
 use crate::theme;
+use crate::zone;
 
 const KEY: &str = "editor.pin";
 /// Close enough to tell one door from the next.
@@ -31,6 +32,10 @@ const WORLD: Camera = Camera {
 	center: LatLng::new(25.0, 10.0),
 	zoom: 0.0,
 };
+/// About 1,400 km across on a small phone at the equator, and 850 km in London.
+/// The map draws no borders, so the coast and the names have to say which
+/// country it is.
+const REGION: f64 = 4.0;
 
 /// How close the map starts, with the area of proof across half of it.
 fn zoom_for(radius: i64, latitude: f64, (width, height): Size) -> f64 {
@@ -43,6 +48,12 @@ fn zoom_for(radius: i64, latitude: f64, (width, height): Size) -> f64 {
 		.clamp(0.0, CLOSEST)
 }
 
+/// The region of the creator's own city, as far as their time zone says.
+fn near_you() -> Option<Camera> {
+	let (latitude, longitude) = zone::city()?;
+	Some(Camera::new(LatLng::new(latitude, longitude), REGION))
+}
+
 /// Where the map looks. A pin is always in its middle.
 fn camera(point: Option<Point>, view: Option<Camera>, radius: i64, size: Size) -> Camera {
 	match point {
@@ -50,8 +61,15 @@ fn camera(point: Option<Point>, view: Option<Camera>, radius: i64, size: Size) -
 			LatLng::new(latitude, longitude),
 			view.map_or_else(|| zoom_for(radius, latitude, size), |view| view.zoom),
 		),
-		None => view.unwrap_or(WORLD),
+		None => view.or_else(near_you).unwrap_or(WORLD),
 	}
+}
+
+/// Whether the map can show a pin there. It ends before the poles, and a pin
+/// beyond keeps what was typed. One moved to the very edge was rounded to six
+/// decimals, maybe upwards.
+pub(super) fn can_show((latitude, _): Point) -> bool {
+	latitude.abs() <= MAX_LATITUDE + 1e-6
 }
 
 /// `checked` is whether proof has to come from the place, within `radius`.
@@ -68,9 +86,7 @@ pub(super) fn pin_map(
 	let l = use_l10n();
 	let room = Room::new(KEY);
 	let size = room.size().unwrap_or(SMALLEST);
-	// The map ends before the poles. A pin there keeps what was typed. One moved
-	// to the very edge was rounded to six decimals, maybe upwards.
-	let point = point.filter(|(latitude, _)| latitude.abs() <= MAX_LATITUDE + 1e-6);
+	let point = point.filter(|&point| can_show(point));
 	let camera = camera(point, view.get(), radius, size);
 	let reach = radius as f64 / street_map::metres(camera);
 	// A circle far larger than the map is only its hatching.
@@ -182,6 +198,8 @@ pub(super) fn pin_map(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::test_runtime::install;
+	use crate::zone::somewhere::set_zone;
 
 	#[test]
 	fn the_area_of_proof_takes_half_the_map_until_it_is_as_close_as_it_goes() {
@@ -205,6 +223,32 @@ mod tests {
 		assert!((london.center.lng + 0.12).abs() < 1e-9);
 		assert_eq!(london.zoom, 15.0);
 		assert_eq!(camera(None, Some(elsewhere), 100, SMALLEST), elsewhere);
+		assert_eq!(camera(None, None, 100, SMALLEST), WORLD);
+	}
+
+	#[test]
+	fn without_a_pin_the_map_starts_in_the_region_of_the_creators_city() {
+		install();
+		let elsewhere = Camera::new(LatLng::new(40.7, -74.0), 15.0);
+		let _here = set_zone("Africa/Lagos");
+		let start = camera(None, None, 100, SMALLEST);
+		assert!((start.center.lat - 6.45).abs() < 1e-9, "{start:?}");
+		assert!((start.center.lng - 3.4).abs() < 1e-9, "{start:?}");
+		assert_eq!(start.zoom, REGION);
+		// Abuja is on the smallest map too, and none of it is close enough to
+		// place a pin.
+		let (x, y) = start.project(LatLng::new(9.06, 7.49), SMALLEST.0, SMALLEST.1);
+		assert!((0.0..SMALLEST.0).contains(&x) && (0.0..SMALLEST.1).contains(&y));
+		assert!(start.zoom < STREETS);
+
+		// Both the creator's own choice and a pin come first.
+		assert_eq!(camera(None, Some(elsewhere), 100, SMALLEST), elsewhere);
+		let london = Some((51.5, -0.12));
+		let pinned = camera(london, None, 100, SMALLEST);
+		assert!((pinned.center.lat - 51.5).abs() < 1e-9);
+
+		// A zone without a city says nothing about where somebody is.
+		let _here = set_zone("Etc/GMT+5");
 		assert_eq!(camera(None, None, 100, SMALLEST), WORLD);
 	}
 }
