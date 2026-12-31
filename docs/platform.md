@@ -578,9 +578,9 @@ heart of the product and the reason Apps send people here.
 | Move the phone        | Spins, shakes, a steady hand                             | Sensor trace recomputed on the server                 |
 | Describe it on camera | Video or photo with free-form instructions               | AI verifier or council, people for the hard cases     |
 
-Every media proof can add the **spoken challenge**: a word from Verily's own
-list that the person says while recording, so a pre-recorded or generated clip
-is hard to pass off as new.
+Every video or audio proof can add the **spoken challenge**: a word from
+Verily's own list that the person says while recording, so a pre-recorded or
+generated clip is hard to pass off as new.
 
 ## Local verification with MediaPipe
 

@@ -129,8 +129,9 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 		ActionTemplateItem {
 			id: "spoken-pledge".into(),
 			title: "Read a live audio note".into(),
-			summary: "Read this note aloud: “I will pick up one piece of litter today.” Then say the word on the screen, all in one recording."
-				.into(),
+			summary:
+				"Read a short note aloud and say the word on the screen, all in one recording."
+					.into(),
 			category: "audio".into(),
 			place_name: "Anywhere".into(),
 			radius_meters: 0,
@@ -138,7 +139,7 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			proof_rules: vec![media(
 				ProofKind::Audio,
 				"Read the note",
-				"Read the note aloud and say the word on screen clearly.",
+				"Say “I will pick up one piece of litter today.” and then the word on the screen, clearly and in one recording.",
 			)],
 			motion: None,
 		},

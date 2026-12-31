@@ -150,6 +150,14 @@ async fn every_starter_survives_a_save_read_and_edit() {
 				movement == CameraMovement::FootballKickUps
 			);
 		}
+		// Whoever checks the recording has to know which sentence it should be.
+		if starter.id == "spoken-pledge" {
+			let ProofCheck::Media { prompt, .. } = &input.proof_rules[0].check else {
+				panic!("somebody checks the note");
+			};
+			assert!(prompt.contains("“I will pick up one piece of litter today.”"));
+			assert_eq!(*prompt, input.proof_rules[0].instructions);
+		}
 		for _ in 0..2 {
 			let loaded = round_trip(&world, &creator, input.clone()).await;
 			assert_eq!(loaded.proofs, input.proofs, "{}", starter.id);
