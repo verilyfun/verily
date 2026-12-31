@@ -352,7 +352,7 @@ where
 		// Every App that confirms people sends these, and only some have a webhook.
 		// A test already says its result beside its button.
 		.child(confirmations(app.id.clone()))
-		.child(deliveries(app.id.clone()))
+		.child(deliveries(app))
 }
 
 /// Reads the creator's Apps again, which is what the answer waits for. Whether
@@ -672,11 +672,7 @@ fn webhook(
 	let testable = app
 		.webhook_url
 		.as_ref()
-		.filter(|_| {
-			secret_state(app).map_or(app.webhook_signed, |state| {
-				state == SigningSecretState::Signs
-			})
-		})
+		.filter(|_| can_sign(app))
 		.map(|saved| {
 			let client = use_query_client();
 			let (test, calls) = (
@@ -745,6 +741,13 @@ fn secret_state(app: &VerilyAppRow) -> Option<SigningSecretState> {
 			0 => SigningSecretState::NotIssued,
 			_ => SigningSecretState::Unavailable,
 		})
+	})
+}
+
+/// Whether Verily can sign what it sends to the App.
+fn can_sign(app: &VerilyAppRow) -> bool {
+	secret_state(app).map_or(app.webhook_signed, |state| {
+		state == SigningSecretState::Signs
 	})
 }
 
@@ -1164,16 +1167,25 @@ fn confirmations(app_id: String) -> Element {
 	.show(rows, |row| row.id.clone(), ConfirmationCard)
 }
 
-fn deliveries(app_id: String) -> Element {
+fn deliveries(app: &VerilyAppRow) -> Element {
 	let l10n = use_l10n();
 	// What they send makes Verily call their server, too.
-	let rows = use_fresh_query(ListAppDeliveries { app_id });
+	let rows = use_fresh_query(ListAppDeliveries {
+		app_id: app.id.clone(),
+	});
+	let empty = if !app.active || app.stopped {
+		l10n.apps_deliveries_empty()
+	} else if app.webhook_url.is_some() && can_sign(app) {
+		l10n.apps_deliveries_empty_test()
+	} else {
+		l10n.apps_deliveries_empty_setup()
+	};
 	Log {
 		heading: l10n.apps_deliveries_heading(),
 		about: &[l10n.apps_deliveries_body()],
 		loading: l10n.apps_deliveries_loading(),
 		failed: l10n.apps_deliveries_failed(),
-		empty: l10n.apps_deliveries_empty().to_owned(),
+		empty: empty.to_owned(),
 		seed: 775,
 	}
 	.show(rows, |row| row.id.clone(), DeliveryCard)
@@ -3965,6 +3977,47 @@ mod tests {
 				..app(true)
 			});
 			assert_eq!(page.state(SEND).len(), offered, "{state:?} {signed}");
+		}
+	}
+
+	/// Nobody looks for a mistake in an App that is all set.
+	#[test]
+	fn an_app_without_calls_says_what_comes_next() {
+		const URL: Option<&str> = Some("https://hiker.example/verily");
+		const TEST: &str = "No calls yet. To see one here, select “Send a test” under Webhook.";
+		const SETUP: &str = "No calls yet. Verily needs a webhook address and a signing secret to call your server.";
+		const NONE: &str = "Verily hasn't called your server.";
+		for (url, signed, active, stopped, says) in [
+			(URL, true, true, false, TEST),
+			(None, true, true, false, SETUP),
+			(URL, false, true, false, SETUP),
+			(None, false, true, false, SETUP),
+			// Nothing on this page can make Verily call these.
+			(URL, true, true, true, NONE),
+			(None, false, true, true, NONE),
+			(URL, true, false, false, NONE),
+			(None, false, false, false, NONE),
+		] {
+			let mut page = page_of(VerilyAppRow {
+				webhook_url: url.map(Into::into),
+				webhook_signed: signed,
+				stopped,
+				..app(active)
+			});
+			let calls = ListAppDeliveries {
+				app_id: "first".into(),
+			};
+			let scope = query_scope::<ListAppDeliveries>();
+			page.client.set_query_data(&scope, calls.into(), Vec::new());
+			page.ui.pump();
+			for text in [TEST, SETUP, NONE] {
+				let shown = usize::from(text == says);
+				assert_eq!(
+					page.shows(text),
+					shown,
+					"{url:?} {signed} {active} {stopped}: {text}"
+				);
+			}
 		}
 	}
 
