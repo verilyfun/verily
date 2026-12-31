@@ -43,13 +43,25 @@ enum Answer {
 	Failed(&'static str),
 }
 
-/// What to change about the name, for its field to say. A screen reader says an
-/// `alert` at once, because nothing takes the focus there.
-fn wrong_name(why: &str, alert: bool) -> chrome::FieldError {
-	chrome::FieldError {
-		id: "public-name-problem".into(),
-		text: why.into(),
-		alert,
+/// What to change about a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Wrong {
+	/// As it stands in the field. Until they type, that shows the name they have,
+	/// and another device can change it.
+	name: String,
+	why: &'static str,
+	/// Whether a screen reader says it at once, because nothing takes the focus to
+	/// the field.
+	alert: bool,
+}
+
+impl Wrong {
+	fn at_field(self) -> chrome::FieldError {
+		chrome::FieldError {
+			id: "public-name-problem".into(),
+			text: self.why.into(),
+			alert: self.alert,
+		}
 	}
 }
 
@@ -65,7 +77,7 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 	let typed = remember("settings.name", || None::<String>);
 	let answer = remember("settings.name_answer", || None::<Answer>);
 	// It stays until the name changes or is saved, whatever else fails.
-	let wrong = remember("settings.name_wrong", || None::<chrome::FieldError>);
+	let wrong = remember("settings.name_wrong", || None::<Wrong>);
 	// An answer belongs to the visit that got it.
 	remember_keyed("settings.name", || {
 		answer.set(None);
@@ -110,7 +122,8 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 				answer.set(None);
 				let name = written();
 				if let Some(why) = problem(&name, l10n) {
-					wrong.set(Some(wrong_name(why, false)));
+					let alert = false;
+					wrong.set(Some(Wrong { name, why, alert }));
 					field.request();
 					return;
 				}
@@ -124,9 +137,12 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 		Answer::Failed(why) => chrome::Body(why).role(Role::Alert),
 		Answer::Saved => chrome::Body(l10n.settings_name_saved()).role(Role::Status),
 	});
-	// It's what somebody sends again now. If it's still wrong, a screen reader says
+	// While it's sent again, nobody knows. If it's still wrong, a screen reader says
 	// so again once it's back.
-	let shown_wrong = wrong.get().filter(|_| !save.is_pending());
+	let shown_wrong = wrong
+		.get()
+		.filter(|wrong| wrong.name == shown && !save.is_pending())
+		.map(Wrong::at_field);
 	View()
 		.class(theme::STACK)
 		// Sets an answer apart from the sentence about signing out.
@@ -160,7 +176,7 @@ fn saving(
 	scope: MutationScope<SetCreatorName, CreatorName, FnError>,
 	typed: RwSignal<Option<String>>,
 	answer: RwSignal<Option<Answer>>,
-	wrong: RwSignal<Option<chrome::FieldError>>,
+	wrong: RwSignal<Option<Wrong>>,
 	l10n: L10n,
 ) -> MutationScope<SetCreatorName, CreatorName, FnError> {
 	// Someone can type on while it's being saved, and would take an answer about
@@ -193,7 +209,11 @@ fn saving(
 			if still_there(sent.clone()) {
 				match refusal(&args.error, l10n) {
 					// They may be somewhere else by now, so the focus stays there.
-					Ok(why) => wrong.set(Some(wrong_name(why, true))),
+					Ok(why) => wrong.set(Some(Wrong {
+						name: sent.clone(),
+						why,
+						alert: true,
+					})),
 					Err(why) => answer.set(Some(Answer::Failed(why))),
 				}
 			}
@@ -454,6 +474,52 @@ mod tests {
 		ui.pump();
 		assert_eq!(wrong(&ui, NAME), None);
 		assert!(says(&ui, Role::Status, SAVED));
+	}
+
+	/// The field shows the name they have until they type, and they can choose
+	/// another one on another device.
+	#[test]
+	fn a_name_from_another_device_is_not_called_wrong_for_the_one_before() {
+		let old = "Verily fan";
+		for (before, answers, why) in [
+			(
+				"Verily member",
+				vec![],
+				"Type the name you want people to see.",
+			),
+			(
+				old,
+				vec![Err(FnError::Invalid("nameReserved".into()))],
+				RESERVED,
+			),
+		] {
+			let client = Arc::new(Mutex::new(None));
+			let (seen, answers) = (client.clone(), Mutex::new(answers.into_iter()));
+			let scope = MutationScope::new(move |_: SetCreatorName| {
+				std::future::ready(answers.lock().unwrap().next().expect("an answer"))
+			});
+			let read = |client: &QueryClient, name| {
+				let own = query_scope::<GetCreatorName>();
+				client.set_query_data(&own, GetCreatorName {}.into(), named(name));
+			};
+			let mut ui = tester(move || {
+				seen.lock().unwrap().get_or_insert_with(|| {
+					let client = use_query_client();
+					read(&client, before);
+					client
+				});
+				form(scope.clone())
+			});
+			ui.tap(&button(SAVE)).unwrap();
+			settle();
+			ui.pump();
+			assert_eq!(wrong(&ui, NAME).as_deref(), Some(why), "{before}");
+			read(client.lock().unwrap().as_ref().unwrap(), "Ada");
+			ui.pump();
+			assert_eq!(value(&ui), "Ada", "{before}");
+			assert_eq!(wrong(&ui, NAME), None, "{before}");
+			assert!(!ui.tree().contains(why), "{before}");
+		}
 	}
 
 	#[test]

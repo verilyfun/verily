@@ -838,6 +838,8 @@ mod tests {
 	const NAMELESS: &str = "Name your app.";
 	const TOO_LONG: &str = "Keep the name to 80 characters or fewer.";
 	const TAKEN: &str = "You already have an App with this name.";
+	const UNSAFE: &str =
+		"Part of that name can't be shown. Type it yourself instead of pasting it.";
 	const BAD_WEBHOOK: &str = "Use an https address on a public website: the standard port, no password, and no #fragment. Local, private, and internal addresses can't receive webhooks.";
 	const FAILED: &str =
 		"We couldn't register your app. Check its name and your connection, then try again.";
@@ -914,12 +916,7 @@ mod tests {
 			("duplicateAppName", NAME, WEBHOOK, TAKEN),
 			("nameRequired", NAME, WEBHOOK, NAMELESS),
 			("nameTooLong", NAME, WEBHOOK, TOO_LONG),
-			(
-				"nameUnsafe",
-				NAME,
-				WEBHOOK,
-				"Part of that name can't be shown. Type it yourself instead of pasting it.",
-			),
+			("nameUnsafe", NAME, WEBHOOK, UNSAFE),
 			("invalidWebhookUrl", WEBHOOK, NAME, BAD_WEBHOOK),
 			(
 				"webhookUrlTooLong",
@@ -964,20 +961,20 @@ mod tests {
 		assert_eq!(wrong(&ui, WEBHOOK).as_deref(), Some(BAD_WEBHOOK));
 	}
 
-	/// The server looks at the name first, so its answer says nothing about the
-	/// address that it refused before.
+	/// The server looks at the characters of the name first, so its answer says
+	/// nothing about the address that it refused before.
 	#[test]
 	fn a_refusal_leaves_what_is_wrong_with_the_other_field() {
 		let (mut ui, sent) = refusing_in_turn(vec![
 			FnError::Invalid("invalidWebhookUrl".into()),
-			FnError::Server("duplicateAppName".into()),
+			FnError::Invalid("nameUnsafe".into()),
 			FnError::Network("offline".into()),
 		]);
 		write(&mut ui, NAME, "Hiker");
 		write(&mut ui, WEBHOOK, "http://hiker.example/hook");
 		press_register(&mut ui);
 		assert_eq!(wrong(&ui, NAME), None);
-		write(&mut ui, NAME, "Walker");
+		write(&mut ui, NAME, "Walker\u{202e}");
 		for failed in [false, true] {
 			ui.tap(&button(REGISTER)).unwrap();
 			ui.pump();
@@ -985,13 +982,13 @@ mod tests {
 			assert_eq!((wrong(&ui, NAME), wrong(&ui, WEBHOOK)), (None, None));
 			test_runtime::settle();
 			ui.pump();
-			assert_eq!(wrong(&ui, NAME).as_deref(), Some(TAKEN), "{failed}");
+			assert_eq!(wrong(&ui, NAME).as_deref(), Some(UNSAFE), "{failed}");
 			assert_eq!(wrong(&ui, WEBHOOK).as_deref(), Some(BAD_WEBHOOK));
 			assert_eq!(alerts(&ui, FAILED), failed);
 		}
 		assert_eq!(sent.load(Ordering::SeqCst), 3);
 		write(&mut ui, WEBHOOK, "https://hiker.example/hook");
-		assert_eq!(wrong(&ui, NAME).as_deref(), Some(TAKEN));
+		assert_eq!(wrong(&ui, NAME).as_deref(), Some(UNSAFE));
 		assert_eq!(wrong(&ui, WEBHOOK), None);
 	}
 
