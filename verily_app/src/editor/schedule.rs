@@ -70,6 +70,19 @@ pub(super) struct Typed {
 	dates: [dates::Entry; 3],
 }
 
+impl Typed {
+	/// Whether the fields that a refusal at `spot` is about still say the same in
+	/// `now`. Each date is held against the others, in the time zone.
+	pub fn is_same_at(&self, spot: Spot, now: &Self) -> bool {
+		let same_zone = self.recurrence == now.recurrence && self.zone == now.zone;
+		match spot {
+			Spot::TimeZone => same_zone,
+			Spot::Opens | Spot::Closes | Spot::Ends => same_zone && self.dates == now.dates,
+			_ => self.texts == now.texts,
+		}
+	}
+}
+
 impl Schedule {
 	pub fn new(key: &str) -> Self {
 		let defaults = DraftSchedule::default();

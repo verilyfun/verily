@@ -193,6 +193,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// that's on its way takes it, or the read after a failure, which can say that it
 	// went through after all. Once anything else is typed, the focus is there.
 	let at_button = remember(&format!("{key}.at_button"), || None);
+	// What was typed when the form was last sent.
+	let sent_form = remember(&format!("{key}.sent_form"), || None);
 	// How far a press on Preview is, while its save is on its way.
 	let previewing = remember(&format!("{key}.previewing"), || None);
 	let saved_form = status::Saved::new(&key);
@@ -701,8 +703,20 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		let found = problems::refused(code, sent);
 		// A form that can't change has no field to fix.
 		if can_change() && !found.is_empty() {
-			notice.set(String::new());
-			problems.refuse(found);
+			// What was refused can be gone from the form by now. What's there instead
+			// isn't known to be wrong, only not saved.
+			let now = typed();
+			let is_there = |problem: &Problem| {
+				let then = sent_form.get();
+				then.is_none_or(|then| replace::is_same_at(problem.spot, &then, &now))
+			};
+			let left: Vec<_> = found.into_iter().filter(is_there).collect();
+			notice.set(if left.is_empty() {
+				l10n.error_action_invalid().to_owned()
+			} else {
+				String::new()
+			});
+			problems.refuse(left);
 			return;
 		}
 		// A funded draft can't change any more, so the way out is on other pages.
@@ -949,6 +963,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				} else if !publishing()
 					&& let Some((action_id, revision)) = saved_id.get().zip(revision.get())
 				{
+					sent_form.set(Some(typed()));
 					publish.mutate(PublishAction {
 						action_id,
 						revision,
@@ -978,7 +993,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					if let Some(terms) = &draft.schedule {
 						schedule.send(terms);
 					}
-					previewing.set(then_preview.then(|| Preview::Opens(typed())));
+					let form = typed();
+					sent_form.set(Some(form.clone()));
+					previewing.set(then_preview.then_some(Preview::Opens(form)));
 					save.mutate(SaveAction {
 						draft,
 						new_id: new_id.and_then(|id| id.get()),

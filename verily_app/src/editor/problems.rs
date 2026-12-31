@@ -557,6 +557,7 @@ pub(super) mod tests {
 
 	use leptoskit::native::{Invalid, NativeKind, Role};
 	use leptoskit::query::use_query_client;
+	use leptoskit::rpc::FnError;
 	use leptoskit_testing::{Finder, Widget};
 
 	use super::*;
@@ -564,14 +565,16 @@ pub(super) mod tests {
 	use crate::editor::place::{self, Pin};
 	use crate::editor::replace::tests::TEMPLATES;
 	use crate::editor::schedule::dates::tests as dates;
-	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action, times_sent};
+	use crate::editor::status::tests::{
+		LOAD, PUBLISH, SAVE, Screen, action, server_answers_late, times_sent,
+	};
 	use crate::model::{
 		ActionTemplateItem, DraftInput, DraftRecurrence, DraftStatus, VerilyAppRow,
 	};
 	use crate::ops::{GetDraft, ListMyApps, ListTemplates, PublishAction, SaveAction};
 	use crate::partner_test::{button, tester};
 	use crate::state::query_scope;
-	use crate::test_runtime::set_clock;
+	use crate::test_runtime::{advance, set_clock};
 
 	const TITLE: &str = "Title";
 	const PLACE: &str = "Where the action happens";
@@ -1259,6 +1262,65 @@ pub(super) mod tests {
 				enter(&mut screen, label, "2031-01-01");
 			}
 			assert_eq!(summary(&screen), None, "{code}");
+		}
+	}
+
+	/// Somebody can put it right before they hear that it was wrong. What's there
+	/// then was never refused.
+	#[test]
+	fn a_refusal_is_not_about_what_was_typed_since() {
+		const ZONE: &str = "Time zone for daily resets";
+		const CAPACITY: &str = "Most completions (optional)";
+		const AGAIN: &str =
+			"Part of this action can't be saved yet. Check each step and try again.";
+		let l10n = L10n::new(&[]);
+		let proof = l10n.editor_proof_title_label();
+		for (code, at, about) in [
+			("invalidTimeZone", ZONE, &[(ZONE, "Europe/London")][..]),
+			(
+				"invalidCapacity",
+				CAPACITY,
+				&[(CAPACITY, "20"), (PAYOUTS, "20")],
+			),
+			("rewardsUnavailable", AMOUNT, &[(AMOUNT, "3")]),
+			(
+				"rewardEndsBeforeOpening",
+				ENDS,
+				&[
+					(ENDS, "2027-02-01"),
+					(OPENS, "2027-01-02"),
+					(ZONE, "Europe/London"),
+				],
+			),
+			("invalidProofRule", proof, &[(proof, "The far bank")]),
+		] {
+			let other = (TITLE, "Film the river");
+			for (index, (label, text)) in about.iter().copied().chain([other]).enumerate() {
+				set_clock(dates::at("2026-12-26T21:00:00+00:00").timestamp_millis());
+				let mut screen = Screen::editing(DraftInput {
+					reward_amount: "2.5".into(),
+					schedule: Some(DraftSchedule {
+						recurrence: crate::model::DraftRecurrence::Daily,
+						expires_at: Some("2027-01-26T00:00:00Z".into()),
+						..DraftSchedule::default()
+					}),
+					..ready()
+				});
+				screen.press("Change the time zone");
+				server_answers_late::<SaveAction>(Err(FnError::Invalid(code.into())));
+				screen.press(SAVE);
+				screen.settle();
+				enter(&mut screen, label, text);
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				let case = format!("{code}: {label}");
+				let is_other = index == about.len();
+				assert_eq!(summary(&screen).is_some(), is_other, "{case}");
+				assert_eq!(screen.shows(AGAIN), usize::from(!is_other), "{case}");
+				if at != proof {
+					assert_eq!(wrong(&screen, at).is_some(), is_other, "{case}");
+				}
+			}
 		}
 	}
 
