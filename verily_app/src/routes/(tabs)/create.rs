@@ -23,6 +23,7 @@ use crate::availability;
 use crate::chrome;
 use crate::editor::make_copy;
 use crate::editor::post_action;
+use crate::editor::preview;
 use crate::editor::refresh;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -296,6 +297,8 @@ fn draft_card(
 	let pause_id = row.id.clone();
 	let offer = offered(&row);
 	let copy = needs_copy(&row).then(|| make_copy(navigation.clone(), row.id.clone()));
+	// The same button as in the form.
+	let draft_page = is_draft(&row).then(|| preview(navigation.clone(), row.id.clone()));
 	let details = if is_draft(&row) {
 		l10n.hub_edit()
 	} else {
@@ -421,8 +424,11 @@ fn draft_card(
 							.seed(seed + 3)
 							.build()
 					}))
-					.child(
-						chrome::Quiet::builder()
+					.child(match draft_page {
+						Some(preview) => {
+							chrome::Quiet(l10n.editor_preview(), preview, false, seed + 5)
+						}
+						None => chrome::Quiet::builder()
 							.label(l10n.hub_view())
 							.on_press(move || {
 								view.navigate(Action {
@@ -431,7 +437,7 @@ fn draft_card(
 							})
 							.seed(seed + 5)
 							.build(),
-					),
+					}),
 			)
 			.with(refused),
 	)
@@ -1061,9 +1067,24 @@ mod tests {
 
 	#[test]
 	fn each_action_opens_its_own_page() {
-		for counts in [None, Some(uptake(0, 0))] {
-			let (mut ui, navigation) = screen(vec![row("bridge", counts)]);
-			let view = Finder::aria_role(AriaRole::Button, "View action");
+		let draft = row("bridge", None);
+		let held = Some(ActionAvailability::Held);
+		for (row, name, other) in [
+			(draft.clone(), "Preview", "View action"),
+			// Its creator can still change it while it's under review.
+			(
+				DraftRow {
+					availability: held,
+					..draft
+				},
+				"Preview",
+				"View action",
+			),
+			(row("bridge", Some(uptake(0, 0))), "View action", "Preview"),
+		] {
+			let (mut ui, navigation) = screen(vec![row]);
+			assert!(ui.find_all(&button(other)).is_empty(), "{other}");
+			let view = button(name);
 			let frame = ui.find(&view).unwrap().frame;
 			assert!(frame.height >= 44.0 && frame.x + frame.width <= 304.0);
 			ui.tap(&view).unwrap();

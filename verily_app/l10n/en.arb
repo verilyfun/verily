@@ -1382,7 +1382,7 @@
   },
   "editorPreview": "Preview",
   "@editorPreview": {
-    "description": "Button that saves the draft and opens it as participants see it."
+    "description": "Button on a draft that opens its page as people will see it once it's live, in the form and under Create. In the form it saves the draft first when something isn't saved yet."
   },
   "editorPublish": "Publish",
   "@editorPublish": {
@@ -1728,7 +1728,7 @@
   },
   "hubView": "View action",
   "@hubView": {
-    "description": "Button that opens the action's own page, where its creator also sees how it's going."
+    "description": "Button that opens a published action's own page, where its creator also sees how it's going. A draft has editorPreview instead."
   },
   "hubReward": "Your reward",
   "@hubReward": {
@@ -3149,9 +3149,9 @@
   "@actionCreatorTitle": {
     "description": "Title of the creator's panel on their own action."
   },
-  "actionCreatorDraft": "It's a draft, so nobody can see it yet.",
+  "actionCreatorDraft": "This is what people will see once it's live. For now, only you can see it.",
   "@actionCreatorDraft": {
-    "description": "Creator panel: draft status."
+    "description": "Creator panel on a draft, which the button editorPreview opens."
   },
   "actionCreatorLive": "It's live. This is what people see.",
   "@actionCreatorLive": {

@@ -524,9 +524,7 @@ fn CreatorPanel(
 					.child(
 						chrome::Quiet::builder()
 							.label(details)
-							.on_press(move || {
-								navigation.navigate(EditAction { action: id.clone() })
-							})
+							.on_press(move || to_form(&navigation, id.clone()))
 							.seed(seed + 1)
 							.build(),
 					),
@@ -538,6 +536,18 @@ fn CreatorPanel(
 			),
 	)
 	.class("max-sm:p-3")
+}
+
+/// Opens the form of `action`. When the page was opened from there, this goes back
+/// to it and puts no second one on top. A browser doesn't tell where back leads, so
+/// there it's always a new one.
+fn to_form(navigation: &Navigation, action: String) {
+	let form = crate::Route::from(EditAction { action });
+	if navigation.previous().as_ref() == Some(&form) {
+		navigation.back();
+	} else {
+		navigation.navigate(form);
+	}
 }
 
 /// Where anyone can open this action. A phone build without a server has no
@@ -1525,7 +1535,7 @@ mod tests {
 		for (availability, status, opens) in [
 			(
 				ActionAvailability::Draft,
-				"It's a draft, so nobody can see it yet.",
+				"This is what people will see once it's live. For now, only you can see it.",
 				"Edit",
 			),
 			(
@@ -1554,6 +1564,34 @@ mod tests {
 		let (ui, _) = screen(action());
 		assert!(!ui.tree().contains("This is your action"));
 		assert_eq!(edits_or_details(&ui), [0, 0]);
+	}
+
+	/// Whoever came from the form is back in it, and whoever came from somewhere else
+	/// can go back there from the form.
+	#[test]
+	fn edit_leads_back_to_the_form_that_led_here() {
+		let form = |action: &str| EditAction {
+			action: action.into(),
+		};
+		let page = Action {
+			action: "river".into(),
+		};
+		for (from, before) in [
+			(form("river").into(), crate::Route::Create),
+			(form("bridge").into(), page.clone().into()),
+			(crate::Route::NewAction, page.clone().into()),
+		] {
+			let navigation = Navigation::new(crate::Route::Create);
+			navigation.navigate(from);
+			navigation.navigate(page.clone());
+			let (mut ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+				answer(creators(ActionAvailability::Draft, None));
+			});
+			ui.tap(&button("Edit")).unwrap();
+			assert_eq!(navigation.current(), form("river").into());
+			assert!(navigation.back());
+			assert_eq!(navigation.current(), before);
+		}
 	}
 
 	/// How often the page has "Edit" and "Details".

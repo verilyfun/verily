@@ -76,7 +76,8 @@ mod tests {
 	use crate::editor::problems::tests::{NO_TIME, ready, river_club};
 	use crate::editor::schedule::dates::tests::{NOW, at, enter as enter_date};
 	use crate::editor::status::tests::{
-		CHANGED, LOAD, NEWER, PUBLISH, SAVE, Screen, VIEW, action, sent, server_answers, times_sent,
+		CHANGED, LOAD, NEWER, PREVIEW, PUBLISH, SAVE, Screen, VIEW, action, sent, server_answers,
+		times_sent,
 	};
 	use crate::l10n::L10n;
 	use crate::model::{
@@ -89,7 +90,7 @@ mod tests {
 	use crate::state::query_scope;
 	use crate::test_runtime::set_clock;
 	use crate::zone::somewhere::set_zone;
-	use crate::{CopyAction, EditAction, Route};
+	use crate::{Action, CopyAction, EditAction, Route};
 
 	const COPY: &str = "Make a copy";
 	const LOADING: &str = "Opening your action…";
@@ -668,6 +669,26 @@ mod tests {
 		assert_eq!(screen.shows(OF_THE_RIVER), 1);
 		let next = save_as(&mut screen, "pond");
 		assert_eq!((next.draft.id, next.draft.revision), (None, None));
+	}
+
+	/// Its page is the copy's own, and not the one of what it was copied from.
+	#[test]
+	fn a_copy_is_saved_as_its_own_draft_before_its_page_shows() {
+		let mut screen = copying(published(DraftStatus::Live));
+		screen.type_title("Film the river");
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "lake".into(),
+			revision: 1,
+		}));
+		screen.press(PREVIEW);
+		screen.settle();
+		let action = || String::from("lake");
+		let page = Action { action: action() };
+		assert_eq!(screen.navigation.current(), page.into());
+		back(&mut screen);
+		let own = EditAction { action: action() };
+		assert_eq!(screen.navigation.current(), own.into());
+		assert_eq!(screen.title(), "Film the river");
 	}
 
 	#[test]

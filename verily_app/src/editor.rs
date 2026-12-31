@@ -23,6 +23,7 @@ pub(crate) use copy::make_copy;
 pub(crate) use copy::post_action;
 pub(crate) use rules::movement_name;
 pub(crate) use rules::quick_name;
+pub(crate) use status::preview;
 pub(crate) use status::refresh;
 #[cfg(test)]
 pub(crate) use status::tests::{mutation_scope, server_answers};
@@ -179,6 +180,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// that's on its way takes it, or the read after a failure, which can say that it
 	// went through after all. Once anything else is typed, the focus is there.
 	let at_button = remember(&format!("{key}.at_button"), || None);
+	// What was typed when Preview was pressed, while that save is on its way, and
+	// once it's stored. A browser draws the form after every write, also halfway
+	// through a press, so only the answer says that the page can open.
+	let previewing = remember(&format!("{key}.previewing"), || None);
+	let previewed = remember(&format!("{key}.previewed"), || None);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let reread = remember(&format!("{key}.reread"), || None::<i64>);
@@ -188,6 +194,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		notice.set(String::new());
 		proofs.settle();
 		at_button.set(None);
+		previewing.set(None);
+		previewed.set(None);
 	});
 	// What a template or an AI draft answers, up there where it was asked for. A
 	// draft can take its time, so that waits for a later visit.
@@ -461,6 +469,21 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			at_button.set((stays && on_its_way).then(typed));
 			problems.show(Vec::new());
 			started.set(String::new());
+		}
+	}
+	// The save that Preview sent went through. The page opens from here and not from
+	// the answer: whoever has left the form doesn't get here, and a new draft has the
+	// address by now that "Edit" and Back lead to. Whoever typed since stays.
+	let preview = saved_id
+		.get()
+		.map(|action| status::preview(navigation.clone(), action));
+	if let Some(before) = previewed.get() {
+		previewed.set(None);
+		if !outdated.get()
+			&& before == typed()
+			&& let Some(preview) = &preview
+		{
+			preview();
 		}
 	}
 	// Fills the form with what isn't stored as this action. Nothing the form
@@ -751,6 +774,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			if is_gone() {
 				return;
 			}
+			previewing.set(None);
 			// By now the form can show what was in the way: a newer version, or that
 			// nobody can edit it any more.
 			let is_shown = revision.get() > Some(replaced.get())
@@ -780,10 +804,15 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			if is_gone() {
 				return;
 			}
-			if keep(args.variables.draft, args.data) {
+			let stored = keep(args.variables.draft, args.data);
+			if stored {
 				notice.set_while(l10n.editor_saved(), is_saved);
 			}
 			status::refresh(&args.client);
+			// Last, because the page opens right here in a browser.
+			let next = previewing.get().filter(|_| stored);
+			previewing.set(None);
+			previewed.set(next);
 		}),
 	);
 	// Funding fixes the whole draft, so every edit has to be saved by then.
@@ -907,8 +936,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		let mismatched = funding.is_mismatched();
 		let off = funding.is_off();
 		let still_off = funding.still_refuses_all();
-		let save_off = schedule.locked() || pin.locating();
-		let on_save = move || {
+		let is_saving = save.is_pending();
+		let save_off = is_saving || schedule.locked() || pin.locating();
+		let submit = move |then_preview: bool| {
 			if save.is_pending() {
 				return;
 			}
@@ -920,6 +950,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					if let Some(terms) = &draft.schedule {
 						schedule.send(terms);
 					}
+					previewing.set(then_preview.then(typed));
 					save.mutate(SaveAction {
 						draft,
 						new_id: new_id.and_then(|id| id.get()),
@@ -928,10 +959,20 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				Err(found) => problems.show(found),
 			}
 		};
-		let publish_off = save.is_pending()
-			|| pin.locating()
-			|| schedule.pending.get()
-			|| saved_id.get().is_none();
+		let preview_off = is_saving || pin.locating();
+		// The page shows what's stored, so that has to be what the form says. Once
+		// funding starts, it is.
+		let on_preview = move || {
+			if save.is_pending() {
+				return;
+			}
+			match &preview {
+				Some(preview) if schedule.locked() || is_saved() => preview(),
+				_ => submit(true),
+			}
+		};
+		let publish_off =
+			is_saving || pin.locating() || schedule.pending.get() || saved_id.get().is_none();
 		// Once funding starts, what's here is what was saved.
 		let on_publish = move || {
 			if save.is_pending() {
@@ -983,12 +1024,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		// buttons keep their places, and with them the keyboard's focus.
 		let (saving, going_live) = (l10n.editor_save(), l10n.editor_publish());
 		let funded = schedule.funding.get().was_funded();
-		let saver = if save.is_pending() {
+		let previews = previewing.get().is_some();
+		let saver = if is_saving && !previews {
 			chrome::Waiting(saving, !funded)
 		} else if funded {
-			chrome::Quiet(saving, on_save, save_off, 223)
+			chrome::Quiet(saving, move || submit(false), save_off, 223)
 		} else {
-			chrome::Primary(saving, on_save, save_off, 223)
+			chrome::Primary(saving, move || submit(false), save_off, 223)
+		};
+		let previewer = if is_saving && previews {
+			chrome::Waiting(l10n.editor_preview(), false)
+		} else {
+			chrome::Quiet(l10n.editor_preview(), on_preview, preview_off, 224)
 		};
 		let publisher = if publishing() {
 			chrome::Waiting(going_live, funded)
@@ -1000,11 +1047,22 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		.focus_on(steps_focus.button);
 		let main = |button| View().class("grow shrink basis-36 min-w-0").child(button);
 		let other = |button| View().class("min-w-0 max-w-full").child(button);
-		View().class(theme::ROW).children(if funded {
-			[other(saver), main(publisher)]
+		// What comes after the save wraps together, so Publish is never on a line of
+		// its own. The one that fills the row starts from its own width: with more
+		// than that, it could wrap inside the pair.
+		let (saver, publisher, pair) = if funded {
+			let publisher = View().class("grow shrink min-w-0").child(publisher);
+			(other(saver), publisher, "grow shrink basis-56 min-w-0")
 		} else {
-			[main(saver), other(publisher)]
-		})
+			(main(saver), other(publisher), "min-w-0 max-w-full")
+		};
+		View().class(theme::ROW).child(saver).child(
+			View()
+				.class(theme::ROW)
+				.class(pair)
+				.child(other(previewer))
+				.child(publisher),
+		)
 	} else {
 		status::published(
 			steps_focus,
