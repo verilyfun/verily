@@ -3,9 +3,11 @@
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
@@ -20,6 +22,7 @@ use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::chrome::FieldError;
 use crate::editor::post_action;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -169,7 +172,8 @@ where
 	}
 	let name = remember("apps.create.name", String::new);
 	let webhook = remember("apps.create.webhook", String::new);
-	let name_problem = remember("apps.create.name_problem", || None::<&'static str>);
+	let problems = remember("apps.create.problems", Problems::default);
+	let name_field = FocusRequest::new();
 	// Only the visit owns the reveal. The mutation cache gets no credentials
 	// and a late response writes to a disposed signal after navigation.
 	let scope = MutationScope::new(move |input| {
@@ -185,11 +189,15 @@ where
 		}
 	})
 	.with_retry(false)
-	.with_on_error(|args| {
+	.with_on_error(move |args| {
 		// The answer to an earlier press can get lost. Its App is there, so
 		// the list below has to show it.
 		if args.error.message() == DUPLICATE_NAME {
 			drop(args.client.invalidate_scope(&query_scope::<ListMyApps>()));
+		}
+		if visit.try_get() == Some(true) {
+			let otherwise = l10n.apps_register_failed();
+			problems.set(Problems::refused(l10n, &args.error, otherwise));
 		}
 	})
 	.with_on_success_async(|args| async move {
@@ -199,11 +207,7 @@ where
 	});
 	let register = mutation("apps.create.register", scope);
 	let pending = register.is_pending();
-	let error = name_problem.get().or_else(|| {
-		register
-			.error()
-			.map(|error| refusal(l10n, &error, l10n.apps_register_failed()))
-	});
+	let wrong = problems.get();
 	chrome::Card(
 		707,
 		Fragment::new()
@@ -215,10 +219,15 @@ where
 					.value(name.get())
 					.on_change(move |next| {
 						name.set(next.to_owned());
-						name_problem.set(None);
+						let left = problems.get_untracked().without(|wrong| &mut wrong.name);
+						if let Some(left) = left {
+							problems.set(left);
+						}
 					})
 					.disabled(pending)
 					.seed(709)
+					.error(wrong.name)
+					.focus(Some(name_field))
 					.build(),
 			)
 			.with(
@@ -226,36 +235,52 @@ where
 					.label(l10n.apps_webhook_label())
 					.placeholder(l10n.apps_webhook_hint())
 					.value(webhook.get())
-					.on_change(move |next| webhook.set(next.to_owned()))
+					.on_change(move |next| {
+						webhook.set(next.to_owned());
+						let left = problems.get_untracked().without(|wrong| &mut wrong.webhook);
+						if let Some(left) = left {
+							problems.set(left);
+						}
+					})
 					.disabled(pending)
 					.seed(711)
+					.error(wrong.webhook)
 					.build(),
 			)
 			.with(chrome::Muted(l10n.apps_webhook_optional()))
-			.with(chrome::Primary(
-				l10n.apps_register(),
-				move || {
-					if visit.try_get() != Some(true) || register.is_pending() {
-						return;
-					}
-					let trimmed = name.get().trim().to_owned();
-					let problem = check_name(l10n, &trimmed);
-					name_problem.set(problem);
-					if problem.is_some() {
-						return;
-					}
-					let url = webhook.get();
-					let url = url.trim();
-					register.mutate(CreateApp {
-						slug: slug_from_name(&trimmed),
-						name: trimmed,
-						webhook_url: (!url.is_empty()).then(|| url.to_owned()),
-					});
-				},
-				pending,
-				713,
-			))
-			.with(error.map(|message| chrome::Body(message).role(AriaRole::Alert))),
+			.with(if pending {
+				chrome::Waiting(l10n.apps_register(), true)
+			} else {
+				chrome::Primary(
+					l10n.apps_register(),
+					move || {
+						if visit.try_get() != Some(true) || register.is_pending() {
+							return;
+						}
+						let trimmed = name.get().trim().to_owned();
+						if let Some(wrong) = check_name(l10n, &trimmed) {
+							problems.set(problems.get_untracked().with_name(wrong));
+							name_field.request();
+							return;
+						}
+						problems.set(Problems::default());
+						let url = webhook.get();
+						let url = url.trim();
+						register.mutate(CreateApp {
+							slug: slug_from_name(&trimmed),
+							name: trimmed,
+							webhook_url: (!url.is_empty()).then(|| url.to_owned()),
+						});
+					},
+					false,
+					713,
+				)
+			})
+			.with(
+				wrong
+					.other
+					.map(|why| chrome::Body(why).role(AriaRole::Alert)),
+			),
 	)
 }
 
@@ -335,15 +360,80 @@ fn next_steps(navigation: Navigation, app_id: String, name: &str) -> Element {
 	)
 }
 
-/// What is wrong with an App's trimmed name, if anything.
-pub(super) fn check_name(l10n: L10n, name: &str) -> Option<&'static str> {
-	if name.is_empty() {
-		Some(l10n.apps_name_required())
-	} else if name.chars().count() > NAME_LENGTH {
-		Some(l10n.apps_name_too_long())
-	} else {
-		None
+/// Why an App wasn't registered or changed: what's wrong with each field, or else
+/// the reason in general.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Problems {
+	pub name: Option<FieldError>,
+	pub webhook: Option<FieldError>,
+	pub redirect: Option<FieldError>,
+	/// It's about none of the fields, so the button says it.
+	pub other: Option<&'static str>,
+}
+
+/// Ties what's wrong with an App's name to its field.
+const NAME_PROBLEM: &str = "app-name-problem";
+
+impl Problems {
+	/// What the server refused, in the words of [`refusal`]. Whoever sent it may
+	/// be somewhere else by now, so the focus stays there and a screen reader
+	/// says the words at once.
+	pub fn refused(l10n: L10n, error: &FnError, otherwise: &'static str) -> Self {
+		let why = refusal(l10n, error, otherwise);
+		let at = |id: &str| {
+			Some(FieldError {
+				id: id.into(),
+				text: why.into(),
+				alert: true,
+			})
+		};
+		let mut problems = Self::default();
+		match error.message() {
+			DUPLICATE_NAME | "nameRequired" | "nameTooLong" | "nameUnsafe" => {
+				problems.name = at(NAME_PROBLEM);
+			}
+			"invalidWebhookUrl" | "webhookUrlTooLong" => {
+				problems.webhook = at("app-webhook-refused");
+			}
+			"invalidRedirectUri" => problems.redirect = at("app-return-address-refused"),
+			_ => problems.other = Some(why),
+		}
+		problems
 	}
+
+	/// What's wrong after a press that found this about the `name` and sent
+	/// nothing. If the server refused the webhook address before, it's still the
+	/// same one.
+	pub fn with_name(self, name: FieldError) -> Self {
+		Self {
+			name: Some(name),
+			webhook: self.webhook,
+			..Self::default()
+		}
+	}
+
+	/// What's left once this `field` changes. It's nothing new if the field was
+	/// right, and then this returns `None`.
+	pub fn without(mut self, field: fn(&mut Self) -> &mut Option<FieldError>) -> Option<Self> {
+		field(&mut self).take().map(|_| self)
+	}
+}
+
+/// What is wrong with an App's trimmed name, if anything. The press that finds
+/// it takes the focus to the field, and a screen reader says it there.
+pub(super) fn check_name(l10n: L10n, name: &str) -> Option<FieldError> {
+	let why = if name.is_empty() {
+		l10n.apps_name_required()
+	} else if name.chars().count() > NAME_LENGTH {
+		l10n.apps_name_too_long()
+	} else {
+		return None;
+	};
+	Some(FieldError {
+		id: NAME_PROBLEM.into(),
+		text: why.into(),
+		alert: false,
+	})
 }
 
 /// The server's code for a name that another App of this creator has.
@@ -352,7 +442,11 @@ const DUPLICATE_NAME: &str = "duplicateAppName";
 /// The words for a change the server refused, when it said what to correct.
 pub(super) fn refusal(l10n: L10n, error: &FnError, otherwise: &'static str) -> &'static str {
 	match error.message() {
+		"nameRequired" => l10n.apps_name_required(),
+		"nameTooLong" => l10n.apps_name_too_long(),
+		"nameUnsafe" => l10n.settings_name_unsafe(),
 		"invalidWebhookUrl" => l10n.apps_webhook_invalid(),
+		"webhookUrlTooLong" => l10n.apps_webhook_too_long(),
 		"invalidRedirectUri" => l10n.apps_redirect_invalid(),
 		DUPLICATE_NAME => l10n.apps_name_taken(),
 		"secretChanged" => l10n.apps_secret_changed(),
@@ -461,7 +555,8 @@ mod tests {
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
-	use crate::partner_test::{button, credential_count, tester};
+	use crate::follow::tests::Led;
+	use crate::partner_test::{ButtonState, Visit, button, credential_count, tester, wrong};
 	use crate::routes::Route;
 	use crate::test_runtime;
 
@@ -525,7 +620,8 @@ mod tests {
 		assert!(ui.find_all(&Finder::text("Name your app.")).is_empty());
 		ui.tap(&submit).unwrap();
 		ui.pump();
-		assert!(ui.tap(&submit).is_err());
+		let state = |ui: &WidgetTester| ButtonState::of(&ui.find(&submit).unwrap());
+		assert_eq!(state(&ui), ButtonState::BUSY);
 		test_runtime::settle();
 		ui.pump();
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -537,7 +633,7 @@ mod tests {
 		)
 		.unwrap();
 		ui.tap(&submit).unwrap();
-		assert!(ui.tap(&submit).is_err());
+		assert_eq!(state(&ui), ButtonState::BUSY);
 		test_runtime::settle();
 		ui.pump();
 		assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -711,10 +807,186 @@ mod tests {
 		assert!(list.meta.is_invalidated);
 	}
 
+	const NAME: &str = "App name";
+	const WEBHOOK: &str = "Webhook address";
+	const REGISTER: &str = "Register App";
+	const NAMELESS: &str = "Name your app.";
+	const TOO_LONG: &str = "Keep the name to 80 characters or fewer.";
+	const TAKEN: &str = "You already have an App with this name.";
+	const BAD_WEBHOOK: &str = "Use an https address on a public website: the standard port, no password, and no #fragment. Local, private, and internal addresses can't receive webhooks.";
+	const FAILED: &str =
+		"We couldn't register your app. Check its name and your connection, then try again.";
+
+	/// The form, and how often it was sent. The server always refuses with `error`.
+	fn refusing(error: FnError) -> (WidgetTester, Arc<AtomicUsize>) {
+		test_runtime::install();
+		let navigation = Navigation::new(Route::Apps);
+		let sent = Arc::new(AtomicUsize::new(0));
+		let count = sent.clone();
+		let mut ui = tester(move || {
+			let (count, error) = (count.clone(), error.clone());
+			registration(navigation.clone(), move |_| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err(error.clone()))
+			})
+		});
+		ui.resize(390.0, 1800.0).unwrap();
+		(ui, sent)
+	}
+
+	fn write(ui: &mut WidgetTester, field: &str, text: &str) {
+		ui.enter_text(&Finder::label(field), text).unwrap();
+	}
+
+	fn press_register(ui: &mut WidgetTester) {
+		ui.tap(&button(REGISTER)).unwrap();
+		test_runtime::settle();
+		ui.pump();
+	}
+
+	fn alerts(ui: &WidgetTester, words: &str) -> bool {
+		ui.find(&Finder::aria_role(AriaRole::Alert, words)).is_ok()
+	}
+
 	#[test]
-	fn a_refused_webhook_address_is_explained() {
-		let ui = register(|| Err(FnError::Invalid("invalidWebhookUrl".into())));
-		assert!(ui.tree().contains("Use an https address"));
+	fn a_name_found_wrong_at_the_press_says_so_in_its_field_and_takes_the_focus_there() {
+		for (name, why) in [
+			("", NAMELESS),
+			("  ", NAMELESS),
+			("é".repeat(81).as_str(), TOO_LONG),
+		] {
+			let (mut ui, sent) = refusing(FnError::Network("offline".into()));
+			write(&mut ui, NAME, name);
+			write(&mut ui, WEBHOOK, "https://hiker.example/hook");
+			let mut last = None;
+			for _ in 0..2 {
+				press_register(&mut ui);
+				assert_eq!(wrong(&ui, NAME).as_deref(), Some(why), "{name}");
+				assert_eq!(wrong(&ui, WEBHOOK), None, "{name}");
+				// Every press leads there, and that alone makes a screen reader say it.
+				let asked = ui.find(&Finder::label(NAME)).unwrap().props.focus_request;
+				assert!(asked > last, "{name}");
+				last = asked;
+				assert!(!alerts(&ui, why), "{name}");
+			}
+			assert_eq!(sent.load(Ordering::SeqCst), 0, "{name}");
+
+			write(&mut ui, WEBHOOK, "https://hiker.example/other");
+			assert_eq!(wrong(&ui, NAME).as_deref(), Some(why), "{name}");
+			write(&mut ui, NAME, "Hiker");
+			assert_eq!(wrong(&ui, NAME), None, "{name}");
+		}
+	}
+
+	#[test]
+	fn what_the_server_refuses_about_a_field_stands_there_until_that_field_changes() {
+		for (code, field, other, why) in [
+			("duplicateAppName", NAME, WEBHOOK, TAKEN),
+			("nameRequired", NAME, WEBHOOK, NAMELESS),
+			("nameTooLong", NAME, WEBHOOK, TOO_LONG),
+			(
+				"nameUnsafe",
+				NAME,
+				WEBHOOK,
+				"Part of that name can't be shown. Type it yourself instead of pasting it.",
+			),
+			("invalidWebhookUrl", WEBHOOK, NAME, BAD_WEBHOOK),
+			(
+				"webhookUrlTooLong",
+				WEBHOOK,
+				NAME,
+				"Keep the webhook address to 512 characters or fewer.",
+			),
+		] {
+			let (mut ui, sent) = refusing(FnError::Invalid(code.into()));
+			write(&mut ui, NAME, "Hiker");
+			write(&mut ui, WEBHOOK, "http://hiker.example/hook");
+			for times in 1..=2 {
+				press_register(&mut ui);
+				assert_eq!(sent.load(Ordering::SeqCst), times, "{code}");
+				assert_eq!(wrong(&ui, field).as_deref(), Some(why), "{code}");
+				assert_eq!(wrong(&ui, other), None, "{code}");
+				// They may be somewhere else by now, so only the words come to them.
+				assert!(alerts(&ui, why), "{code}");
+				assert!(Led::default().stays(&ui), "{code}");
+			}
+			write(&mut ui, other, "https://hiker.example");
+			assert_eq!(wrong(&ui, field).as_deref(), Some(why), "{code}");
+			write(&mut ui, field, "https://hiker.example/verily");
+			assert_eq!(wrong(&ui, field), None, "{code}");
+			assert!(!ui.tree().contains(why), "{code}");
+		}
+	}
+
+	#[test]
+	fn a_refused_address_keeps_its_words_while_the_name_is_wrong_too() {
+		let (mut ui, sent) = refusing(FnError::Invalid("invalidWebhookUrl".into()));
+		write(&mut ui, NAME, "Hiker");
+		write(&mut ui, WEBHOOK, "http://hiker.example/hook");
+		press_register(&mut ui);
+		write(&mut ui, NAME, "");
+		press_register(&mut ui);
+		assert_eq!(sent.load(Ordering::SeqCst), 1);
+		assert_eq!(wrong(&ui, NAME).as_deref(), Some(NAMELESS));
+		assert_eq!(wrong(&ui, WEBHOOK).as_deref(), Some(BAD_WEBHOOK));
+		write(&mut ui, NAME, "Hiker");
+		assert_eq!(wrong(&ui, NAME), None);
+		assert_eq!(wrong(&ui, WEBHOOK).as_deref(), Some(BAD_WEBHOOK));
+	}
+
+	#[test]
+	fn a_refusal_that_is_about_no_field_stays_at_the_button() {
+		let limited = FnError::Refused {
+			status: 429,
+			code: "rate_limited".into(),
+			message: "private diagnostic".into(),
+			retry_after: None,
+		};
+		for error in [
+			FnError::Network("offline".into()),
+			FnError::Server("backendUnavailable".into()),
+			limited,
+		] {
+			let (mut ui, _) = refusing(error);
+			write(&mut ui, NAME, "Hiker");
+			press_register(&mut ui);
+			let below = |ui: &WidgetTester| {
+				assert!(alerts(ui, FAILED), "{}", ui.tree());
+				assert_eq!((wrong(ui, NAME), wrong(ui, WEBHOOK)), (None, None));
+				let (button, why) = (button(REGISTER), Finder::text(FAILED));
+				ui.find(&why).unwrap().frame.y > ui.find(&button).unwrap().frame.y
+			};
+			assert!(below(&ui));
+			write(&mut ui, NAME, "Hiker 2");
+			write(&mut ui, WEBHOOK, "https://hiker.example");
+			assert!(below(&ui));
+
+			// The next press is about something else.
+			write(&mut ui, NAME, "");
+			press_register(&mut ui);
+			assert!(!ui.tree().contains(FAILED));
+			write(&mut ui, NAME, "Hiker");
+			assert!(!ui.tree().contains(FAILED));
+		}
+	}
+
+	#[test]
+	fn a_refusal_that_comes_after_the_visit_is_not_there_on_the_next() {
+		let mut page = Visit::open(Route::Apps, |client| {
+			let own = ListMyApps {}.into();
+			client.set_query_data(&query_scope::<ListMyApps>(), own, Vec::new());
+		});
+		page.write(NAME, 0, "Hiker");
+		page.press(REGISTER, 0);
+		page.leave();
+		page.answer();
+		page.enter();
+		assert_eq!(page.shows(FAILED), 0);
+		// Somebody who stays hears it.
+		page.write(NAME, 0, "Hiker");
+		page.press(REGISTER, 0);
+		page.answer();
+		assert_eq!(page.shows(FAILED), 1);
 	}
 
 	#[test]

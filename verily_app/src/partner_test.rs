@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use leptoskit::auth::{ErrorResponse, ProviderOutcome};
 use leptoskit::native::reactive::defer_regions_scope;
-use leptoskit::native::{NativeEvent, Role};
+use leptoskit::native::{NativeEvent, NativeKind, Role};
 use leptoskit::prelude::Element;
 use leptoskit::query::{QueryClient, QueryScope, use_query_client};
 use leptoskit::reactive::Owner;
@@ -114,6 +114,24 @@ pub(crate) fn credential_count(ui: &WidgetTester, label: &str, value: &str) -> u
 	} else {
 		ui.find_all(&Finder::text(value)).len()
 	}
+}
+
+/// What's wrong with the field called `name`: the words right under it, which a
+/// screen reader reads with it.
+pub(crate) fn wrong(ui: &WidgetTester, name: &str) -> Option<String> {
+	let field = ui.find(&Finder::role(NativeKind::TextInput, name)).unwrap();
+	let aria = field.props.aria();
+	let said = aria.described_by.first().map(|id| {
+		let words = aria.description.clone().unwrap();
+		let below = field.frame.y + field.frame.height;
+		let found = ui.find_all(&Finder::text(words.as_str()));
+		assert_eq!(found.len(), 1, "{name}: {words}");
+		assert_eq!(found[0].props.id.as_ref(), Some(id), "{name}: {words}");
+		assert!((below..below + 30.0).contains(&found[0].frame.y), "{name}");
+		words
+	});
+	assert_eq!(aria.invalid.is_some(), said.is_some(), "{name}");
+	said
 }
 
 /// What `GetAction` answers for an action that a test says nothing about.

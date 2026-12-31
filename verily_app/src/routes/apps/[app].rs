@@ -36,7 +36,9 @@ use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
 
-use super::index::{app_status, check_name, copyable_code, plain_code, refusal, selectable_code};
+use super::index::{
+	Problems, app_status, check_name, copyable_code, plain_code, refusal, selectable_code,
+};
 use crate::availability;
 use crate::chrome;
 use crate::follow;
@@ -143,7 +145,7 @@ enum Panel {
 	Confirm(Change),
 	Pending(Place),
 	Saved,
-	Failed(Place, &'static str),
+	Failed(Place, Problems),
 	Key(String),
 	Secret(String),
 }
@@ -165,6 +167,14 @@ impl Panel {
 		match self {
 			Self::Confirm(change) if !change.is_over(app) => Some(change),
 			_ => None,
+		}
+	}
+
+	/// Why the last change wasn't made, if it wasn't.
+	fn problems(&self) -> Problems {
+		match self {
+			Self::Failed(_, problems) => problems.clone(),
+			_ => Problems::default(),
 		}
 	}
 
@@ -333,7 +343,8 @@ where
 					redirect.set(String::new());
 				}
 				panel.set(result.unwrap_or_else(|error| {
-					Panel::Failed(place, refusal(l10n, &error, l10n.error_generic()))
+					let problems = Problems::refused(l10n, &error, l10n.error_generic());
+					Panel::Failed(place, problems)
 				}));
 			}
 		});
@@ -493,9 +504,9 @@ impl ChangeButton {
 			}
 		};
 		let said = match now {
-			Panel::Failed(place, why) if place == self.place => {
-				Some(chrome::Body(why).role(AriaRole::Alert))
-			}
+			Panel::Failed(place, problems) if place == self.place => problems
+				.other
+				.map(|why| chrome::Body(why).role(AriaRole::Alert)),
 			Panel::Saved if self.place == Place::Webhook => {
 				Some(chrome::Body(l10n.apps_webhook_saved()).role(AriaRole::Status))
 			}
@@ -644,15 +655,20 @@ fn webhook(
 	});
 	let app_id = app.id.clone();
 	let configured = app.webhook_url.is_some();
-	let held = panel.get().holds(&Place::Webhook);
+	let now = panel.get();
+	let held = now.holds(&Place::Webhook);
+	let wrong = now.problems();
+	let name_field = FocusRequest::new();
 	let save = ChangeButton {
 		primary: true,
 		..ChangeButton::quiet(Place::Webhook, l10n.apps_webhook_save(), 759)
 	};
 	let (save, said) = save.show(app, panel, submit.clone(), move || {
 		let written = name.get();
-		if let Some(problem) = check_name(l10n, written.trim()) {
-			panel.set(Panel::Failed(Place::Webhook, problem));
+		if let Some(wrong) = check_name(l10n, written.trim()) {
+			let problems = panel.get_untracked().problems().with_name(wrong);
+			panel.set(Panel::Failed(Place::Webhook, problems));
+			name_field.request();
 			return;
 		}
 		let raw = webhook.get();
@@ -707,21 +723,27 @@ fn webhook(
 			.with(chrome::Field(
 				l10n.apps_name_label(),
 				name.get(),
-				move |next| name.set(next.to_owned()),
+				move |next| {
+					name.set(next.to_owned());
+					corrected(panel, |wrong| &mut wrong.name);
+				},
 				None,
 				held,
 				755,
-				None,
-				None,
+				wrong.name,
+				Some(name_field),
 			))
 			.with(chrome::Field(
 				l10n.apps_webhook_label(),
 				webhook.get(),
-				move |next| webhook.set(next.to_owned()),
+				move |next| {
+					webhook.set(next.to_owned());
+					corrected(panel, |wrong| &mut wrong.webhook);
+				},
 				Some(l10n.apps_webhook_hint().into()),
 				held,
 				757,
-				None,
+				wrong.webhook,
 				None,
 			))
 			.with(save)
@@ -729,6 +751,16 @@ fn webhook(
 			.with(testable)
 			.with(secret),
 	)
+}
+
+/// Takes away what was wrong with a `field` that changes. What came of anything
+/// else stays.
+fn corrected(panel: RwSignal<Panel>, field: fn(&mut Problems) -> &mut Option<chrome::FieldError>) {
+	if let Panel::Failed(place, problems) = panel.get_untracked()
+		&& let Some(left) = problems.without(field)
+	{
+		panel.set(Panel::Failed(place, left));
+	}
 }
 
 /// What the App's secret can do. An older server sends only what this follows
@@ -844,7 +876,8 @@ fn keys(
 		let now = panel.get();
 		let button = button.filter(|_| !full || now.holds(&Place::NewKey));
 		let limit = l10n.apps_key_limit();
-		let refused = matches!(now, Panel::Failed(Place::NewKey, why) if why == limit);
+		let refused =
+			matches!(now, Panel::Failed(Place::NewKey, problems) if problems.other == Some(limit));
 		// That is no reason any more once a key is revoked.
 		let said = said.filter(|_| full || !refused);
 		body = body
@@ -986,14 +1019,6 @@ fn redirects(
 		}
 	});
 	let now = panel.get();
-	// Only the address itself can be corrected. Any other reason is just said.
-	let refused =
-		matches!(now, Panel::Failed(Place::NewAddress, why) if why == l10n.apps_redirect_invalid());
-	let error = refused.then(|| chrome::FieldError {
-		id: "app-return-address-refused".into(),
-		text: l10n.apps_redirect_invalid().into(),
-		alert: true,
-	});
 	chrome::Card(
 		769,
 		Fragment::new()
@@ -1011,11 +1036,11 @@ fn redirects(
 				Some(l10n.apps_redirect_hint().into()),
 				now.holds(&Place::NewAddress),
 				771,
-				error,
+				now.problems().redirect,
 				None,
 			))
 			.with(duplicate.then(|| chrome::Body(l10n.apps_redirect_duplicate())))
-			.with(said.filter(|_| !refused))
+			.with(said)
 			.with(add),
 	)
 }
@@ -1606,7 +1631,7 @@ mod tests {
 	use crate::model::ModerationCaseRow;
 	use crate::partner_test::{
 		ButtonState, Visit, any_action, assert_asks_once, button, copied, credential_count,
-		serve_from, serving, tester,
+		serve_from, serving, tester, wrong,
 	};
 
 	/// A working key, from a server that doesn't say when anything happened.
@@ -2496,6 +2521,125 @@ mod tests {
 			page.list(vec![hooked()]);
 			page.write("Return address", "https://hiker.example");
 			assert!(says(&page.ui, AriaRole::Alert, GENERIC), "{name}");
+		}
+	}
+
+	const NAMELESS: &str = "Name your app.";
+	const TAKEN: &str = "You already have an App with this name.";
+	const BAD_WEBHOOK: &str = "Use an https address on a public website: the standard port, no password, and no #fragment. Local, private, and internal addresses can't receive webhooks.";
+
+	#[test]
+	fn a_name_found_wrong_at_the_press_takes_the_focus_to_its_field() {
+		let name = input("App name");
+		let mut page = Managed::open(hooked(), || panic!("nothing is sent"));
+		page.write("App name", " ");
+		let mut last = None;
+		for _ in 0..2 {
+			page.press("Save changes");
+			assert_eq!(wrong(&page.ui, "App name").as_deref(), Some(NAMELESS));
+			assert_eq!(wrong(&page.ui, "Webhook address"), None);
+			// Every press leads there, and that alone makes a screen reader say it.
+			let asked = page.focus(&name);
+			assert!(asked > last);
+			last = asked;
+			assert!(!says(&page.ui, AriaRole::Alert, NAMELESS));
+		}
+		assert_eq!(
+			(page.sent(), page.state("New key")),
+			(0, ButtonState::Ready)
+		);
+
+		page.write("Webhook address", "https://hiker.example/other");
+		page.write("Return address", RETURN);
+		assert_eq!(wrong(&page.ui, "App name").as_deref(), Some(NAMELESS));
+		page.write("App name", "Walker");
+		assert_eq!(wrong(&page.ui, "App name"), None);
+	}
+
+	#[test]
+	fn a_refused_name_or_address_says_why_in_its_field_until_that_changes() {
+		let answers: [(Answer, _, _, _); 2] = [
+			(
+				|| Err(FnError::Server("duplicateAppName".into())),
+				"App name",
+				"Webhook address",
+				TAKEN,
+			),
+			(
+				|| Err(FnError::Invalid("invalidWebhookUrl".into())),
+				"Webhook address",
+				"App name",
+				BAD_WEBHOOK,
+			),
+		];
+		for (answer, field, other, why) in answers {
+			let mut page = Managed::open(hooked(), answer);
+			page.write("App name", "Walker");
+			page.write("Webhook address", "http://hiker.example/hook");
+			for times in 1..=2 {
+				page.press("Save changes");
+				assert_eq!(page.shows(why), 0, "{why}");
+				page.list(vec![hooked()]);
+				assert_eq!(page.sent(), times);
+				assert_eq!(wrong(&page.ui, field).as_deref(), Some(why));
+				assert_eq!(wrong(&page.ui, other), None, "{why}");
+				// They may be somewhere else by now, so only the words come to them.
+				assert!(says(&page.ui, AriaRole::Alert, why));
+				assert_eq!(page.focus(&input(field)), None, "{why}");
+			}
+			page.write(other, "https://hiker.example");
+			page.write("Return address", RETURN);
+			assert_eq!(wrong(&page.ui, field).as_deref(), Some(why));
+			page.write(field, "https://hiker.example/verily");
+			assert_eq!(wrong(&page.ui, field), None, "{why}");
+			assert_eq!(page.shows(why), 0);
+		}
+	}
+
+	#[test]
+	fn a_name_refused_together_with_the_removal_of_the_address_says_so_in_its_field() {
+		let mut page = Managed::ready(|| Err(FnError::Server("duplicateAppName".into())));
+		page.make("Save changes");
+		page.list(vec![hooked()]);
+		assert_eq!(wrong(&page.ui, "App name").as_deref(), Some(TAKEN));
+	}
+
+	#[test]
+	fn a_refused_address_keeps_its_words_while_the_name_is_wrong_too() {
+		let mut page = Managed::open(hooked(), || {
+			Err(FnError::Invalid("invalidWebhookUrl".into()))
+		});
+		page.write("Webhook address", "http://hiker.example/hook");
+		page.press("Save changes");
+		page.list(vec![hooked()]);
+		page.write("App name", "");
+		page.press("Save changes");
+		assert_eq!(page.sent(), 1);
+		assert_eq!(wrong(&page.ui, "App name").as_deref(), Some(NAMELESS));
+		assert_eq!(
+			wrong(&page.ui, "Webhook address").as_deref(),
+			Some(BAD_WEBHOOK)
+		);
+		page.write("App name", "Walker");
+		assert_eq!(wrong(&page.ui, "App name"), None);
+		assert_eq!(
+			wrong(&page.ui, "Webhook address").as_deref(),
+			Some(BAD_WEBHOOK)
+		);
+	}
+
+	/// Also what came of "Save changes" itself, when it's about neither field.
+	#[test]
+	fn typing_a_name_or_an_address_leaves_what_came_of_a_button_there() {
+		for name in CHANGES {
+			let mut page = Managed::ready(|| Err(FnError::Server("unknown".into())));
+			page.make(name);
+			page.list(vec![hooked()]);
+			for field in ["App name", "Webhook address"] {
+				assert_eq!(wrong(&page.ui, field), None, "{name}");
+				page.write(field, "https://hiker.example");
+				assert!(says(&page.ui, AriaRole::Alert, GENERIC), "{name}: {field}");
+			}
 		}
 	}
 
@@ -3624,6 +3768,7 @@ mod tests {
 		] {
 			page.write("App name", 0, name);
 			page.press("Save changes", 0);
+			assert_eq!(wrong(&page.ui, "App name").as_deref(), problem, "{name}");
 			for shown in ["Name your app.", "Keep the name to 80 characters or fewer."] {
 				let times = usize::from(problem == Some(shown));
 				assert_eq!(page.shows(shown), times, "{name}: {shown}");
@@ -4685,7 +4830,11 @@ EOF"#
 			let l10n = use_l10n();
 			let words =
 				|code: &str| refusal(l10n, &FnError::Invalid(code.into()), l10n.error_generic());
+			assert_eq!(words("nameRequired"), l10n.apps_name_required());
+			assert_eq!(words("nameTooLong"), l10n.apps_name_too_long());
+			assert_eq!(words("nameUnsafe"), l10n.settings_name_unsafe());
 			assert_eq!(words("invalidWebhookUrl"), l10n.apps_webhook_invalid());
+			assert_eq!(words("webhookUrlTooLong"), l10n.apps_webhook_too_long());
 			assert_eq!(words("invalidRedirectUri"), l10n.apps_redirect_invalid());
 			assert_eq!(words("keyLimit"), l10n.apps_key_limit());
 			assert_eq!(
