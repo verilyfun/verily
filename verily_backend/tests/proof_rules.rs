@@ -144,6 +144,19 @@ async fn every_starter_survives_a_save_read_and_edit() {
 					repetitions: 10
 				}
 			);
+			// Kick-ups are counted from the ball, so it has to be in the picture.
+			assert_eq!(
+				input.proof_rules[0].instructions.contains("the ball"),
+				movement == CameraMovement::FootballKickUps
+			);
+		}
+		// Whoever checks the recording has to know which sentence it should be.
+		if starter.id == "spoken-pledge" {
+			let ProofCheck::Media { prompt, .. } = &input.proof_rules[0].check else {
+				panic!("somebody checks the note");
+			};
+			assert!(prompt.contains("“I will pick up one piece of litter today.”"));
+			assert_eq!(*prompt, input.proof_rules[0].instructions);
 		}
 		for _ in 0..2 {
 			let loaded = round_trip(&world, &creator, input.clone()).await;

@@ -169,6 +169,35 @@ pub fn Quiet(
 	button(label.into(), on_press, disabled, false)
 }
 
+/// A [`Quiet`] button with a `line` under its label, which says more about what a
+/// press does. The label alone is its name, and the line describes it. An empty
+/// line isn't there at all. `id` is the line's own on the page.
+#[component]
+pub(crate) fn Explained(
+	label: impl Into<String>,
+	line: impl Into<String>,
+	id: impl Into<String>,
+	on_press: impl Fn() + Send + Sync + 'static,
+) -> Element {
+	let (label, line, id) = (label.into(), line.into(), id.into());
+	let button = Pressable(label.clone())
+		.class(format!(
+			"w-full justify-start gap-1 min-h-11 rounded-2xl px-5 py-3 {} {} {}",
+			theme::BUTTON,
+			theme::SOFT,
+			theme::PRESS
+		))
+		.on_press(on_press)
+		.child(Text(label).class(format!("text-base font-bold max-w-full {}", theme::ink())));
+	if line.trim().is_empty() {
+		return button;
+	}
+	// Muted ink is too faint on this wash.
+	button
+		.aria_described_by([id.clone()])
+		.child(Body(line).id(id))
+}
+
 /// The way to Verily's page in the phone's settings.
 #[component]
 pub fn OpenSettings(seed: i64) -> Element {

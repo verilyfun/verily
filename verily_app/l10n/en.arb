@@ -258,9 +258,9 @@
   "@editorLoadFailed": {
     "description": "Title shown when a saved action fails to load."
   },
-  "editorStartHeading": "How do you want to start?",
+  "editorStartHeading": "Need a head start? (optional)",
   "@editorStartHeading": {
-    "description": "Heading above the ways to start a new action."
+    "description": "Heading above the two ways to fill a new action's form, which are describing it and starting from a template. Says that they can be skipped."
   },
   "editorPromptLabel": "Describe the action",
   "@editorPromptLabel": {
@@ -302,9 +302,9 @@
   "@editorDraftRefused": {
     "description": "The idea looked like instructions for the AI model instead of an action."
   },
-  "editorTemplatesHeading": "Or start from a template",
+  "editorTemplatesHeading": "Start from a template",
   "@editorTemplatesHeading": {
-    "description": "Heading above the action templates."
+    "description": "Button that opens and closes the action templates, beside editorPromptLabel."
   },
   "editorTemplatesLoading": "Loading templates…",
   "@editorTemplatesLoading": {
@@ -432,9 +432,9 @@
   "@editorProofHeading": {
     "description": "Section heading for an action's requirements."
   },
-  "editorProofHelp": "Up to five. Every proof is captured live in Verily, or confirmed by one of your Apps.",
+  "editorProofHelp": "Choose up to five.",
   "@editorProofHelp": {
-    "description": "Explains the proof section."
+    "description": "Under the heading of the proof section. What each proof asks of people is said once it is chosen, by a text such as editorKindPhotoHelp."
   },
   "editorProofNone": "Add at least one proof.",
   "@editorProofNone": {
@@ -490,9 +490,9 @@
   "@editorKindLocation": {
     "description": "Name of the 'Be at a place' proof kind."
   },
-  "editorKindLocationHelp": "A pin and a radius. People share a fresh location from inside it.",
+  "editorKindLocationHelp": "People share their location while they're there. It shows that their phone placed them inside your radius, but phones are less exact indoors.",
   "@editorKindLocationHelp": {
-    "description": "One-line explanation of the 'Be at a place' proof kind."
+    "description": "Tells a creator who chose the 'Be at a place' proof what people do for it, and what that shows."
   },
   "editorKindLocationDefaultTitle": "Check in at the place",
   "@editorKindLocationDefaultTitle": {
@@ -522,9 +522,9 @@
   "@editorKindMotion": {
     "description": "Name of the 'Move the phone' proof kind."
   },
-  "editorKindMotionHelp": "Spins, flips, shakes, a gentle toss, or holding still, felt by the phone.",
+  "editorKindMotionHelp": "People turn the phone, shake it or hold it still, the way you ask. It shows how the phone moved, not where they were.",
   "@editorKindMotionHelp": {
-    "description": "One-line explanation of the 'Move the phone' proof kind."
+    "description": "Tells a creator who chose the 'Move the phone' proof what people do for it, and what that shows."
   },
   "editorKindMotionDefaultTitle": "Move the phone",
   "@editorKindMotionDefaultTitle": {
@@ -538,9 +538,9 @@
   "@editorKindMovementReps": {
     "description": "Name of the 'Count reps' proof kind."
   },
-  "editorKindMovementRepsHelp": "Squats, press-ups and more, counted live by the camera and checked from the video.",
+  "editorKindMovementRepsHelp": "People film themselves doing the reps in one take. The phone can count along, but the recording is what gets checked.",
   "@editorKindMovementRepsHelp": {
-    "description": "One-line explanation of the 'Count reps' proof kind."
+    "description": "Tells a creator who chose the 'Count reps' proof what people do for it, and what that shows."
   },
   "editorKindMovementRepsDefaultTitle": "Do the reps",
   "@editorKindMovementRepsDefaultTitle": {
@@ -554,9 +554,9 @@
   "@editorKindVideo": {
     "description": "Name of the 'Record a video' proof kind."
   },
-  "editorKindVideoHelp": "Filmed live in Verily, never uploaded.",
+  "editorKindVideoHelp": "People film it in Verily while they do it, and can't pick an older video. It can show the action happening, not just the result.",
   "@editorKindVideoHelp": {
-    "description": "One-line explanation of the 'Record a video' proof kind."
+    "description": "Tells a creator who chose the 'Record a video' proof what people do for it, and what that shows."
   },
   "editorKindVideoDefaultTitle": "Record it",
   "@editorKindVideoDefaultTitle": {
@@ -570,9 +570,9 @@
   "@editorKindPhoto": {
     "description": "Name of the 'Take a photo' proof kind."
   },
-  "editorKindPhotoHelp": "Taken live in Verily, never picked from the gallery.",
+  "editorKindPhotoHelp": "People take a new photo in Verily, and can't pick one from their gallery. It shows what you asked for at that moment.",
   "@editorKindPhotoHelp": {
-    "description": "One-line explanation of the 'Take a photo' proof kind."
+    "description": "Tells a creator who chose the 'Take a photo' proof what people do for it, and what that shows."
   },
   "editorKindPhotoDefaultTitle": "Take the photo",
   "@editorKindPhotoDefaultTitle": {
@@ -586,9 +586,9 @@
   "@editorKindAudio": {
     "description": "Name of the 'Record audio' proof kind."
   },
-  "editorKindAudioHelp": "Recorded live in Verily.",
+  "editorKindAudioHelp": "People record it in Verily while it happens, and can't pick an older recording. It shows what could be heard, not what could be seen.",
   "@editorKindAudioHelp": {
-    "description": "One-line explanation of the 'Record audio' proof kind."
+    "description": "Tells a creator who chose the 'Record audio' proof what people do for it, and what that shows."
   },
   "editorKindAudioDefaultTitle": "Record it",
   "@editorKindAudioDefaultTitle": {
@@ -602,9 +602,9 @@
   "@editorKindApp": {
     "description": "Name of the 'Confirmed by your App' proof kind."
   },
-  "editorKindAppHelp": "One of your Verily Apps tells Verily it happened. Verily doesn't check the act itself.",
+  "editorKindAppHelp": "Your App confirms to Verily that people did it. Verily doesn't check the act itself.",
   "@editorKindAppHelp": {
-    "description": "One-line explanation of the 'Confirmed by your App' proof kind."
+    "description": "Tells a creator who chose the 'Confirmed by your App' proof what people do for it, and what that shows."
   },
   "editorKindAppDefaultTitle": "Confirmed by your App",
   "@editorKindAppDefaultTitle": {
@@ -775,9 +775,9 @@
   "@editorSpokenChallenge": {
     "description": "Toggle for the live spoken challenge on recordings."
   },
-  "editorSpokenChallengeHelp": "Verily gives each person a fresh word to say while recording, so an old or generated clip can't pass.",
+  "editorSpokenChallengeHelp": "Each person says a new word that Verily gives them while they record. That makes an old or generated clip hard to pass off as new.",
   "@editorSpokenChallengeHelp": {
-    "description": "Explains the spoken challenge."
+    "description": "Right under the switch \"Ask for a spoken word\", on or off."
   },
   "editorMoreChecks": "More checking options",
   "@editorMoreChecks": {
@@ -2678,10 +2678,6 @@
         "type": "int"
       }
     }
-  },
-  "actionProofOptional": "Optional",
-  "@actionProofOptional": {
-    "description": "Marks a step that is not required."
   },
   "actionProofStateOpen": "Not done yet",
   "@actionProofStateOpen": {

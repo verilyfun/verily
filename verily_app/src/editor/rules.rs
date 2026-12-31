@@ -197,10 +197,7 @@ impl Forms {
 		let mut panel = View()
 			.class(theme::STACK)
 			.child(chrome::Title(heading(kind, &l)))
-			.children(
-				(kind == ProofKind::VenueCode)
-					.then(|| chrome::Muted(l.editor_kind_venue_code_help())),
-			)
+			.children(help(rule, &l).map(chrome::Muted))
 			.child(edit.field(Part::Name, &rule.title, |f| Some(&mut f.rule.title)))
 			.child(edit.field(Part::Instructions, &rule.instructions, |f| {
 				Some(&mut f.rule.instructions)
@@ -215,7 +212,8 @@ impl Forms {
 							rule.spoken_word = !rule.spoken_word;
 						}
 					}),
-				);
+				)
+				.child(chrome::Muted(l.editor_spoken_challenge_help()));
 		}
 		match &rule.check {
 			ProofCheck::Standard {} => panel,
@@ -289,6 +287,25 @@ pub(super) fn heading(kind: ProofKind, l: &L10n) -> &'static str {
 		ProofKind::App => l.editor_kind_app(),
 		ProofKind::Note => l.review_kind_note(),
 	}
+}
+
+/// What people do for `rule`, and what that shows. A video that counts reps is
+/// checked for something else than one that only has to show something. Nobody can
+/// choose a note, so it has nothing to say here.
+fn help(rule: &ProofRule, l: &L10n) -> Option<&'static str> {
+	Some(match rule.kind {
+		ProofKind::Photo => l.editor_kind_photo_help(),
+		ProofKind::Audio => l.editor_kind_audio_help(),
+		ProofKind::Video if matches!(rule.check, ProofCheck::Repetitions { .. }) => {
+			l.editor_kind_movement_reps_help()
+		}
+		ProofKind::Video => l.editor_kind_video_help(),
+		ProofKind::Presence => l.editor_kind_location_help(),
+		ProofKind::Movement => l.editor_kind_motion_help(),
+		ProofKind::VenueCode => l.editor_kind_venue_code_help(),
+		ProofKind::App => l.editor_kind_app_help(),
+		ProofKind::Note => return None,
+	})
 }
 
 fn blank(kind: ProofKind, l: L10n) -> ProofRule {
@@ -889,6 +906,99 @@ mod tests {
 		assert_eq!(screen.shows(HELP), 0);
 		tick(&mut screen, "Venue code");
 		assert_eq!(screen.shows(HELP), 1);
+	}
+
+	/// Each says its own, right under its heading, and only while it's chosen.
+	#[test]
+	fn a_chosen_proof_says_what_people_do_and_what_that_shows() {
+		let l = L10n::new(&[]);
+		let kinds = [
+			(
+				l.do_proof_photo(),
+				ProofKind::Photo,
+				l.editor_kind_photo_help(),
+			),
+			(
+				l.do_proof_video(),
+				ProofKind::Video,
+				l.editor_kind_video_help(),
+			),
+			(
+				l.do_proof_audio(),
+				ProofKind::Audio,
+				l.editor_kind_audio_help(),
+			),
+			(
+				l.do_proof_place(),
+				ProofKind::Presence,
+				l.editor_kind_location_help(),
+			),
+			(
+				l.do_proof_motion(),
+				ProofKind::Movement,
+				l.editor_kind_motion_help(),
+			),
+			(
+				l.do_proof_venue_code(),
+				ProofKind::VenueCode,
+				l.editor_kind_venue_code_help(),
+			),
+			(l.do_proof_app(), ProofKind::App, l.editor_kind_app_help()),
+		];
+		let mut screen = Screen::open(Route::NewAction);
+		// A new action starts with a photo.
+		tick(&mut screen, l.do_proof_photo());
+		for (choice, chosen, help) in kinds {
+			tick(&mut screen, choice);
+			for (_, kind, text) in kinds {
+				assert_eq!(
+					screen.shows(text),
+					usize::from(kind == chosen),
+					"{choice}: {text}"
+				);
+			}
+			let top = |text| screen.ui.find(&Finder::text(text)).unwrap().frame.y;
+			let name = Finder::aria_role(Role::TextBox, NAME);
+			let name = screen.ui.find(&name).unwrap().frame.y;
+			assert!(
+				top(heading(chosen, &l)) < top(help) && top(help) < name,
+				"{choice}"
+			);
+			tick(&mut screen, choice);
+			assert_eq!(screen.shows(help), 0, "{choice}");
+		}
+	}
+
+	/// It's on for every new recording, and nobody can tell from its name why.
+	#[test]
+	fn a_recording_says_what_its_spoken_word_is_for() {
+		let l = L10n::new(&[]);
+		let mut screen = Screen::open(Route::NewAction);
+		assert_eq!(screen.shows(l.editor_spoken_challenge_help()), 0);
+		tick(&mut screen, l.do_proof_audio());
+		for _ in 0..2 {
+			assert_eq!(screen.shows(l.editor_spoken_challenge_help()), 1);
+			screen.press(l.editor_spoken_challenge());
+		}
+	}
+
+	#[test]
+	fn a_video_that_counts_reps_says_so_in_place_of_what_a_video_says() {
+		let l = L10n::new(&[]);
+		let helps = [
+			l.editor_kind_video_help(),
+			l.editor_kind_movement_reps_help(),
+		];
+		let says = |screen: &Screen| helps.map(|text| screen.shows(text));
+		let mut screen = Screen::open(Route::NewAction);
+		tick(&mut screen, l.do_proof_video());
+		assert_eq!(says(&screen), [1, 0]);
+		for _ in 0..2 {
+			screen.press(l.editor_kind_movement_reps());
+			assert_eq!(says(&screen), [0, 1]);
+			screen.press(l.editor_remove_target());
+			assert_eq!(says(&screen), [1, 0]);
+		}
 	}
 
 	#[test]
