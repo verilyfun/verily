@@ -2659,15 +2659,16 @@ mod tests {
 	/// one after the other.
 	fn all_refused() -> Managed {
 		let mut page = Managed::open(hooked(), || panic!("nothing is sent yet"));
-		page.write("App name", "Walker");
 		page.write("Webhook address", "http://hiker.example/hook");
-		page.write("Return address", "http://hiker.example");
-		page.make_with("Save changes", || {
-			Err(FnError::Server("duplicateAppName".into()))
-		});
 		page.make_with("Save changes", || {
 			Err(FnError::Invalid("invalidWebhookUrl".into()))
 		});
+		// The server looks at the name before the address.
+		page.write("App name", "Walker");
+		page.make_with("Save changes", || {
+			Err(FnError::Server("duplicateAppName".into()))
+		});
+		page.write("Return address", "http://hiker.example");
 		page.make_with("Add address", || {
 			Err(FnError::Invalid("invalidRedirectUri".into()))
 		});
