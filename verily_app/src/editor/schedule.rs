@@ -20,8 +20,8 @@ use verily_shared::RewardTermsDraft;
 use verily_shared::Timestamp;
 
 use self::dates::Date;
+use self::day::NO_ZONE;
 use self::day::chosen_zone;
-use self::day::is_utc;
 use self::day::zone_issue;
 use super::budget;
 use super::notice::Notice;
@@ -67,7 +67,7 @@ pub(super) struct Typed {
 	recurrence: DraftRecurrence,
 	zone: Option<String>,
 	texts: [String; 4],
-	dates: [dates::Typed; 3],
+	dates: [dates::Entry; 3],
 }
 
 impl Schedule {
@@ -152,7 +152,7 @@ impl Schedule {
 		// It says UTC when the idea named no place.
 		let named = daily
 			.map(|terms| terms.time_zone)
-			.filter(|zone| !is_utc(zone));
+			.filter(|zone| zone != NO_ZONE);
 		self.zone.set(named);
 		self.zone_open.set(false);
 	}
@@ -347,10 +347,14 @@ impl Schedule {
 						return;
 					}
 					self.recurrence.set(value);
-					// The zone stays, for whoever only looked at the other choice.
+					// The zone stays, for whoever only looked at the other choice. One
+					// that is wrong doesn't: nothing would say so when they come back.
 					if value == DraftRecurrence::Once {
 						self.zone_open.set(false);
-						problems.clear(Spot::TimeZone);
+						if problems.is_at(Spot::TimeZone) {
+							self.zone.set(None);
+							problems.clear(Spot::TimeZone);
+						}
 					}
 				})
 				.build()

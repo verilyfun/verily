@@ -96,14 +96,6 @@ pub(super) struct Entry {
 	stored: Option<Timestamp>,
 }
 
-/// What an [`Entry`] comes to, for telling whether anything was typed since.
-#[derive(Clone, PartialEq)]
-pub(super) struct Typed {
-	source: Source,
-	shown: (String, String),
-	at: Result<Option<Timestamp>, ()>,
-}
-
 impl Entry {
 	fn new(source: Source, day: &str, time: &str) -> Self {
 		Self {
@@ -168,12 +160,18 @@ impl Date {
 		}
 	}
 
-	pub fn typed(self) -> Typed {
-		let entry = self.entry();
-		Typed {
-			source: entry.source,
-			shown: entry.shown(self.at_end()),
-			at: entry.read(self.at_end()),
+	/// What the creator chose or typed, for telling whether they did again since.
+	/// It stays the same when midnight passes, when the phone learns its time zone,
+	/// and when a save stores the moment it means.
+	pub fn typed(self) -> Entry {
+		let entry = self.entry.get();
+		match entry.source {
+			Source::Closing => Entry::new(entry.source, "", ""),
+			// Without a day, the moment is all there is of a saved date.
+			Source::Choice | Source::Fields => Entry {
+				stored: entry.stored.filter(|_| entry.day.is_empty()),
+				..entry
+			},
 		}
 	}
 
@@ -380,7 +378,7 @@ impl Date {
 	/// for the other. Phones show the form that each has to be typed in.
 	fn fields(self, words: &str, wrong: bool, locked: bool, problems: Problems) -> Element {
 		let l10n = use_l10n();
-		let (day, time) = self.entry.get().shown(self.at_end());
+		let (day, time) = self.entry().shown(self.at_end());
 		// A day that can be read leaves only its time to be wrong.
 		let late = wrong
 			&& date(&day, self.at_end()).is_ok_and(|day| day.is_some())
@@ -484,7 +482,7 @@ pub(in crate::editor) mod tests {
 	use crate::ops::SaveAction;
 	use crate::partner_test::button;
 	use crate::routes::EditAction;
-	use crate::test_runtime::{advance, set_clock};
+	use crate::test_runtime::{advance, install, set_clock};
 	use crate::zone::somewhere::set_zone;
 
 	pub const OPENS: &str = "Opens";
@@ -1194,6 +1192,52 @@ pub(in crate::editor) mod tests {
 			tap(&mut screen, ENDS, OWN);
 			assert_eq!(value(&screen, &day(ENDS)), "2027-02-01");
 		}
+	}
+
+	/// The page and the focus stay where they are for somebody who is typing.
+	#[test]
+	fn only_the_creator_changes_what_they_typed() {
+		install();
+		let typed = |day: &str, time: &str| Entry::new(Source::Fields, day, time);
+		let saved = |source| Entry::stored(source, at("2027-02-10T18:30:00Z"));
+		Owner::new().with(|| {
+			for (name, entry) in [
+				("in a month", Entry::new(Source::Closing, "", "")),
+				("when it closes", saved(Source::Closing)),
+				("no date", Entry::new(Source::Choice, "", "")),
+				("a choice", Entry::new(Source::Choice, "2027-02-10", "")),
+				("a saved date", saved(Source::Choice)),
+				("a saved date in the fields", saved(Source::Fields)),
+				("a day", typed("2027-02-10", "")),
+				("a day and a time", typed("2027-02-10", "18:30")),
+				("half a date", typed("2027-0", "")),
+				("no day yet", typed("", "18:30")),
+			] {
+				for is_sent_first in [true, false] {
+					set_clock(at("2026-12-31T23:30:00Z").timestamp_millis());
+					let date = Date::new(Spot::Ends, &format!("{name} {is_sent_first}"));
+					date.entry.set(entry.clone());
+					let before = date.typed();
+					let is_same = || date.typed() == before;
+					let send = || {
+						let sent = date.read(None).ok().flatten();
+						date.pin(sent.map(|at| at.to_rfc3339()).as_deref());
+					};
+					if is_sent_first {
+						send();
+						assert!(is_same(), "{name}: sent");
+					}
+					advance(Duration::from_hours(1));
+					assert!(is_same(), "{name}: midnight");
+					let _here = set_zone("Africa/Lagos");
+					assert!(is_same(), "{name}: a time zone");
+					send();
+					assert!(is_same(), "{name}: sent later");
+					date.put(Source::Fields, "2027-02-11", "");
+					assert!(!is_same(), "{name}: typed");
+				}
+			}
+		});
 	}
 
 	/// A phone learns its zone a moment after it starts, and that can be while a

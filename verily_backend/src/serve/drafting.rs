@@ -293,15 +293,16 @@ fn suggestion(drafted: DraftedAction) -> ActionDraftSuggestion {
 }
 
 /// A daily action needs a real time zone, because its day ends at midnight
-/// there. Any other becomes UTC. That's also what the model answers when the
-/// idea names no place, and the form then takes the creator's own.
+/// there. Any other becomes UTC, and so does every other name for it. That's
+/// what the model answers when the idea names no place, and the form then takes
+/// the creator's own.
 fn schedule(daily: bool, time_zone: String) -> Option<DraftSchedule> {
 	daily.then(|| {
 		let schedule = DraftSchedule {
 			recurrence: DraftRecurrence::Daily,
 			..DraftSchedule::default()
 		};
-		if time_zone.parse::<chrono_tz::Tz>().is_ok() {
+		if super::time_zone::time_zone(&time_zone).is_ok_and(|zone| !zone.is_utc()) {
 			DraftSchedule {
 				time_zone,
 				..schedule

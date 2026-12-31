@@ -12,18 +12,15 @@ use crate::l10n::use_l10n;
 use crate::theme;
 use crate::zone;
 
-/// The time zone of an action for which nobody chose one.
-const NO_ZONE: &str = "UTC";
+/// The time zone of an action for which nobody chose one, and of an AI draft
+/// whose idea named no place.
+pub(super) const NO_ZONE: &str = "UTC";
 
 /// The time zone that somebody chose in `terms`. One that happens once has UTC
 /// by itself, and every daily one was saved with its own.
 pub(super) fn chosen_zone(terms: &DraftSchedule) -> Option<String> {
 	let is_chosen = terms.recurrence == DraftRecurrence::Daily || terms.time_zone != NO_ZONE;
 	is_chosen.then(|| terms.time_zone.clone())
-}
-
-pub(super) fn is_utc(zone: &str) -> bool {
-	matches!(zone, "UTC" | "Etc/UTC")
 }
 
 /// What the form can tell is wrong with a time zone. The server knows the names.
@@ -55,7 +52,7 @@ impl Schedule {
 		let l10n = use_l10n();
 		let zone = self.time_zone();
 		// Nothing wrong is ever hidden.
-		let stays_open = problems.at(Spot::TimeZone).is_some() || zone_issue(&zone).is_some();
+		let stays_open = problems.is_at(Spot::TimeZone) || zone_issue(&zone).is_some();
 		let is_open = stays_open || self.zone_open.get();
 		// Half a name is no zone yet, so the field speaks for itself.
 		let says = if is_open {
@@ -349,19 +346,18 @@ mod tests {
 		let drafted = |zone: &str| stored(daily(zone)).schedule;
 		leptoskit::reactive::Owner::new().with(|| {
 			let form = Schedule::new("drafted");
-			for utc in ["UTC", "Etc/UTC"] {
-				form.suggest(drafted(LONDON));
-				assert_eq!(form.time_zone(), LONDON);
-				form.suggest(drafted(utc));
-				assert_eq!(form.time_zone(), "UTC");
-				// It can become known after the draft arrived.
-				let _here = set_zone(LAGOS);
-				assert_eq!(form.time_zone(), LAGOS);
-				form.suggest(drafted("Asia/Tokyo"));
-				assert_eq!(form.time_zone(), "Asia/Tokyo");
-				form.suggest(drafted(utc));
-				assert_eq!(form.time_zone(), LAGOS);
-			}
+			form.suggest(drafted(LONDON));
+			assert_eq!(form.time_zone(), LONDON);
+			form.suggest(drafted("UTC"));
+			assert_eq!(form.time_zone(), "UTC");
+			// It can become known after the draft arrived.
+			let here = set_zone(LAGOS);
+			assert_eq!(form.time_zone(), LAGOS);
+			form.suggest(drafted("Asia/Tokyo"));
+			assert_eq!(form.time_zone(), "Asia/Tokyo");
+			form.suggest(drafted("UTC"));
+			assert_eq!(form.time_zone(), LAGOS);
+			drop(here);
 			// One that happens once leaves nothing of the daily one before it.
 			form.suggest(drafted(LONDON));
 			form.suggest(None);
@@ -467,6 +463,31 @@ mod tests {
 		assert!(opened(&screen).is_some());
 		screen.press(CHANGE);
 		assert_day(&screen, LONDON);
+	}
+
+	/// The field is closed when they come back, so nothing would say that it's
+	/// wrong.
+	#[test]
+	fn a_look_at_the_other_choice_drops_a_zone_that_was_refused() {
+		let _here = set_zone(LAGOS);
+		for wrong in ["", "Mars/Olympus"] {
+			let mut screen = new_action();
+			screen.press(DAILY);
+			screen.press(CHANGE);
+			enter(&mut screen, wrong);
+			// The form itself refuses the empty one.
+			if !wrong.is_empty() {
+				server_answers::<SaveAction>(Err(FnError::Invalid("invalidTimeZone".into())));
+			}
+			screen.press(SAVE);
+			screen.settle();
+			let open = opened(&screen).expect("the field is open");
+			assert!(open.props.aria().description.is_some(), "{wrong}");
+			screen.press(ONCE);
+			screen.press(DAILY);
+			assert_day(&screen, LAGOS);
+			assert_eq!(sends(&mut screen), daily(LAGOS));
+		}
 	}
 
 	#[test]

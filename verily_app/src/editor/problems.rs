@@ -435,6 +435,12 @@ impl Problems {
 		Some(l10n.editor_fix_errors(count, &fields))
 	}
 
+	/// Whether the field at `spot` has a problem on show.
+	pub fn is_at(self, spot: Spot) -> bool {
+		let shown = self.shown.get();
+		shown.problems.iter().any(|problem| problem.spot == spot)
+	}
+
 	/// What to say under the field at `spot`.
 	pub fn at(self, spot: Spot) -> Option<chrome::FieldError> {
 		let l10n = use_l10n();
