@@ -12,7 +12,7 @@ use leptoskit::query::{now_ms, try_sleep};
 use leptoskit::reactive::Executor;
 use leptoskit_skribble::maps::Camera;
 
-use super::pin_map::pin_map;
+use super::pin_map::{can_show, pin_map};
 use super::problems::{Issue, Problem, Problems, Spot};
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
@@ -312,8 +312,9 @@ impl Pin {
 			.then(|| self.use_my_location(&l))
 			.unzip();
 		let is_wrong = |spot| problems.at(spot).is_some();
-		// Nothing wrong is ever hidden, nor coordinates that are no pin yet.
-		let stays_open = !self.is_blank() && (fixed || self.point().is_none())
+		// Nothing wrong is ever hidden, nor coordinates that the map doesn't show.
+		let is_on_map = self.point().is_some_and(can_show);
+		let stays_open = !self.is_blank() && (fixed || !is_on_map)
 			|| is_wrong(Spot::Latitude)
 			|| is_wrong(Spot::Longitude);
 		let is_open = stays_open || self.open.get();
@@ -612,8 +613,16 @@ pub(super) mod tests {
 		}
 		assert!(!shows_radius(&screen));
 
-		// A pin that was saved needs no fields. What can't be one does, and stays
-		// open while it's put right.
+		// A pin that was saved needs no fields, unless the map ends before it. What
+		// can't be a pin does, and stays open while it's put right.
+		let mut far = Screen::editing(DraftInput {
+			latitude: Some(89.5),
+			longitude: Some(-0.12),
+			..draft()
+		});
+		assert!(is_open(&far) && shows_radius(&far));
+		enter(&mut far, latitude, "8");
+		assert!(is_open(&far) && shows_radius(&far));
 		for (saved, opens) in [(Some(51.5), false), (Some(91.0), true), (None, true)] {
 			let mut screen = Screen::editing(DraftInput {
 				latitude: saved,

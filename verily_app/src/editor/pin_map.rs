@@ -65,6 +65,13 @@ fn camera(point: Option<Point>, view: Option<Camera>, radius: i64, size: Size) -
 	}
 }
 
+/// Whether the map can show a pin there. It ends before the poles, and a pin
+/// beyond keeps what was typed. One moved to the very edge was rounded to six
+/// decimals, maybe upwards.
+pub(super) fn can_show((latitude, _): Point) -> bool {
+	latitude.abs() <= MAX_LATITUDE + 1e-6
+}
+
 /// `checked` is whether proof has to come from the place, within `radius`.
 /// `view` is what the creator chose to look at, until then the map decides.
 /// `place` receives the pin's new point, and `problems` can say that it's missing.
@@ -79,9 +86,7 @@ pub(super) fn pin_map(
 	let l = use_l10n();
 	let room = Room::new(KEY);
 	let size = room.size().unwrap_or(SMALLEST);
-	// The map ends before the poles. A pin there keeps what was typed. One moved
-	// to the very edge was rounded to six decimals, maybe upwards.
-	let point = point.filter(|(latitude, _)| latitude.abs() <= MAX_LATITUDE + 1e-6);
+	let point = point.filter(|&point| can_show(point));
 	let camera = camera(point, view.get(), radius, size);
 	let reach = radius as f64 / street_map::metres(camera);
 	// A circle far larger than the map is only its hatching.
