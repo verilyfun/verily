@@ -22,9 +22,9 @@ example that takes an App from registration to confirming people, see
 
 | Field          | Notes                                                                              |
 | -------------- | ---------------------------------------------------------------------------------- |
-| Name           | Up to 80 bytes of UTF-8, shown to participants when the App vouches for a step     |
+| Name           | Up to 80 characters, shown to participants when the App vouches for a step         |
 | API keys       | `vly_…`, shown once, stored only as SHA-256 hashes, at most two active             |
-| Webhook URL    | HTTPS only; receives signed events and verification calls                          |
+| Webhook URL    | HTTPS only, up to 512 characters; receives signed events and verification calls    |
 | Webhook secret | `whsec_…`, used to sign outbound requests; rotatable, shown once                   |
 | Redirect URIs  | Exact-match list for deep-link returns (`https://…` or a registered custom scheme) |
 | App ID         | Under **Keys** on its page; names the App in a link address and a receipt's `aud`  |
@@ -369,8 +369,8 @@ Content-Type: application/json
 ```
 
 - The HMAC key is the UTF-8 bytes of the whole `whsec_…` string. During a
-  rotation's 24-hour overlap the header carries two `v1` entries; accept the
-  request when either matches, and reject a `t` too far from your clock.
+  rotation's 24-hour overlap the header carries two `v1` entries.
+  [Check it](#check-a-webhooks-signature) on every call.
 - `data` by type: `attempt.verified` and `attempt.rejected` as above
   (`rejected` adds `reason`); `payout.released`
   `{"payout","attempt","action","subject","amountAtoms","mint","releasedAt"}`,
@@ -394,6 +394,58 @@ Content-Type: application/json
   ignored. Anything else is retried with the same body and id, 30 s doubling
   to at most 2 hours, up to 12 attempts, unless it's a test. Deduplicate on
   `id`. A revoked App receives nothing further.
+
+### Check a webhook's signature
+
+Anyone can send a request to your webhook address. Only one with a good
+`Verily-Signature` comes from Verily, so check it before you do anything with the
+body, for an event and for a verification call. In JavaScript, with nothing but
+Node:
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+/**
+ * Whether Verily signed `body`, a Buffer with the bytes as they arrived, within
+ * five minutes of `now`. `header` is the request's Verily-Signature.
+ */
+export function isFromVerily(header, body, secret, now = Date.now() / 1000) {
+  const parts = (header ?? "").split(",").map((part) => part.split("="));
+  const time = parts.find(([name]) => name === "t")?.[1];
+  if (!(Math.abs(now - Number(time)) <= 300)) {
+    return false;
+  }
+  const expected = createHmac("sha256", secret)
+    .update(`${time}.`)
+    .update(body)
+    .digest();
+  // For a day after a rotation there are two signatures. One has to match.
+  return parts.some(([name, value]) => {
+    const given = Buffer.from(name === "v1" ? (value ?? "") : "", "hex");
+    return given.length === expected.length && timingSafeEqual(given, expected);
+  });
+}
+```
+
+- **Use the bytes that arrived.** A body that was parsed and written again has
+  another signature. In Express, for example, that means `express.raw()` for
+  this address instead of `express.json()`.
+- **The key is the whole secret**, with its `whsec_`.
+- **Refuse everything else**, for example with a 401. Verily then calls again
+  later, and the App's page shows what your server answered.
+
+Try your own code with this call. Its secret is `whsec_example`, and your clock
+has to stand at 1791820900:
+
+```http
+Verily-Signature: t=1791820900,v1=14aad89841f45a12b8ba0e797a4540419c3fa4ee07c60a197b08173be00f3ecc
+
+{"id":"vev_example","type":"webhook.test","createdAt":"2026-10-12T16:01:40Z","data":{}}
+```
+
+The body has no line break at its end. Once your code accepts it, and refuses it
+with any other character in it, put the App's own secret in and select **Send a
+test** on the App's page.
 
 ## 2. Verify with Verily (deep links)
 
