@@ -30,6 +30,7 @@ use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::state::remember;
 use crate::theme;
+use crate::zone;
 
 /// The most times one reward can be paid.
 const MAX_PAYOUTS: i64 = RewardTermsDraft::MAX_PAYOUTS as i64;
@@ -57,7 +58,7 @@ pub(super) struct Schedule {
 pub(super) struct Typed {
 	recurrence: DraftRecurrence,
 	texts: [String; 5],
-	dates: [dates::Entry; 3],
+	dates: [dates::Typed; 3],
 }
 
 impl Schedule {
@@ -95,6 +96,15 @@ impl Schedule {
 		}
 		self.funding.set(schedule.funding);
 		self.saved.set(Some((amount, schedule)));
+	}
+
+	/// The dates go out as those of `terms`. The time zone can come before the
+	/// answer, and must not turn them into other moments than the server has. If it
+	/// never gets them, they are still what the creator meant.
+	pub fn send(self, terms: &DraftSchedule) {
+		self.opens.pin(terms.opens_at.as_deref());
+		self.closes.pin(terms.closes_at.as_deref());
+		self.expiry.pin(terms.expires_at.as_deref());
 	}
 
 	/// Takes over how another action runs and what it gives out for `amount`.
@@ -353,6 +363,10 @@ impl Schedule {
 			300,
 			Fragment::new()
 				.with(super::section(4, l10n.editor_timing_heading(), 299))
+				.with(chrome::Muted(zone::current().map_or_else(
+					|| l10n.editor_times_utc().to_owned(),
+					|zone| l10n.editor_times_here(zone.name()),
+				)))
 				.with(
 					View()
 						.class(theme::ROW)
@@ -421,9 +435,10 @@ impl Schedule {
 				self.expiry.follow_close();
 				problems.clear(Spot::Closes);
 			}
+			let here = zone::current();
 			notice.set_while(set, move || {
 				last.is_none_or(|last| positive(&self.capacity.get(), i64::MAX) == Some(last))
-					&& end.is_none_or(|end| self.closing() == Some(end))
+					&& end.is_none_or(|end| self.closing() == Some(end) && zone::current() == here)
 			});
 			above.request();
 		};
@@ -670,6 +685,11 @@ mod tests {
 		assert_eq!(said(&screen, CLOSES), IN_A_MONTH);
 		assert_eq!(said(&screen, ENDS), IN_A_MONTH);
 		assert_eq!(screen.shows(SET), 1);
+
+		// The date it names is another one where they are now.
+		let _here = crate::zone::somewhere::set_zone("Africa/Lagos");
+		screen.ui.pump();
+		assert_eq!(screen.shows(SET), 0);
 	}
 
 	#[test]

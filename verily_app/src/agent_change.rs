@@ -26,6 +26,7 @@ use crate::model::ProofKind;
 use crate::model::ProofRule;
 use crate::theme;
 use crate::theme::Role;
+use crate::zone;
 
 /// Everything `change` does, ending with what confirming it leads to.
 pub(crate) fn details(change: &AgentChange) -> Element {
@@ -315,10 +316,15 @@ fn timing(schedule: &DraftSchedule, seed: i64) -> Element {
 	let l10n = use_l10n();
 	let opens = schedule.opens_at.as_deref().map(date);
 	let closes = schedule.closes_at.as_deref().map(date);
+	// An agent can have named the same moment in another time zone.
+	let zone = (opens.is_some() || closes.is_some() || schedule.expires_at.is_some())
+		.then(zone::current)
+		.flatten();
 	chrome::Card(
 		seed,
 		Fragment::new()
 			.with(chrome::Title(l10n.editor_timing_heading()))
+			.with(zone.map(|zone| chrome::Muted(l10n.editor_times_here(zone.name()))))
 			.with(chrome::Body(match schedule.recurrence {
 				DraftRecurrence::Once => l10n.approve_once().to_owned(),
 				DraftRecurrence::Daily => l10n.approve_daily(&schedule.time_zone),
@@ -407,20 +413,31 @@ fn total(amount: &str, payouts: i64) -> Option<String> {
 	})
 }
 
-/// One instant in UTC, as the editor writes them. The editor has no seconds,
-/// but an agent can send some, and then they are part of the terms. Text that
-/// is not a date is shown as it is instead of hiding a term.
+/// One instant in the person's own time, or in UTC while that isn't known. The
+/// editor has no seconds, but an agent can send some, and then they are part of
+/// the terms. Text that is not a date is shown as it is instead of hiding a
+/// term.
+///
+/// Clocks that go back show an hour twice. The second time is in UTC, so that no
+/// two moments ever read the same.
 fn date(text: &str) -> String {
 	text.parse::<Timestamp>().map_or_else(
 		|_| text.to_owned(),
 		|date| {
 			let whole_minute = date.timestamp() % 60 == 0 && date.timestamp_subsec_nanos() == 0;
-			let format = if whole_minute {
-				"%Y-%m-%d %H:%M UTC"
-			} else {
-				"%Y-%m-%d %H:%M:%S%.f UTC"
+			let here = zone::current().and_then(|zone| {
+				let local = zone.local(date);
+				(zone.instant(local) == Some(date)).then_some(local)
+			});
+			let format = match (whole_minute, here.is_some()) {
+				(true, true) => "%Y-%m-%d %H:%M",
+				(true, false) => "%Y-%m-%d %H:%M UTC",
+				(false, true) => "%Y-%m-%d %H:%M:%S%.f",
+				(false, false) => "%Y-%m-%d %H:%M:%S%.f UTC",
 			};
-			date.format(format).to_string()
+			here.unwrap_or_else(|| date.naive_utc())
+				.format(format)
+				.to_string()
 		},
 	)
 }
@@ -791,6 +808,38 @@ mod tests {
 			("2027-01-31T23:59:00.5Z", "2027-01-31 23:59:00.500 UTC"),
 			("2027-01-31T23:59:00+02:00", "2027-01-31 21:59 UTC"),
 			("soon", "soon"),
+		] {
+			assert_eq!(date(text), shown);
+		}
+	}
+
+	#[test]
+	fn a_time_is_in_the_persons_own_zone_with_the_same_precision() {
+		crate::test_runtime::install();
+		let _here = crate::zone::somewhere::set_zone("Asia/Kolkata");
+		for (text, shown) in [
+			("2027-01-31T23:59:00Z", "2027-02-01 05:29"),
+			("2027-01-31T23:59:59Z", "2027-02-01 05:29:59"),
+			("2027-01-31T23:59:00.5Z", "2027-02-01 05:29:00.500"),
+			("soon", "soon"),
+		] {
+			assert_eq!(date(text), shown);
+		}
+	}
+
+	#[test]
+	fn two_moments_never_read_the_same_when_the_clocks_go_back() {
+		crate::test_runtime::install();
+		let _here = crate::zone::somewhere::set_zone("Europe/London");
+		for (text, shown) in [
+			("2027-10-30T23:59:59Z", "2027-10-31 00:59:59"),
+			("2027-10-31T00:30:00Z", "2027-10-31 01:30"),
+			("2027-10-31T01:30:00Z", "2027-10-31 01:30 UTC"),
+			("2027-10-31T01:59:59Z", "2027-10-31 01:59:59 UTC"),
+			("2027-10-31T02:00:00Z", "2027-10-31 02:00"),
+			// None is shown twice when they go forward.
+			("2027-03-28T00:59:59Z", "2027-03-28 00:59:59"),
+			("2027-03-28T01:00:00Z", "2027-03-28 02:00"),
 		] {
 			assert_eq!(date(text), shown);
 		}

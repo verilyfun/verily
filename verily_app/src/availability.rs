@@ -1,8 +1,8 @@
 //! When an action can be done, and why it can't be started now, in words.
 //!
-//! LeptosKit doesn't tell a screen the viewer's time zone, so every date is in
-//! UTC and says so. The server decides whether an action can be started. The
-//! phone's clock only picks the words around a date and when to ask again.
+//! Dates are in the person's own time, or in UTC while [`zone`] doesn't know
+//! that. The server decides whether an action can be started. The phone's clock
+//! only picks the words around a date and when to ask again.
 
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use crate::model::AttemptRow;
 use crate::model::AttemptStatus;
 use crate::model::DraftRecurrence;
 use crate::model::ProofKind;
+use crate::zone;
 
 /// The least and the most time between questions the server has answered the
 /// same way.
@@ -202,16 +203,23 @@ pub(crate) fn words(instant: &str, now: Timestamp, l10n: &L10n) -> Option<String
 	instant.parse().ok().map(|instant| date(instant, now, l10n))
 }
 
-/// `3 January, 09:00 UTC`, with the year when it isn't this one.
+/// `3 January, 09:00` in the person's own time, or `3 January, 09:00 UTC`
+/// while that isn't known. The year is there when it isn't this one.
 pub(crate) fn date(instant: Timestamp, now: Timestamp, l10n: &L10n) -> String {
-	let part = |format| instant.format(format).to_string();
+	let (at, now) = (zone::local(instant), zone::local(now));
+	let part = |format| at.format(format).to_string();
 	let year = part("%Y");
 	let year = if year == now.format("%Y").to_string() {
 		"current"
 	} else {
 		&year
 	};
-	l10n.action_date_time(&part("%-d"), &part("%-m"), year, &part("%H:%M"))
+	let (day, month, time) = (part("%-d"), part("%-m"), part("%H:%M"));
+	if zone::current().is_some() {
+		l10n.action_date_time(&day, &month, year, &time)
+	} else {
+		l10n.action_date_time_utc(&day, &month, year, &time)
+	}
 }
 
 #[cfg(test)]
@@ -253,6 +261,50 @@ mod tests {
 			let now = NOW.parse().unwrap();
 			(blocked(item, now, &l10n), schedule(item, now, &l10n))
 		})
+	}
+
+	#[test]
+	fn dates_are_in_the_time_of_whoever_reads_them() {
+		crate::test_runtime::set_clock(1_798_099_200_000);
+		for (zone, opens, says) in [
+			(
+				"Africa/Lagos",
+				"2026-12-28T09:00:00Z",
+				"Opens 28 December, 10:00",
+			),
+			// The day and the year are those of the calendar on the wall.
+			(
+				"Africa/Lagos",
+				"2026-12-31T23:30:00Z",
+				"Opens 1 January 2027, 00:30",
+			),
+			(
+				"America/New_York",
+				"2027-01-01T04:59:00Z",
+				"Opens 31 December, 23:59",
+			),
+			(
+				"Asia/Kolkata",
+				"2026-12-28T09:00:00Z",
+				"Opens 28 December, 14:30",
+			),
+			// Summer time by then.
+			(
+				"Europe/London",
+				"2027-07-01T09:00:00Z",
+				"Opens 1 July 2027, 10:00",
+			),
+			(
+				"UTC",
+				"2026-12-28T09:00:00Z",
+				"Opens 28 December, 09:00 UTC",
+			),
+		] {
+			let _here = crate::zone::somewhere::set_zone(zone);
+			let mut item = item(ActionAvailability::NotYetOpen);
+			item.opens_at = Some(opens.into());
+			assert_eq!(said(&item).0.as_deref(), Some(says), "{zone}");
+		}
 	}
 
 	#[test]

@@ -4,7 +4,8 @@
 //! `service` feature on, the body of each one is a single call into this
 //! module, which owns the rules. HTTP and live requests use the same identity.
 //!
-//! Every operation needs a signed-in person. The caller is only ever the
+//! Every operation needs a signed-in person, except `list_templates` and
+//! `time_zone`, which say the same to everybody. The caller is only ever the
 //! signed-in identity: attempts, drafts, windows, and appeals are read
 //! through it, so someone else's row is not found. Reviewers see proof a
 //! person still has to decide, never their own. Domain rules come from
@@ -37,6 +38,7 @@ pub(crate) mod receipts;
 mod review;
 mod rewards_ops;
 mod templates;
+mod time_zone;
 mod uploads;
 pub(crate) mod verification_requests;
 
@@ -185,6 +187,7 @@ pub use rewards_ops::get_reward_support;
 pub use rewards_ops::prepare_reward_close;
 pub use rewards_ops::prepare_reward_funding;
 pub use templates::list_templates;
+pub use time_zone::time_zone;
 pub use uploads::confirm_media_upload;
 pub use uploads::request_media_upload;
 pub use verification_requests::accept_verification_request;
