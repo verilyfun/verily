@@ -13,6 +13,7 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::TextArea;
+use leptoskit::prelude::Update;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
 use leptoskit::rpc::FnError;
@@ -173,6 +174,7 @@ where
 	let name = remember("apps.create.name", String::new);
 	let webhook = remember("apps.create.webhook", String::new);
 	let problems = remember("apps.create.problems", Problems::default);
+	let failed = remember("apps.create.failed", || None::<&'static str>);
 	let name_field = FocusRequest::new();
 	// Only the visit owns the reveal. The mutation cache gets no credentials
 	// and a late response writes to a disposed signal after navigation.
@@ -196,8 +198,10 @@ where
 			drop(args.client.invalidate_scope(&query_scope::<ListMyApps>()));
 		}
 		if visit.try_get() == Some(true) {
+			let mut wrong = problems.get_untracked();
 			let otherwise = l10n.apps_register_failed();
-			problems.set(Problems::refused(l10n, &args.error, otherwise));
+			failed.set(wrong.refuse(l10n, &args.error, otherwise));
+			problems.set(wrong);
 		}
 	})
 	.with_on_success_async(|args| async move {
@@ -207,7 +211,13 @@ where
 	});
 	let register = mutation("apps.create.register", scope);
 	let pending = register.is_pending();
-	let wrong = problems.get();
+	// What was wrong is what somebody sends again now. If it still is, a screen
+	// reader says so again once it's back.
+	let wrong = if pending {
+		Problems::default()
+	} else {
+		problems.get()
+	};
 	chrome::Card(
 		707,
 		Fragment::new()
@@ -219,10 +229,7 @@ where
 					.value(name.get())
 					.on_change(move |next| {
 						name.set(next.to_owned());
-						let left = problems.get_untracked().without(|wrong| &mut wrong.name);
-						if let Some(left) = left {
-							problems.set(left);
-						}
+						corrected(problems, |wrong| &mut wrong.name);
 					})
 					.disabled(pending)
 					.seed(709)
@@ -237,10 +244,7 @@ where
 					.value(webhook.get())
 					.on_change(move |next| {
 						webhook.set(next.to_owned());
-						let left = problems.get_untracked().without(|wrong| &mut wrong.webhook);
-						if let Some(left) = left {
-							problems.set(left);
-						}
+						corrected(problems, |wrong| &mut wrong.webhook);
 					})
 					.disabled(pending)
 					.seed(711)
@@ -257,13 +261,13 @@ where
 						if visit.try_get() != Some(true) || register.is_pending() {
 							return;
 						}
+						failed.set(None);
 						let trimmed = name.get().trim().to_owned();
 						if let Some(wrong) = check_name(l10n, &trimmed) {
-							problems.set(problems.get_untracked().with_name(wrong));
+							problems.update(|found| found.name = Some(wrong));
 							name_field.request();
 							return;
 						}
-						problems.set(Problems::default());
 						let url = webhook.get();
 						let url = url.trim();
 						register.mutate(CreateApp {
@@ -277,8 +281,8 @@ where
 				)
 			})
 			.with(
-				wrong
-					.other
+				failed
+					.get()
 					.map(|why| chrome::Body(why).role(AriaRole::Alert)),
 			),
 	)
@@ -360,62 +364,56 @@ fn next_steps(navigation: Navigation, app_id: String, name: &str) -> Element {
 	)
 }
 
-/// Why an App wasn't registered or changed: what's wrong with each field, or else
-/// the reason in general.
+/// What's wrong with each field of an App, as a press or the server found it. It
+/// stays until that field changes or is saved, whatever else happens on the page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Problems {
 	pub name: Option<FieldError>,
 	pub webhook: Option<FieldError>,
 	pub redirect: Option<FieldError>,
-	/// It's about none of the fields, so the button says it.
-	pub other: Option<&'static str>,
 }
 
 /// Ties what's wrong with an App's name to its field.
 const NAME_PROBLEM: &str = "app-name-problem";
 
 impl Problems {
-	/// What the server refused, in the words of [`refusal`]. Whoever sent it may
-	/// be somewhere else by now, so the focus stays there and a screen reader
-	/// says the words at once.
-	pub fn refused(l10n: L10n, error: &FnError, otherwise: &'static str) -> Self {
+	/// Adds what the server refused, in the words of [`refusal`]. If that's about
+	/// none of the fields, it returns the words instead, for the button to say.
+	///
+	/// Whoever sent it may be somewhere else by now, so the focus stays there and
+	/// a screen reader says the words at once.
+	pub fn refuse(
+		&mut self,
+		l10n: L10n,
+		error: &FnError,
+		otherwise: &'static str,
+	) -> Option<&'static str> {
 		let why = refusal(l10n, error, otherwise);
-		let at = |id: &str| {
-			Some(FieldError {
-				id: id.into(),
-				text: why.into(),
-				alert: true,
-			})
-		};
-		let mut problems = Self::default();
-		match error.message() {
+		let (field, id) = match error.message() {
 			DUPLICATE_NAME | "nameRequired" | "nameTooLong" | "nameUnsafe" => {
-				problems.name = at(NAME_PROBLEM);
+				(&mut self.name, NAME_PROBLEM)
 			}
-			"invalidWebhookUrl" | "webhookUrlTooLong" => {
-				problems.webhook = at("app-webhook-refused");
-			}
-			"invalidRedirectUri" => problems.redirect = at("app-return-address-refused"),
-			_ => problems.other = Some(why),
-		}
-		problems
+			"invalidWebhookUrl" | "webhookUrlTooLong" => (&mut self.webhook, "app-webhook-refused"),
+			"invalidRedirectUri" => (&mut self.redirect, "app-return-address-refused"),
+			_ => return Some(why),
+		};
+		*field = Some(FieldError {
+			id: id.into(),
+			text: why.into(),
+			alert: true,
+		});
+		None
 	}
+}
 
-	/// What's wrong after a press that found this about the `name` and sent
-	/// nothing. If the server refused the webhook address before, it's still the
-	/// same one.
-	pub fn with_name(self, name: FieldError) -> Self {
-		Self {
-			name: Some(name),
-			webhook: self.webhook,
-			..Self::default()
-		}
-	}
-
-	/// What's left once this `field` changes. It's nothing new if the field was
-	/// right, and then this returns `None`.
-	pub fn without(mut self, field: fn(&mut Self) -> &mut Option<FieldError>) -> Option<Self> {
-		field(&mut self).take().map(|_| self)
+/// Takes away what was wrong with a `field` that changes.
+pub(super) fn corrected(
+	problems: RwSignal<Problems>,
+	field: fn(&mut Problems) -> &mut Option<FieldError>,
+) {
+	let mut left = problems.get_untracked();
+	if field(&mut left).take().is_some() {
+		problems.set(left);
 	}
 }
 
@@ -622,6 +620,8 @@ mod tests {
 		ui.pump();
 		let state = |ui: &WidgetTester| ButtonState::of(&ui.find(&submit).unwrap());
 		assert_eq!(state(&ui), ButtonState::BUSY);
+		// Another press sends nothing. A phone's button doesn't even take it.
+		let _ = ui.tap(&submit);
 		test_runtime::settle();
 		ui.pump();
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -819,15 +819,20 @@ mod tests {
 
 	/// The form, and how often it was sent. The server always refuses with `error`.
 	fn refusing(error: FnError) -> (WidgetTester, Arc<AtomicUsize>) {
+		refusing_in_turn(vec![error])
+	}
+
+	/// The same with each of `errors` in turn, and then with the last one.
+	fn refusing_in_turn(errors: Vec<FnError>) -> (WidgetTester, Arc<AtomicUsize>) {
 		test_runtime::install();
 		let navigation = Navigation::new(Route::Apps);
 		let sent = Arc::new(AtomicUsize::new(0));
 		let count = sent.clone();
 		let mut ui = tester(move || {
-			let (count, error) = (count.clone(), error.clone());
+			let (count, errors) = (count.clone(), errors.clone());
 			registration(navigation.clone(), move |_| {
-				count.fetch_add(1, Ordering::SeqCst);
-				std::future::ready(Err(error.clone()))
+				let turn = count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err(errors[turn.min(errors.len() - 1)].clone()))
 			})
 		});
 		ui.resize(390.0, 1800.0).unwrap();
@@ -932,6 +937,37 @@ mod tests {
 		write(&mut ui, NAME, "Hiker");
 		assert_eq!(wrong(&ui, NAME), None);
 		assert_eq!(wrong(&ui, WEBHOOK).as_deref(), Some(BAD_WEBHOOK));
+	}
+
+	/// The server looks at the name first, so its answer says nothing about the
+	/// address that it refused before.
+	#[test]
+	fn a_refusal_leaves_what_is_wrong_with_the_other_field() {
+		let (mut ui, sent) = refusing_in_turn(vec![
+			FnError::Invalid("invalidWebhookUrl".into()),
+			FnError::Server("duplicateAppName".into()),
+			FnError::Network("offline".into()),
+		]);
+		write(&mut ui, NAME, "Hiker");
+		write(&mut ui, WEBHOOK, "http://hiker.example/hook");
+		press_register(&mut ui);
+		assert_eq!(wrong(&ui, NAME), None);
+		write(&mut ui, NAME, "Walker");
+		for failed in [false, true] {
+			ui.tap(&button(REGISTER)).unwrap();
+			ui.pump();
+			// A screen reader says what's still wrong once it's back.
+			assert_eq!((wrong(&ui, NAME), wrong(&ui, WEBHOOK)), (None, None));
+			test_runtime::settle();
+			ui.pump();
+			assert_eq!(wrong(&ui, NAME).as_deref(), Some(TAKEN), "{failed}");
+			assert_eq!(wrong(&ui, WEBHOOK).as_deref(), Some(BAD_WEBHOOK));
+			assert_eq!(alerts(&ui, FAILED), failed);
+		}
+		assert_eq!(sent.load(Ordering::SeqCst), 3);
+		write(&mut ui, WEBHOOK, "https://hiker.example/hook");
+		assert_eq!(wrong(&ui, NAME).as_deref(), Some(TAKEN));
+		assert_eq!(wrong(&ui, WEBHOOK), None);
 	}
 
 	#[test]

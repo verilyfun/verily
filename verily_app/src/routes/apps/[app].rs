@@ -37,7 +37,8 @@ use verily_ink::sketches;
 use verily_shared::Timestamp;
 
 use super::index::{
-	Problems, app_status, check_name, copyable_code, plain_code, refusal, selectable_code,
+	Problems, app_status, check_name, copyable_code, corrected, plain_code, refusal,
+	selectable_code,
 };
 use crate::availability;
 use crate::chrome;
@@ -145,7 +146,8 @@ enum Panel {
 	Confirm(Change),
 	Pending(Place),
 	Saved,
-	Failed(Place, Problems),
+	/// Why the change made there failed, when that's about none of the fields.
+	Failed(Place, &'static str),
 	Key(String),
 	Secret(String),
 }
@@ -156,10 +158,15 @@ impl Panel {
 		matches!(self, Self::Confirm(change) if change.place() == *place)
 	}
 
+	/// Whether the change made at `place` is on its way.
+	fn sends(&self, place: &Place) -> bool {
+		matches!(self, Self::Pending(at) if at == place)
+	}
+
 	/// Whether the change made at `place` is asked about or on its way, so
 	/// that what it sends can't change any more.
 	fn holds(&self, place: &Place) -> bool {
-		self.asks(place) || matches!(self, Self::Pending(at) if at == place)
+		self.asks(place) || self.sends(place)
 	}
 
 	/// The question that the page shows. It shows none about what is gone.
@@ -167,14 +174,6 @@ impl Panel {
 		match self {
 			Self::Confirm(change) if !change.is_over(app) => Some(change),
 			_ => None,
-		}
-	}
-
-	/// Why the last change wasn't made, if it wasn't.
-	fn problems(&self) -> Problems {
-		match self {
-			Self::Failed(_, problems) => problems.clone(),
-			_ => Problems::default(),
 		}
 	}
 
@@ -308,6 +307,7 @@ where
 	let client = use_query_client();
 	let visit = crate::partner_visit_active();
 	let redirect = remember("app_detail.redirect", String::new);
+	let problems = problems();
 	let test = last_test();
 	let app_id = app.id.clone();
 	let submit = move |change: Change| {
@@ -339,13 +339,24 @@ where
 				listed.await;
 			}
 			if visit.try_get() == Some(true) && matches!(panel.try_get(), Some(Panel::Pending(_))) {
-				if place == Place::NewAddress && result.is_ok() {
-					redirect.set(String::new());
-				}
-				panel.set(result.unwrap_or_else(|error| {
-					let problems = Problems::refused(l10n, &error, l10n.error_generic());
-					Panel::Failed(place, problems)
-				}));
+				let mut wrong = problems.get_untracked();
+				let next = match result {
+					Ok(next) => {
+						// What was saved is right.
+						if place == Place::Webhook {
+							(wrong.name, wrong.webhook) = (None, None);
+						} else if place == Place::NewAddress {
+							wrong.redirect = None;
+							redirect.set(String::new());
+						}
+						next
+					}
+					Err(error) => wrong
+						.refuse(l10n, &error, l10n.error_generic())
+						.map_or(Panel::Ready, |why| Panel::Failed(place, why)),
+				};
+				problems.set(wrong);
+				panel.set(next);
 			}
 		});
 	};
@@ -504,9 +515,9 @@ impl ChangeButton {
 			}
 		};
 		let said = match now {
-			Panel::Failed(place, problems) if place == self.place => problems
-				.other
-				.map(|why| chrome::Body(why).role(AriaRole::Alert)),
+			Panel::Failed(place, why) if place == self.place => {
+				Some(chrome::Body(why).role(AriaRole::Alert))
+			}
 			Panel::Saved if self.place == Place::Webhook => {
 				Some(chrome::Body(l10n.apps_webhook_saved()).role(AriaRole::Status))
 			}
@@ -657,7 +668,8 @@ fn webhook(
 	let configured = app.webhook_url.is_some();
 	let now = panel.get();
 	let held = now.holds(&Place::Webhook);
-	let wrong = now.problems();
+	let problems = problems();
+	let wrong = shown(problems, &now, &Place::Webhook);
 	let name_field = FocusRequest::new();
 	let save = ChangeButton {
 		primary: true,
@@ -666,8 +678,9 @@ fn webhook(
 	let (save, said) = save.show(app, panel, submit.clone(), move || {
 		let written = name.get();
 		if let Some(wrong) = check_name(l10n, written.trim()) {
-			let problems = panel.get_untracked().problems().with_name(wrong);
-			panel.set(Panel::Failed(Place::Webhook, problems));
+			problems.update(|found| found.name = Some(wrong));
+			// What came of the last change is over.
+			panel.set(Panel::Ready);
 			name_field.request();
 			return;
 		}
@@ -725,7 +738,7 @@ fn webhook(
 				name.get(),
 				move |next| {
 					name.set(next.to_owned());
-					corrected(panel, |wrong| &mut wrong.name);
+					corrected(problems, |wrong| &mut wrong.name);
 				},
 				None,
 				held,
@@ -738,7 +751,7 @@ fn webhook(
 				webhook.get(),
 				move |next| {
 					webhook.set(next.to_owned());
-					corrected(panel, |wrong| &mut wrong.webhook);
+					corrected(problems, |wrong| &mut wrong.webhook);
 				},
 				Some(l10n.apps_webhook_hint().into()),
 				held,
@@ -753,13 +766,20 @@ fn webhook(
 	)
 }
 
-/// Takes away what was wrong with a `field` that changes. What came of anything
-/// else stays.
-fn corrected(panel: RwSignal<Panel>, field: fn(&mut Problems) -> &mut Option<chrome::FieldError>) {
-	if let Panel::Failed(place, problems) = panel.get_untracked()
-		&& let Some(left) = problems.without(field)
-	{
-		panel.set(Panel::Failed(place, left));
+/// What's wrong with the fields. It's apart from the [`Panel`], because no other
+/// button changes any of it.
+fn problems() -> RwSignal<Problems> {
+	remember("app_detail.problems", Problems::default)
+}
+
+/// What to show of the `problems` with the fields that the button at `place` sends.
+/// That's nothing while they're on their way. If they're still wrong, a screen
+/// reader says so again once it's back.
+fn shown(problems: RwSignal<Problems>, now: &Panel, place: &Place) -> Problems {
+	if now.sends(place) {
+		Problems::default()
+	} else {
+		problems.get()
 	}
 }
 
@@ -876,8 +896,7 @@ fn keys(
 		let now = panel.get();
 		let button = button.filter(|_| !full || now.holds(&Place::NewKey));
 		let limit = l10n.apps_key_limit();
-		let refused =
-			matches!(now, Panel::Failed(Place::NewKey, problems) if problems.other == Some(limit));
+		let refused = matches!(now, Panel::Failed(Place::NewKey, why) if why == limit);
 		// That is no reason any more once a key is revoked.
 		let said = said.filter(|_| full || !refused);
 		body = body
@@ -1019,6 +1038,7 @@ fn redirects(
 		}
 	});
 	let now = panel.get();
+	let problems = problems();
 	chrome::Card(
 		769,
 		Fragment::new()
@@ -1028,6 +1048,7 @@ fn redirects(
 				redirect.get(),
 				move |next| {
 					redirect.set(next.to_owned());
+					corrected(problems, |wrong| &mut wrong.redirect);
 					// What came of the last address isn't about this one.
 					if matches!(panel.get_untracked(), Panel::Failed(Place::NewAddress, _)) {
 						panel.set(Panel::Ready);
@@ -1036,7 +1057,7 @@ fn redirects(
 				Some(l10n.apps_redirect_hint().into()),
 				now.holds(&Place::NewAddress),
 				771,
-				now.problems().redirect,
+				shown(problems, &now, &Place::NewAddress).redirect,
 				None,
 			))
 			.with(duplicate.then(|| chrome::Body(l10n.apps_redirect_duplicate())))
@@ -2008,8 +2029,9 @@ mod tests {
 					(use_query_client(), away)
 				});
 				if away.get() {
-					// A visit takes this with it when it ends.
+					// A visit takes these with it when it ends.
 					remember("app_detail.panel", || Panel::Ready).set(Panel::Ready);
+					problems().set(Problems::default());
 					return View();
 				}
 				let route = AppDetail {
@@ -2065,6 +2087,13 @@ mod tests {
 				self.press(question.confirm);
 			}
 			assert!(self.reads(), "{name}");
+		}
+
+		/// Presses this button, which gets this `answer`, and brings the list.
+		fn make_with(&mut self, name: &str, answer: Answer) {
+			*self.answer.lock().unwrap() = answer;
+			self.press(name);
+			self.list(vec![hooked()]);
 		}
 
 		fn sent(&self) -> usize {
@@ -2626,6 +2655,120 @@ mod tests {
 			wrong(&page.ui, "Webhook address").as_deref(),
 			Some(BAD_WEBHOOK)
 		);
+	}
+
+	/// The page once the server has refused what's in every field of [`REFUSED`],
+	/// one after the other.
+	fn all_refused() -> Managed {
+		let mut page = Managed::open(hooked(), || panic!("nothing is sent yet"));
+		page.write("App name", "Walker");
+		page.write("Webhook address", "http://hiker.example/hook");
+		page.write("Return address", "http://hiker.example");
+		page.make_with("Save changes", || {
+			Err(FnError::Server("duplicateAppName".into()))
+		});
+		page.make_with("Save changes", || {
+			Err(FnError::Invalid("invalidWebhookUrl".into()))
+		});
+		page.make_with("Add address", || {
+			Err(FnError::Invalid("invalidRedirectUri".into()))
+		});
+		page
+	}
+
+	const REFUSED: [(&str, &str); 3] = [
+		("App name", TAKEN),
+		("Webhook address", BAD_WEBHOOK),
+		("Return address", BAD_ADDRESS),
+	];
+
+	/// What's wrong with each field of [`REFUSED`].
+	fn reasons(page: &Managed) -> [Option<String>; 3] {
+		REFUSED.map(|(field, _)| wrong(&page.ui, field))
+	}
+
+	fn all() -> [Option<String>; 3] {
+		REFUSED.map(|(_, why)| Some(why.to_owned()))
+	}
+
+	#[test]
+	fn a_refusal_leaves_what_is_wrong_with_the_other_fields() {
+		let mut page = all_refused();
+		assert_eq!(reasons(&page), all());
+		*page.answer.lock().unwrap() = || Err(FnError::Server("duplicateAppName".into()));
+		page.press("Save changes");
+		// A screen reader says what's still wrong with these two once it's back.
+		assert_eq!(reasons(&page), [None, None, Some(BAD_ADDRESS.to_owned())]);
+		page.list(vec![hooked()]);
+		assert_eq!(reasons(&page), all());
+		page.make_with("Save changes", || Err(FnError::Server("unknown".into())));
+		assert_eq!((page.shows(GENERIC), reasons(&page)), (1, all()));
+		page.write("App name", " ");
+		page.press("Save changes");
+		assert_eq!(page.shows(GENERIC), 0);
+		let [_, webhook, redirect] = all();
+		assert_eq!(
+			reasons(&page),
+			[Some(NAMELESS.to_owned()), webhook, redirect]
+		);
+	}
+
+	#[test]
+	fn a_question_that_is_cancelled_leaves_what_is_wrong_with_the_fields() {
+		for question in &QUESTIONS {
+			let mut page = all_refused();
+			let mut left = all();
+			if question.name == "Save changes" {
+				page.write("Webhook address", "");
+				left[1] = None;
+			}
+			page.press(question.name);
+			assert_eq!(page.shows("Cancel"), 1, "{}", question.name);
+			assert_eq!(reasons(&page), left, "{}", question.name);
+			page.press("Cancel");
+			assert_eq!(reasons(&page), left, "{}", question.name);
+		}
+	}
+
+	#[test]
+	fn a_change_that_is_made_takes_only_what_was_wrong_with_what_it_saved() {
+		let saved: [(&str, Answer, [bool; 3]); 5] = [
+			("Save changes", || Ok(Panel::Saved), [false, false, true]),
+			("Add address", || Ok(Panel::Ready), [true, true, false]),
+			(
+				"Remove demo://return",
+				|| Ok(Panel::Ready),
+				[true, true, true],
+			),
+			(
+				"New key",
+				|| Ok(Panel::Key("synthetic-once".into())),
+				[true, true, true],
+			),
+			(
+				"Rotate secret",
+				|| Ok(Panel::Secret("synthetic-once".into())),
+				[true, true, true],
+			),
+		];
+		for (name, answer, stays) in saved {
+			let mut page = all_refused();
+			*page.answer.lock().unwrap() = answer;
+			page.press(name);
+			if let Some(question) = question_of(name).filter(|_| name != "Save changes") {
+				page.press(question.confirm);
+			}
+			page.list(vec![hooked()]);
+			if matches!(answer(), Ok(Panel::Key(_) | Panel::Secret(_))) {
+				page.press("I've saved it");
+				page.list(vec![hooked()]);
+			}
+			let mut left = all();
+			for (why, stays) in left.iter_mut().zip(stays) {
+				*why = why.take().filter(|_| stays);
+			}
+			assert_eq!(reasons(&page), left, "{name}");
+		}
 	}
 
 	/// Also what came of "Save changes" itself, when it's about neither field.

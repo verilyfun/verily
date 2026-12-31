@@ -35,18 +35,22 @@ use crate::theme;
 /// The longest name the server takes.
 const LENGTH: usize = 80;
 
-/// What came of the last press on Save.
+/// What the button says came of the last press on Save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
 	Saved,
-	/// What to change about the name, which its field says. A screen reader says
-	/// an `alert` at once, because nothing takes the focus there.
-	Wrong {
-		why: &'static str,
-		alert: bool,
-	},
-	/// It isn't about the name, so the button says it.
+	/// It isn't about the name.
 	Failed(&'static str),
+}
+
+/// What to change about the name, for its field to say. A screen reader says an
+/// `alert` at once, because nothing takes the focus there.
+fn wrong_name(why: &str, alert: bool) -> chrome::FieldError {
+	chrome::FieldError {
+		id: "public-name-problem".into(),
+		text: why.into(),
+		alert,
+	}
 }
 
 /// The name as it is now, and the way to change it.
@@ -60,9 +64,15 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 	// What they typed since the last save, also after they looked elsewhere.
 	let typed = remember("settings.name", || None::<String>);
 	let answer = remember("settings.name_answer", || None::<Answer>);
+	// It stays until the name changes or is saved, whatever else fails.
+	let wrong = remember("settings.name_wrong", || None::<chrome::FieldError>);
 	// An answer belongs to the visit that got it.
-	remember_keyed("settings.name", || answer.set(None));
-	let save = mutation("settings.save_name", saving(scope, typed, answer, l10n));
+	remember_keyed("settings.name", || {
+		answer.set(None);
+		wrong.set(None);
+	});
+	let scope = saving(scope, typed, answer, wrong, l10n);
+	let save = mutation("settings.save_name", scope);
 	let Some(current) = query.data() else {
 		return if query.is_error() {
 			View()
@@ -97,35 +107,26 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 				if save.is_pending() {
 					return;
 				}
+				answer.set(None);
 				let name = written();
 				if let Some(why) = problem(&name, l10n) {
-					answer.set(Some(Answer::Wrong { why, alert: false }));
+					wrong.set(Some(wrong_name(why, false)));
 					field.request();
 					return;
 				}
-				answer.set(None);
 				save.mutate(SetCreatorName { name });
 			},
 			false,
 			633,
 		)
 	};
-	let (wrong, said) = match answer.get() {
-		Some(Answer::Wrong { why, alert }) => {
-			let wrong = chrome::FieldError {
-				id: "public-name-problem".into(),
-				text: why.into(),
-				alert,
-			};
-			(Some(wrong), None)
-		}
-		Some(Answer::Failed(why)) => (None, Some(chrome::Body(why).role(Role::Alert))),
-		Some(Answer::Saved) => {
-			let saved = chrome::Body(l10n.settings_name_saved());
-			(None, Some(saved.role(Role::Status)))
-		}
-		None => (None, None),
-	};
+	let said = answer.get().map(|answer| match answer {
+		Answer::Failed(why) => chrome::Body(why).role(Role::Alert),
+		Answer::Saved => chrome::Body(l10n.settings_name_saved()).role(Role::Status),
+	});
+	// It's what somebody sends again now. If it's still wrong, a screen reader says
+	// so again once it's back.
+	let shown_wrong = wrong.get().filter(|_| !save.is_pending());
 	View()
 		.class(theme::STACK)
 		// Sets an answer apart from the sentence about signing out.
@@ -137,11 +138,12 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 			move |next| {
 				typed.set(Some(next.to_owned()));
 				answer.set(None);
+				wrong.set(None);
 			},
 			None,
 			false,
 			635,
-			wrong,
+			shown_wrong,
 			Some(field),
 		))
 		.child(
@@ -152,12 +154,13 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 		)
 }
 
-/// `scope`, with what its answers change on the screen: the `typed` name, and
-/// the `answer` about it.
+/// `scope`, with what its answers change on the screen: the `typed` name, the
+/// `answer` about it, and what is `wrong` with it.
 fn saving(
 	scope: MutationScope<SetCreatorName, CreatorName, FnError>,
 	typed: RwSignal<Option<String>>,
 	answer: RwSignal<Option<Answer>>,
+	wrong: RwSignal<Option<chrome::FieldError>>,
 	l10n: L10n,
 ) -> MutationScope<SetCreatorName, CreatorName, FnError> {
 	// Someone can type on while it's being saved, and would take an answer about
@@ -170,6 +173,7 @@ fn saving(
 	let saved = move |sent: String, client: &QueryClient| {
 		if still_there(sent) {
 			typed.set(None);
+			wrong.set(None);
 			answer.set(Some(Answer::Saved));
 		}
 		drop(client.invalidate_scope(&query_scope::<GetAction>()));
@@ -187,7 +191,11 @@ fn saving(
 		.with_on_error(move |args| {
 			let (sent, client) = (args.variables.name, args.client);
 			if still_there(sent.clone()) {
-				answer.set(Some(refusal(&args.error, l10n)));
+				match refusal(&args.error, l10n) {
+					// They may be somewhere else by now, so the focus stays there.
+					Ok(why) => wrong.set(Some(wrong_name(why, true))),
+					Err(why) => answer.set(Some(Answer::Failed(why))),
+				}
 			}
 			let signed_out = typed.try_get_untracked().is_none();
 			if signed_out || is_final(&args.error) {
@@ -219,20 +227,19 @@ fn problem(name: &str, l10n: L10n) -> Option<&'static str> {
 	}
 }
 
-/// What to do about a name that the server didn't take.
-fn refusal(error: &FnError, l10n: L10n) -> Answer {
+/// What to change about a name that the server didn't take, or else why it
+/// wasn't saved.
+fn refusal(error: &FnError, l10n: L10n) -> Result<&'static str, &'static str> {
 	if error.code() == Some("rate_limited") {
-		return Answer::Failed(l10n.settings_name_too_often());
+		return Err(l10n.settings_name_too_often());
 	}
-	let why = match error.message() {
-		"nameRequired" => l10n.settings_name_required(),
-		"nameTooLong" => l10n.apps_name_too_long(),
-		"nameUnsafe" => l10n.settings_name_unsafe(),
-		"nameReserved" => l10n.settings_name_reserved(),
-		_ => return Answer::Failed(l10n.settings_name_failed()),
-	};
-	// They may be somewhere else by now, so the focus stays there.
-	Answer::Wrong { why, alert: true }
+	match error.message() {
+		"nameRequired" => Ok(l10n.settings_name_required()),
+		"nameTooLong" => Ok(l10n.apps_name_too_long()),
+		"nameUnsafe" => Ok(l10n.settings_name_unsafe()),
+		"nameReserved" => Ok(l10n.settings_name_reserved()),
+		_ => Err(l10n.settings_name_failed()),
+	}
 }
 
 #[cfg(test)]
@@ -418,6 +425,35 @@ mod tests {
 				assert!(ui.tree().contains(shown), "{typed}: {}", ui.tree());
 			}
 		}
+	}
+
+	#[test]
+	fn a_refused_name_says_why_until_it_changes_or_is_saved() {
+		let refused = || Err(FnError::Invalid("nameReserved".into()));
+		let limited = FnError::Refused {
+			status: 429,
+			code: "rate_limited".into(),
+			message: "private diagnostic".into(),
+			retry_after: None,
+		};
+		let answers = vec![refused(), Err(limited), refused(), Ok(named("Bea"))];
+		let (mut ui, _) = form_of("Ada", answers);
+		ui.enter_text(&field(), "Bea").unwrap();
+		for failed in [false, true, false] {
+			ui.tap(&button(SAVE)).unwrap();
+			// A screen reader says it again once it's back.
+			assert_eq!(wrong(&ui, NAME), None);
+			settle();
+			ui.pump();
+			assert_eq!(wrong(&ui, NAME).as_deref(), Some(RESERVED));
+			assert!(says(&ui, Role::Alert, RESERVED));
+			assert_eq!(ui.tree().contains("a lot of changes"), failed);
+		}
+		ui.tap(&button(SAVE)).unwrap();
+		settle();
+		ui.pump();
+		assert_eq!(wrong(&ui, NAME), None);
+		assert!(says(&ui, Role::Status, SAVED));
 	}
 
 	#[test]
