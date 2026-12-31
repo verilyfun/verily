@@ -173,6 +173,16 @@ pub fn Page(navigation: &Navigation) -> Element {
 										.seed(307)
 										.build(),
 								),
+						)
+						.child(
+							View()
+								.class("grow shrink basis-64 min-w-0 gap-3")
+								.child(chrome::Title(l10n.hub_guide_heading()))
+								.child(chrome::Muted(l10n.hub_guide_body()))
+								.child(chrome::OutsideLink(
+									l10n.hub_guide_open(),
+									chrome::CREATOR_GUIDE,
+								)),
 						),
 				),
 		)
@@ -443,7 +453,9 @@ mod tests {
 	use crate::model::ActionUptake;
 	use crate::model::PayoutsTaken;
 	use crate::ops::CountWaitingAppeals;
-	use crate::partner_test::{Visit, any_action, assert_one_request_per_press, button, tester};
+	use crate::partner_test::{
+		Visit, any_action, assert_link, assert_one_request_per_press, button, tester,
+	};
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
 		DraftRow {
@@ -494,6 +506,14 @@ mod tests {
 		)
 		.unwrap();
 		(ui, navigation)
+	}
+
+	#[test]
+	fn create_leads_to_the_guide_for_creators() {
+		let (mut ui, _) = screen(Vec::new());
+		ui.pump();
+		assert!(ui.find(&Finder::text("New to this?")).is_ok());
+		assert_link(&ui, "Read the guide for creators", chrome::CREATOR_GUIDE);
 	}
 
 	#[test]

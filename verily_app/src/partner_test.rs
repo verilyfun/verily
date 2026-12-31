@@ -75,6 +75,13 @@ pub(crate) fn button(name: &str) -> Finder {
 	Finder::aria_role(Role::Button, name)
 }
 
+/// The screen has one link named `words`, and it leads to `address`.
+pub(crate) fn assert_link(ui: &WidgetTester, words: &str, address: &str) {
+	let links = ui.find_all(&Finder::aria_role(Role::Link, words));
+	assert_eq!(links.len(), 1, "{words}: {}", ui.tree());
+	assert_eq!(links[0].props.href(), Some(address), "{words}");
+}
+
 pub(crate) fn tester(render: impl FnMut() -> Element + 'static) -> WidgetTester {
 	tester_with_height(render, 1000.0)
 }

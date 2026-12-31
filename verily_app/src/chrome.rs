@@ -11,8 +11,10 @@ use std::time::Duration;
 use leptoskit::component;
 use leptoskit::native::EventOutcome;
 use leptoskit::native::KeyPress;
+use leptoskit::native::LinkTarget;
 use leptoskit::native::Live;
 use leptoskit::native::Role as AccessibilityRole;
+use leptoskit::native::TextSpan;
 use leptoskit::prelude::Children;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::FocusRequest;
@@ -196,6 +198,35 @@ pub(crate) fn Explained(
 	button
 		.aria_described_by([id.clone()])
 		.child(Body(line).id(id))
+}
+
+/// The guide for creators, from the first idea to the money.
+pub(crate) const CREATOR_GUIDE: &str =
+	"https://github.com/verilyfun/verily/blob/main/docs/create-a-rewarded-action.md";
+/// The part of [`CREATOR_GUIDE`] that sets up an App, step by step.
+pub(crate) const APP_GUIDE: &str = "https://github.com/verilyfun/verily/blob/main/docs/create-a-rewarded-action.md#do-it-through-the-api";
+/// The reference for App developers: every call, limit and error code.
+pub(crate) const APP_REFERENCE: &str =
+	"https://github.com/verilyfun/verily/blob/main/docs/platform.md";
+
+/// An underlined link that leaves Verily. A browser opens it in a new tab, so
+/// the screen stays as it was.
+#[component]
+pub fn OutsideLink(label: impl Into<String>, address: impl Into<String>) -> Element {
+	let label = label.into();
+	Pressable(label.clone())
+		.href(address)
+		.target(LinkTarget::NewTab)
+		.role(AccessibilityRole::Link)
+		.class(format!(
+			"self-start justify-center min-h-11 min-w-0 max-w-full {}",
+			theme::PRESS
+		))
+		.child(
+			Text("")
+				.spans([TextSpan::new(label).underline()])
+				.class(format!("{} {}", theme::BODY, theme::ink())),
+		)
 }
 
 /// The way to Verily's page in the phone's settings.
@@ -770,6 +801,68 @@ pub(crate) mod tests {
 
 	fn shown(ui: &WidgetTester, text: &str) -> usize {
 		ui.find_all(&Finder::text(text)).len()
+	}
+
+	#[test]
+	fn an_outside_link_wraps_and_is_tall_enough_to_tap() {
+		const WORDS: &str = "Every call, limit and error code, and then some more words";
+		let mut ui = tester(|| {
+			View()
+				.class(theme::STACK)
+				.child(OutsideLink(WORDS, APP_REFERENCE))
+		});
+		ui.resize(390.0, 600.0).unwrap();
+		ui.pump();
+		let link = Finder::aria_role(AccessibilityRole::Link, WORDS);
+		let wide = ui.find(&link).unwrap().frame;
+		assert!(wide.height >= 44.0, "{wide:?}");
+		ui.resize(200.0, 600.0).unwrap();
+		ui.pump();
+		let narrow = ui.find(&link).unwrap().frame;
+		assert!(
+			narrow.width <= 200.0 && narrow.height > wide.height,
+			"{narrow:?}"
+		);
+		let text = ui.find(&Finder::text(WORDS)).unwrap();
+		assert_eq!(text.props.spans.as_ref().unwrap()[0].underline, Some(true));
+	}
+
+	/// The anchor that GitHub gives a heading.
+	fn anchor(heading: &str) -> String {
+		heading
+			.to_lowercase()
+			.chars()
+			.filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+			.map(|c| if c == ' ' { '-' } else { c })
+			.collect()
+	}
+
+	#[test]
+	fn each_address_names_a_file_and_heading_of_this_repository() {
+		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+		for address in [CREATOR_GUIDE, APP_GUIDE, APP_REFERENCE] {
+			let path = address
+				.strip_prefix("https://github.com/verilyfun/verily/blob/main/")
+				.expect(address);
+			let (path, section) = match path.split_once('#') {
+				Some((path, section)) => (path, Some(section)),
+				None => (path, None),
+			};
+			let file = std::fs::read_to_string(root.join(path)).expect(address);
+			let Some(section) = section else { continue };
+			// A `#` in a block of code is a comment, not a heading.
+			let mut code = false;
+			let found = file.lines().any(|line| {
+				code ^= line.starts_with("```");
+				let heading = line.trim_start_matches('#');
+				!code
+					&& heading.len() < line.len()
+					&& heading
+						.strip_prefix(' ')
+						.is_some_and(|heading| anchor(heading.trim()) == section)
+			});
+			assert!(found, "{address}");
+		}
 	}
 
 	#[test]

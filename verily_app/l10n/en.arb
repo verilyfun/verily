@@ -1764,6 +1764,18 @@
   "@hubAppsOpen": {
     "description": "Button that opens the Verily Apps page."
   },
+  "hubGuideHeading": "New to this?",
+  "@hubGuideHeading": {
+    "description": "Title beside the appeals and Apps sections of Create, above the link to the guide for creators."
+  },
+  "hubGuideBody": "From the first idea to paying the people who did it.",
+  "@hubGuideBody": {
+    "description": "What the guide for creators covers."
+  },
+  "hubGuideOpen": "Read the guide for creators",
+  "@hubGuideOpen": {
+    "description": "Link that opens the guide for creators outside Verily."
+  },
   "hubAppealsHeading": "Appeals on your actions",
   "@hubAppealsHeading": {
     "description": "Heading of the appeals link on the Create tab."
@@ -1824,6 +1836,14 @@
   "appsIntroBody": "Participants see that your app confirmed the action. Verily doesn't check the action itself.",
   "@appsIntroBody": {
     "description": "Explains what a Verily App is and how participants see it."
+  },
+  "appsGuideSteps": "How to set up an App, step by step",
+  "@appsGuideSteps": {
+    "description": "Link outside Verily to the guide for setting up a Verily App."
+  },
+  "appsReference": "Every call, limit and error code",
+  "@appsReference": {
+    "description": "Link outside Verily to the reference for App developers."
   },
   "appsRegisterHeading": "Register an app",
   "@appsRegisterHeading": {

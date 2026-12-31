@@ -77,7 +77,15 @@ pub fn Page(navigation: &Navigation) -> Element {
 							.child(chrome::Heading(l10n.apps_title(), None))
 							.child(sketches::underline(110.0, 701, verily_ink::INK_TONE)),
 					)
-					.child(chrome::Body(l10n.apps_intro_body()))
+					.child(
+						View()
+							.class("flex flex-col gap-1")
+							.child(chrome::Body(l10n.apps_intro_body()))
+							.child(chrome::OutsideLink(
+								l10n.apps_guide_steps(),
+								chrome::APP_GUIDE,
+							)),
+					)
 					.child(registration(navigation.clone(), create_app))
 					.child(
 						View()
@@ -554,7 +562,9 @@ mod tests {
 
 	use super::*;
 	use crate::follow::tests::Led;
-	use crate::partner_test::{ButtonState, Visit, button, credential_count, tester, wrong};
+	use crate::partner_test::{
+		ButtonState, Visit, assert_link, button, credential_count, tester, wrong,
+	};
 	use crate::routes::Route;
 	use crate::test_runtime;
 
@@ -666,6 +676,21 @@ mod tests {
 		);
 		ui.tap(&button("Post an action")).unwrap();
 		assert_eq!(navigation.current(), Route::NewAction);
+	}
+
+	#[test]
+	fn the_page_leads_to_the_steps_for_setting_up_an_app() {
+		test_runtime::install();
+		let shared = crate::Shared::new();
+		let navigation = Navigation::new(Route::Apps);
+		let mut ui = tester(move || {
+			shared.provide();
+			crate::route(&shared, &navigation)
+		});
+		ui.resize(390.0, 6000.0).unwrap();
+		ui.pump();
+		let steps = "How to set up an App, step by step";
+		assert_link(&ui, steps, chrome::APP_GUIDE);
 	}
 
 	fn register(answer: fn() -> Result<Credentials, FnError>) -> WidgetTester {

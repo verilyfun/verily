@@ -1131,13 +1131,10 @@ fn example(rows: QueryHandle<Vec<VerilyAppAction>, FnError>) -> Option<Element> 
 	let body = section(l10n.apps_guide_heading(), 791).child(chrome::Muted(
 		l10n.apps_guide_body(l10n.editor_app_mode_push()),
 	));
+	let reference = chrome::OutsideLink(l10n.apps_reference(), chrome::APP_REFERENCE);
 	if !open.get() {
-		return Some(body.child(chrome::Quiet(
-			l10n.apps_guide_show(),
-			move || open.set(true),
-			false,
-			793,
-		)));
+		let show = chrome::Quiet(l10n.apps_guide_show(), move || open.set(true), false, 793);
+		return Some(body.child(show).child(reference));
 	}
 	let code = move || {
 		let rows = rows.data().unwrap_or_default();
@@ -1153,7 +1150,8 @@ fn example(rows: QueryHandle<Vec<VerilyAppAction>, FnError>) -> Option<Element> 
 			l10n.apps_guide_values(l10n.action_link_code_show()),
 		))
 		.child(Show(|| true, code))
-		.child(chrome::Body(l10n.apps_guide_answer())),
+		.child(chrome::Body(l10n.apps_guide_answer()))
+		.child(reference),
 	)
 }
 
@@ -1651,8 +1649,8 @@ mod tests {
 	use crate::model::ActionFilter;
 	use crate::model::ModerationCaseRow;
 	use crate::partner_test::{
-		ButtonState, Visit, any_action, assert_asks_once, button, copied, credential_count,
-		serve_from, serving, tester, wrong,
+		ButtonState, Visit, any_action, assert_asks_once, assert_link, button, copied,
+		credential_count, serve_from, serving, tester, wrong,
 	};
 
 	/// A working key, from a server that doesn't say when anything happened.
@@ -4609,6 +4607,17 @@ mod tests {
 		let example = copy(page, COPY);
 		let (_, rest) = example.split_once("\nVERILY_ACTION='").unwrap();
 		rest.split_once('\'').unwrap().0.to_owned()
+	}
+
+	#[test]
+	fn the_example_leads_to_the_reference_before_and_after_it_shows() {
+		const WORDS: &str = "Every call, limit and error code";
+		let mut page = page_with(Vec::new(), true);
+		assert_link(&page.ui, WORDS, chrome::APP_REFERENCE);
+		page.press(SHOW, 0);
+		page.ui.pump();
+		assert!(page.ui.find(&button(COPY)).is_ok());
+		assert_link(&page.ui, WORDS, chrome::APP_REFERENCE);
 	}
 
 	#[test]

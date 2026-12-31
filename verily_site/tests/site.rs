@@ -7,6 +7,17 @@ use verily_site::SiteConfig;
 use verily_site::brand;
 
 const BRAND_MARK: &str = include_str!("../../brand/verily-mark.svg");
+/// The only pages elsewhere that the footer links to.
+const DOCS: [(&str, &str); 2] = [
+	(
+		"https://github.com/verilyfun/verily/blob/main/docs/create-a-rewarded-action.md",
+		"Guide for creators",
+	),
+	(
+		"https://github.com/verilyfun/verily/blob/main/docs/platform.md",
+		"For developers",
+	),
+];
 
 fn page() -> String {
 	verily_site::document(&SiteConfig::default())
@@ -104,10 +115,24 @@ fn the_page_loads_nothing_from_anyone_else() {
 		let local = href.starts_with('/') || href.starts_with('#');
 		let ours = href == config.app_url || href == format!("mailto:{}", config.contact_email);
 		let canonical = href.starts_with(&config.origin);
-		assert!(local || ours || canonical, "{href} leaves the site");
+		let docs = DOCS.iter().any(|(address, _)| href == *address);
+		assert!(local || ours || canonical || docs, "{href} leaves the site");
+	}
+	for link in tags(&html, "link") {
+		assert!(!link.contains("github.com"), "{link}");
 	}
 	assert!(!html.contains("fonts.googleapis.com"));
 	assert!(!html.contains("<script"));
+}
+
+#[test]
+fn the_footer_leads_to_the_guide_and_the_reference() {
+	let html = page();
+	let (_, footer) = html.split_once("<footer").unwrap();
+	for (address, words) in DOCS {
+		let link = format!("<a href=\"{address}\">{words}</a>");
+		assert_eq!(footer.matches(&link).count(), 1, "{link}");
+	}
 }
 
 #[test]
