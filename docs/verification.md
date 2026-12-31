@@ -552,7 +552,7 @@ account and install, so it never links two accounts on one phone.
 ### The live spoken challenge
 
 Video and audio proof asks the participant to say a server-chosen word while
-recording, so a pre-recorded or generated clip cannot contain it. It is on by
+recording, so a pre-recorded or generated clip is hard to pass off as new. It is on by
 default for video and audio, can be turned off per proof, and is never used for
 photos.
 

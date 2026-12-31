@@ -575,12 +575,12 @@ heart of the product and the reason Apps send people here.
 | Show a thing          | Photo or short video of an object (bicycle, dog, cup, …) | MP object detector, replayed on server                |
 | Make a sound          | Audio: clapping, whistling, a bell, a dog barking, …     | MP audio classifier, replayed on server               |
 | Do the reps           | Video of squats, press-ups, kick-ups, and nine more      | MP pose (and ball) tracking live, AI or person checks |
-| Move the phone        | Toss and catch, spins, shakes, a steady hand             | Sensor trace recomputed on the server                 |
+| Move the phone        | Spins, shakes, a steady hand                             | Sensor trace recomputed on the server                 |
 | Describe it on camera | Video or photo with free-form instructions               | AI verifier or council, people for the hard cases     |
 
 Every media proof can add the **spoken challenge**: a word from Verily's own
 list that the person says while recording, so a pre-recorded or generated clip
-cannot contain it.
+is hard to pass off as new.
 
 ## Local verification with MediaPipe
 

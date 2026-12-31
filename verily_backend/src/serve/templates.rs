@@ -129,7 +129,7 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 		ActionTemplateItem {
 			id: "spoken-pledge".into(),
 			title: "Read a live audio note".into(),
-			summary: "Read the note aloud and say the word on the screen, all in one recording."
+			summary: "Read this note aloud: “I will pick up one piece of litter today.” Then say the word on the screen, all in one recording."
 				.into(),
 			category: "audio".into(),
 			place_name: "Anywhere".into(),

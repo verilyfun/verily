@@ -46,7 +46,7 @@ Most "proof" apps accept whatever you upload. Verily has no upload button.
   key the moment it ends.
 - **A live challenge.** Each attempt gets a fresh challenge from the server,
   such as a word to say or a gesture to make, so a pre-recorded or generated
-  video cannot contain it.
+  video is hard to pass off as new.
 - **A seal you cannot see.** Verified captures carry an invisible Verily seal
   and Content Credentials, so a clip that travels can still be checked.
 - **Money first.** A reward is escrowed before the action goes live. Nobody

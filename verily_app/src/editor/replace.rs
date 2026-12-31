@@ -568,11 +568,17 @@ pub(super) mod tests {
 			);
 		}
 
-		// The question makes only the side it's on taller.
+		// The question under one of two short ones makes neither button taller.
+		let mut screen = blank();
+		screen.ui.resize(1280.0, 6000.0).unwrap();
+		screen.press(TEMPLATES);
+		let before = frames(&screen);
 		screen.type_title("Film the river");
 		screen.press(SQUATS);
-		let [lake, squats] = frames(&screen);
-		assert!(squats.height < lake.height, "{squats:?} {lake:?}");
+		assert_eq!(screen.buttons(&[REPLACE]), [1]);
+		for (before, asking) in before.into_iter().zip(frames(&screen)) {
+			assert!(asking.height <= before.height, "{asking:?} {before:?}");
+		}
 	}
 
 	/// The two ways to fill the form have one heading, which says that they're

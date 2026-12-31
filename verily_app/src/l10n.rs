@@ -3181,7 +3181,7 @@ pub trait Messages: Send + Sync {
 	fn editor_kind_location_default_title(&self) -> &'static str;
 	/// Tells a creator who chose the 'Be at a place' proof what people do for it, and what that shows.
 	///
-	/// `People share their location while they're there. It shows that their phone was inside your radius, but phones are less exact indoors.`
+	/// `People share their location while they're there. It shows that their phone placed them inside your radius, but phones are less exact indoors.`
 	fn editor_kind_location_help(&self) -> &'static str;
 	/// Name of the 'Move the phone' proof kind.
 	///
@@ -3261,7 +3261,7 @@ pub trait Messages: Send + Sync {
 	fn editor_kind_video_default_title(&self) -> &'static str;
 	/// Tells a creator who chose the 'Record a video' proof what people do for it, and what that shows.
 	///
-	/// `People film it in Verily while they do it, and can't pick an older video. It shows the action happening, not just the result.`
+	/// `People film it in Verily while they do it, and can't pick an older video. It can show the action happening, not just the result.`
 	fn editor_kind_video_help(&self) -> &'static str;
 	/// Label of the latitude field.
 	///
@@ -9648,7 +9648,7 @@ impl Messages for En {
 		"Check in at the place"
 	}
 	fn editor_kind_location_help(&self) -> &'static str {
-		"People share their location while they're there. It shows that their phone was inside your radius, but phones are less exact indoors."
+		"People share their location while they're there. It shows that their phone placed them inside your radius, but phones are less exact indoors."
 	}
 	fn editor_kind_motion(&self) -> &'static str {
 		"Move the phone"
@@ -9708,7 +9708,7 @@ impl Messages for En {
 		"Record it"
 	}
 	fn editor_kind_video_help(&self) -> &'static str {
-		"People film it in Verily while they do it, and can't pick an older video. It shows the action happening, not just the result."
+		"People film it in Verily while they do it, and can't pick an older video. It can show the action happening, not just the result."
 	}
 	fn editor_latitude_label(&self) -> &'static str {
 		"Latitude"
