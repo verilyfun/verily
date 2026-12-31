@@ -78,7 +78,8 @@ enum Source {
 	/// is no date: a browser hands over nothing until every part is filled in,
 	/// and a year of 0002 on the way to 2027.
 	Fields,
-	/// The closing date, or this one while the action has none.
+	/// The closing date, or this one while the action has none. No day means in a
+	/// month.
 	Closing,
 }
 
@@ -168,7 +169,7 @@ impl Date {
 	}
 
 	pub fn typed(self) -> Typed {
-		let entry = self.entry.get();
+		let entry = self.entry();
 		Typed {
 			source: entry.source,
 			shown: entry.shown(self.at_end()),
@@ -183,11 +184,21 @@ impl Date {
 
 	/// The closing date, or in a month while there is none.
 	pub fn at_close(spot: Spot, key: &str) -> Self {
-		let month = || next_month(zone::local(availability::now()));
 		Self {
 			spot,
-			entry: remember(key, || Entry::new(Source::Closing, &month(), "")),
+			entry: remember(key, || Entry::new(Source::Closing, "", "")),
 		}
+	}
+
+	/// The entry, where in a month counts from today: midnight can pass while the
+	/// form is open, and a phone can learn later that it's another day there.
+	fn entry(self) -> Entry {
+		let entry = self.entry.get();
+		if entry.source == Source::Closing && entry.stored.is_none() && entry.day.is_empty() {
+			let month = next_month(zone::local(availability::now()));
+			return Entry::new(entry.source, &month, "");
+		}
+		entry
 	}
 
 	/// The date in `text`, with its time after a space, or no date.
@@ -212,7 +223,7 @@ impl Date {
 		let Some(at) = instant.and_then(|at| at.parse().ok()) else {
 			return;
 		};
-		let entry = self.entry.get();
+		let entry = self.entry();
 		if entry.stored.is_none() && entry.read(self.at_end()) == Ok(Some(at)) {
 			self.entry.set(Entry {
 				stored: Some(at),
@@ -232,7 +243,7 @@ impl Date {
 
 	/// The date, or what's wrong with it. `closes` is the one it can follow.
 	pub fn read(self, closes: Option<Timestamp>) -> Result<Option<Timestamp>, Issue> {
-		let entry = self.entry.get();
+		let entry = self.entry();
 		match closes {
 			Some(closes) if entry.source == Source::Closing => Ok(Some(closes)),
 			_ if entry.is_unfinished() => Err(Issue::DateUnfinished),
@@ -252,7 +263,7 @@ impl Date {
 
 	/// The choice in force. A date that no choice stands for is their own.
 	fn chosen(self, closes: Option<Timestamp>, now: Timestamp) -> Pick {
-		let entry = self.entry.get();
+		let entry = self.entry();
 		match entry.source {
 			Source::Fields => return Pick::Own,
 			Source::Closing if closes.is_some() => return Pick::AtClose,
@@ -270,7 +281,7 @@ impl Date {
 	}
 
 	fn choose(self, pick: Pick, closes: Option<Timestamp>) {
-		let entry = self.entry.get();
+		let entry = self.entry();
 		match (pick, closes) {
 			(Pick::AtClose, _) => self.follow_close(),
 			// Their own starts from the one in force.
@@ -287,7 +298,7 @@ impl Date {
 
 	/// What the form understood.
 	fn words(self, closes: Option<Timestamp>, now: Timestamp, l10n: &L10n) -> String {
-		let entry = self.entry.get();
+		let entry = self.entry();
 		let typing = entry.day.trim().len() < 10 || (1..5).contains(&entry.time.trim().len());
 		match self.read(closes) {
 			Ok(Some(at)) => in_words(at, now, l10n),
@@ -1151,6 +1162,38 @@ pub(in crate::editor) mod tests {
 		assert_eq!(value(&screen, &time(CLOSES)), "00:59");
 		assert_eq!(chosen(&screen, ENDS), [AT_CLOSE]);
 		assert_eq!(saved(&mut screen), [None, end, end]);
+	}
+
+	/// It's the first day of the next month there already, or only once midnight
+	/// has passed.
+	#[test]
+	fn payouts_that_end_in_a_month_still_do_when_it_turns_out_to_be_another_day() {
+		const LATE: &str = "2026-12-31T23:30:00Z";
+		for (zone, says) in [
+			(Some("Africa/Lagos"), "Monday 1 February, 23:59, in 31 days"),
+			(None, "Monday 1 February, 23:59 UTC, in 31 days"),
+		] {
+			set_clock(at(LATE).timestamp_millis());
+			let mut screen = Screen::open(Route::NewAction);
+			let amount = Finder::aria_role(Role::TextBox, "Per completion (USDC)");
+			screen.ui.enter_text(&amount, "2").unwrap();
+			screen.ui.pump();
+			assert_eq!(chosen(&screen, ENDS), [MONTH]);
+			assert_eq!(
+				said(&screen, ENDS),
+				"Sunday 31 January 2027, 23:59 UTC, in 31 days"
+			);
+			let _here = zone.map(set_zone);
+			if zone.is_none() {
+				advance(Duration::from_hours(1));
+			}
+			screen.ui.pump();
+			assert_eq!(chosen(&screen, ENDS), [MONTH]);
+			assert_eq!(said(&screen, ENDS), says);
+			// Their own date starts from what the form says.
+			tap(&mut screen, ENDS, OWN);
+			assert_eq!(value(&screen, &day(ENDS)), "2027-02-01");
+		}
 	}
 
 	/// A phone learns its zone a moment after it starts, and that can be while a
