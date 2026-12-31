@@ -1319,9 +1319,13 @@ mod tests {
 	/// check with.
 	#[test]
 	fn the_call_in_the_docs_is_signed_like_a_real_one() {
+		const SECRET: &str = "whsec_example";
+		const TIME: i64 = 1_791_820_900;
 		let docs = include_str!("../../docs/platform.md");
-		let (_, example) = docs.split_once("### Check a webhook's signature").unwrap();
-		let (_, example) = example.split_once("```http\n").unwrap();
+		let (_, section) = docs.split_once("### Check a webhook's signature").unwrap();
+		let (words, example) = section.split_once("```http\n").unwrap();
+		assert!(words.contains(&format!("Its secret is `{SECRET}`")));
+		assert!(words.contains(&format!("has to stand at {TIME}:")));
 		let (example, _) = example.split_once("\n```").unwrap();
 		let (header, body) = example.split_once("\n\n").unwrap();
 		let event = WebhookEvent {
@@ -1332,8 +1336,8 @@ mod tests {
 		let request = event
 			.signed_request(
 				reqwest::Client::new().post("https://example.invalid/"),
-				&WebhookKeys::single("whsec_example"),
-				chrono::DateTime::from_timestamp(1_791_820_900, 0).unwrap(),
+				&WebhookKeys::single(SECRET),
+				chrono::DateTime::from_timestamp(TIME, 0).unwrap(),
 				body.as_bytes(),
 			)
 			.build()

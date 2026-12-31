@@ -410,29 +410,36 @@ import { createHmac, timingSafeEqual } from "node:crypto";
  * five minutes of `now`. `header` is the request's Verily-Signature.
  */
 export function isFromVerily(header, body, secret, now = Date.now() / 1000) {
-  const parts = (header ?? "").split(",").map((part) => part.split("="));
-  const time = parts.find(([name]) => name === "t")?.[1];
+  // Anyone can sign with an empty secret.
+  if (!/^whsec_./.test(secret)) {
+    throw new Error("The App's webhook secret is missing or incomplete.");
+  }
+  const parts = (header ?? "").split(",");
+  const time = parts.find((part) => part.startsWith("t="))?.slice(2);
   if (!(Math.abs(now - Number(time)) <= 300)) {
     return false;
   }
-  const expected = createHmac("sha256", secret)
+  const signature = createHmac("sha256", secret)
     .update(`${time}.`)
     .update(body)
-    .digest();
+    .digest("hex");
+  const expected = Buffer.from(`v1=${signature}`);
   // For a day after a rotation there are two signatures. One has to match.
-  return parts.some(([name, value]) => {
-    const given = Buffer.from(name === "v1" ? (value ?? "") : "", "hex");
+  return parts.some((part) => {
+    const given = Buffer.from(part);
     return given.length === expected.length && timingSafeEqual(given, expected);
   });
 }
 ```
 
 - **Use the bytes that arrived.** A body that was parsed and written again has
-  another signature. In Express, for example, that means `express.raw()` for
-  this address instead of `express.json()`.
-- **The key is the whole secret**, with its `whsec_`.
+  another signature. In Express, for example, give this address
+  `express.raw({ type: "application/json" })`, ahead of any `express.json()`.
+- **The key is the whole secret**, with its `whsec_`. Never check with an empty
+  one, because anyone can sign with that.
 - **Refuse everything else**, for example with a 401. Verily then calls again
-  later, and the App's page shows what your server answered.
+  later, unless it was a test, and the App's page shows what your server
+  answered.
 
 Try your own code with this call. Its secret is `whsec_example`, and your clock
 has to stand at 1791820900:
@@ -443,9 +450,9 @@ Verily-Signature: t=1791820900,v1=14aad89841f45a12b8ba0e797a4540419c3fa4ee07c60a
 {"id":"vev_example","type":"webhook.test","createdAt":"2026-10-12T16:01:40Z","data":{}}
 ```
 
-The body has no line break at its end. Once your code accepts it, and refuses it
-with any other character in it, put the App's own secret in and select **Send a
-test** on the App's page.
+The body has no line break at its end. Once your code accepts the call, and
+refuses it with any other character in the body, put the App's own secret in and
+select **Send a test** on the App's page.
 
 ## 2. Verify with Verily (deep links)
 
