@@ -2754,48 +2754,6 @@ async fn a_call_that_ends_after_the_next_one_changes_nothing() {
 	}
 }
 
-/// The first call's answer settles the question while the second one is on its
-/// way. That one was made all the same, but it changes nothing else.
-#[tokio::test]
-async fn a_call_that_ends_after_the_question_was_settled_is_counted() {
-	const REJECTED: Said = Ok((200, r#"{"verdict":"rejected"}"#));
-	for late in [Ok((500, "")), Err("timeout"), PENDING, ACCEPTED, REJECTED] {
-		for (first, said, shown) in [
-			(
-				ACCEPTED,
-				"accepted",
-				("verified", "verified", "partner_verified"),
-			),
-			(
-				REJECTED,
-				"rejected",
-				("rejected", "rejected", "partner_rejected"),
-			),
-		] {
-			let asked = asked().await;
-			let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| {
-				asked.call(1, first).await.unwrap();
-				late.map(|(code, body): (u16, &str)| (code, body.as_bytes().to_vec()))
-			};
-			let _ = verily_backend::jobs::ask_app(
-				&asked.world.db.system("ask the App"),
-				&asked.world.backend,
-				asked.check,
-				None,
-				2,
-				|_| Ok(()),
-				&post,
-			)
-			.await;
-			let told = (2, Some(200), None, Some(said.to_owned()));
-			assert_eq!(asked.told().await, told, "{late:?} after {first:?}");
-			let (check, attempt, reason) = shown;
-			let decided = asked.decided().await;
-			assert_eq!(decided, state(check, 1, attempt, &[reason]), "{late:?}");
-		}
-	}
-}
-
 /// The sweep reads the checks it gives up before it closes them one by one. A
 /// call about a later one can end in between.
 #[tokio::test]

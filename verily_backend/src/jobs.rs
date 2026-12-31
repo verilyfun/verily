@@ -1336,27 +1336,20 @@ impl Heard {
 	///
 	/// A check can be given up while a call is on its way. Then this is still what
 	/// came of the last one. A call can also end after the next one, and then
-	/// nothing changes. If another call has settled the check, only the count does.
+	/// nothing changes.
 	async fn record(
 		&self,
 		db: &impl Connection,
 		check_id: Id<VerilyAppPullCheckRow>,
 		calls: i64,
 	) -> Result<(), DbError> {
-		let kept = VerilyAppPullCheckRow::update()
+		VerilyAppPullCheckRow::update()
 			.filter(|r| r.id.eq(check_id) & r.attempts.eq(0) & r.calls.lt(calls))
 			.set(|r| r.calls, calls)
 			.set(|r| r.last_status_code, self.code.map(i64::from))
 			.set(|r| r.failure, self.failure.map(str::to_owned))
 			.run(db)
 			.await?;
-		if kept == 0 {
-			VerilyAppPullCheckRow::update()
-				.filter(|r| r.id.eq(check_id) & r.calls.lt(calls))
-				.set(|r| r.calls, calls)
-				.run(db)
-				.await?;
-		}
 		Ok(())
 	}
 }
