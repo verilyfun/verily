@@ -143,16 +143,18 @@ impl Schedule {
 		if self.locked() {
 			return;
 		}
-		match drafted {
-			Some(daily) if daily.recurrence == DraftRecurrence::Daily => {
-				// It says UTC when the idea named no place.
-				let named = Some(daily.time_zone).filter(|zone| !is_utc(zone));
-				self.zone.set(named);
-				self.zone_open.set(false);
-				self.recurrence.set(DraftRecurrence::Daily);
-			}
-			_ => self.once(),
-		}
+		let daily = drafted.filter(|terms| terms.recurrence == DraftRecurrence::Daily);
+		self.recurrence.set(if daily.is_some() {
+			DraftRecurrence::Daily
+		} else {
+			DraftRecurrence::Once
+		});
+		// It says UTC when the idea named no place.
+		let named = daily
+			.map(|terms| terms.time_zone)
+			.filter(|zone| !is_utc(zone));
+		self.zone.set(named);
+		self.zone_open.set(false);
 	}
 
 	/// The time zone chosen for an action that happens daily, if any was. This is
@@ -168,15 +170,6 @@ impl Schedule {
 			zone: self.zone.get(),
 			texts: texts.map(|text| text.get()),
 			dates: [self.opens, self.closes, self.expiry].map(Date::typed),
-		}
-	}
-
-	/// Discards an unfinished zone, because choosing once hides the field.
-	fn once(self) {
-		if self.recurrence.get() != DraftRecurrence::Once {
-			self.zone.set(None);
-			self.zone_open.set(false);
-			self.recurrence.set(DraftRecurrence::Once);
 		}
 	}
 
@@ -353,12 +346,11 @@ impl Schedule {
 					if self.locked() {
 						return;
 					}
-					match value {
-						DraftRecurrence::Once => {
-							self.once();
-							problems.clear(Spot::TimeZone);
-						}
-						DraftRecurrence::Daily => self.recurrence.set(value),
+					self.recurrence.set(value);
+					// The zone stays, for whoever only looked at the other choice.
+					if value == DraftRecurrence::Once {
+						self.zone_open.set(false);
+						problems.clear(Spot::TimeZone);
 					}
 				})
 				.build()
@@ -1059,6 +1051,7 @@ mod tests {
 			assert_eq!(found(""), []);
 			assert_eq!(found("2.5"), []);
 
+			editor.recurrence.set(DraftRecurrence::Daily);
 			editor.zone.set(Some("x".repeat(65)));
 			editor.opens.set("soon");
 			editor.closes.set("2030-02-30");

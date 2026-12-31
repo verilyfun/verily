@@ -16,6 +16,7 @@ use support::*;
 use tokio::sync::Semaphore;
 use verily_api::ActionDraftSuggestion;
 use verily_api::DraftRecurrence;
+use verily_api::DraftSchedule;
 use verily_api::PhoneMotion;
 use verily_api::ProofCheck;
 use verily_api::ProofKind;
@@ -223,12 +224,32 @@ async fn an_idea_becomes_a_draft_the_editor_can_open() {
 }
 
 #[tokio::test]
-async fn a_time_zone_that_does_not_exist_leaves_the_schedule_to_the_creator() {
-	let mut draft = garden();
-	draft["timeZone"] = json!("Mars/Olympus");
-	let scene = Scene::new(Ok(answer(&draft)), 20).await;
-	let ada = scene.world.person("ada@example.com").await;
-	assert_eq!(scene.draft(&ada, IDEA).await.unwrap().draft.schedule, None);
+async fn a_daily_idea_stays_daily_whatever_time_zone_the_model_answers() {
+	for (zone, stored) in [
+		("Asia/Tokyo", "Asia/Tokyo"),
+		("UTC", "UTC"),
+		("Mars/Olympus", "UTC"),
+		("the creator's own", "UTC"),
+		(" ", "UTC"),
+	] {
+		let mut draft = garden();
+		draft["timeZone"] = json!(zone);
+		let scene = Scene::new(Ok(answer(&draft)), 20).await;
+		let ada = scene.world.person("ada@example.com").await;
+		let schedule = scene.draft(&ada, IDEA).await.unwrap().draft.schedule;
+		let daily = DraftSchedule {
+			recurrence: DraftRecurrence::Daily,
+			time_zone: stored.into(),
+			..DraftSchedule::default()
+		};
+		assert_eq!(schedule, Some(daily), "{zone}");
+
+		draft["recurrence"] = json!("once");
+		let scene = Scene::new(Ok(answer(&draft)), 20).await;
+		let ada = scene.world.person("ada@example.com").await;
+		let schedule = scene.draft(&ada, IDEA).await.unwrap().draft.schedule;
+		assert_eq!(schedule, None, "{zone}");
+	}
 }
 
 #[tokio::test]

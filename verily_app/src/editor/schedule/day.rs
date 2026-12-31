@@ -38,17 +38,16 @@ pub(super) fn zone_issue(zone: &str) -> Option<Issue> {
 impl Schedule {
 	/// The time zone in which each day of a daily action starts. Until somebody
 	/// chooses one, that's what was saved, and before that wherever the creator
-	/// is. So a day that is stored stays the same when they travel.
+	/// is. So a day that is stored stays the same when they travel. For an action
+	/// that happens once it says nothing, and stays what was saved.
 	pub(super) fn time_zone(self) -> String {
 		let saved = || chosen_zone(&self.saved.get()?.1);
-		self.zone
-			.get()
-			.or_else(saved)
-			.unwrap_or_else(|| match self.recurrence.get() {
-				DraftRecurrence::Once => NO_ZONE.to_owned(),
-				DraftRecurrence::Daily => zone::current()
-					.map_or_else(|| NO_ZONE.to_owned(), |zone| zone.name().to_owned()),
-			})
+		let here = || Some(zone::current()?.name().to_owned());
+		match self.recurrence.get() {
+			DraftRecurrence::Once => saved(),
+			DraftRecurrence::Daily => self.zone.get().or_else(saved).or_else(here),
+		}
+		.unwrap_or_else(|| NO_ZONE.to_owned())
 	}
 
 	/// Where it's midnight when a new day starts, and the field that changes it.
@@ -109,7 +108,6 @@ mod tests {
 	use verily_api::DraftInput;
 
 	use super::*;
-	use crate::Route;
 	use crate::editor::problems::tests::ready;
 	use crate::editor::schedule::dates::tests::saved;
 	use crate::editor::status::tests::{
@@ -120,6 +118,7 @@ mod tests {
 	use crate::partner_test::{ButtonState, button};
 	use crate::test_runtime::install;
 	use crate::zone::somewhere::set_zone;
+	use crate::{CopyAction, Route};
 
 	const ONCE: &str = "Once";
 	const DAILY: &str = "Every day";
@@ -269,6 +268,34 @@ mod tests {
 		}
 	}
 
+	/// Nothing is saved yet that it could go back to.
+	#[test]
+	fn a_copied_or_typed_day_outlives_a_look_at_the_other_choice() {
+		let _here = set_zone(LAGOS);
+		let mut copied = Screen::open(Route::from(CopyAction {
+			action: "river".into(),
+		}));
+		copied.answer(stored(daily(LONDON)));
+		copied.settle();
+		let mut typed = new_action();
+		typed.press(DAILY);
+		typed.press(CHANGE);
+		enter(&mut typed, LONDON);
+		for mut screen in [copied, typed] {
+			let before = times_sent::<SaveAction>();
+			screen.press(ONCE);
+			assert_eq!(screen.buttons(&[CHANGE]), [0]);
+			screen.press(DAILY);
+			assert_day(&screen, LONDON);
+			assert_eq!(times_sent::<SaveAction>(), before);
+			screen.press(ONCE);
+			assert_eq!(sends(&mut screen), once("UTC"), "nobody reads it");
+			screen.press(DAILY);
+			assert_day(&screen, LONDON);
+			assert_eq!(sends(&mut screen), daily(LONDON));
+		}
+	}
+
 	/// Its reward could no longer be funded if anything about it changed.
 	#[test]
 	fn a_saved_reward_can_be_funded_from_anywhere() {
@@ -335,6 +362,12 @@ mod tests {
 				form.suggest(drafted(utc));
 				assert_eq!(form.time_zone(), LAGOS);
 			}
+			// One that happens once leaves nothing of the daily one before it.
+			form.suggest(drafted(LONDON));
+			form.suggest(None);
+			assert_eq!(form.time_zone(), "UTC");
+			form.recurrence.set(DraftRecurrence::Daily);
+			assert_eq!(form.zone.get(), None);
 			// The idea doesn't say anything about a day that is stored either.
 			form.load(String::new(), drafted(LONDON).unwrap());
 			let _here = set_zone(LAGOS);
