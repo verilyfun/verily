@@ -638,7 +638,11 @@
   },
   "editorPinMapFind": "Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out.",
   "@editorPinMapFind": {
-    "description": "Under the pin map while it shows too much of the world to place a pin."
+    "description": "Under the pin map while it shows too much of the world to place a pin, for proof that doesn't check location."
+  },
+  "editorPinMapFindChecked": "Zoom in to your place, or use your location.",
+  "@editorPinMapFindChecked": {
+    "description": "Takes the place of editorPinMapFind for proof that has to come from the place, which needs a pin."
   },
   "editorPinMapReady": "Move the map until the pin is on your place.",
   "@editorPinMapReady": {
@@ -673,23 +677,34 @@
   "@editorLocationOff": {
     "description": "Shown when location permission is denied or services are off."
   },
-  "editorRadius": "Radius: {meters} m",
+  "editorPinLabel": "Pin on the map",
+  "@editorPinLabel": {
+    "description": "Names the pin in the list of things to fix, such as 'One thing to fix: Pin on the map.'"
+  },
+  "editorPinMissing": "Place the pin on the map, so that Verily knows where people have to be.",
+  "@editorPinMissing": {
+    "description": "Under the pin map when the proof checks location and there is no pin."
+  },
+  "editorRadius": "Within {meters} m of the pin",
   "@editorRadius": {
-    "description": "The place's radius in metres.",
+    "description": "The place's radius in metres, between the buttons that make it smaller and larger.",
     "placeholders": {
       "meters": {
         "type": "int"
       }
     }
   },
-  "editorRadiusChoice": "{meters} m",
-  "@editorRadiusChoice": {
-    "description": "One distance in the creator's radius picker.",
-    "placeholders": {
-      "meters": {
-        "type": "int"
-      }
-    }
+  "editorRadiusSmaller": "Smaller radius",
+  "@editorRadiusSmaller": {
+    "description": "Accessible name of the minus button beside editorRadius."
+  },
+  "editorRadiusLarger": "Larger radius",
+  "@editorRadiusLarger": {
+    "description": "Accessible name of the plus button beside editorRadius."
+  },
+  "editorRadiusSmall": "Phones can be tens of metres out, so people at the pin can still seem too far away.",
+  "@editorRadiusSmall": {
+    "description": "Warns under a radius of less than 50 m."
   },
   "editorRadiusInvalid": "Choose a radius for the location check.",
   "@editorRadiusInvalid": {
@@ -697,11 +712,11 @@
   },
   "editorRadiusSemantic": "Radius around the place",
   "@editorRadiusSemantic": {
-    "description": "Accessible label of the radius choices."
+    "description": "Accessible name of the radius and its two buttons."
   },
-  "editorCoordinates": "Enter coordinates",
+  "editorCoordinates": "Coordinates",
   "@editorCoordinates": {
-    "description": "Expands the latitude and longitude fields."
+    "description": "Button that opens the latitude and longitude fields, and closes them again."
   },
   "editorLatitudeLabel": "Latitude",
   "@editorLatitudeLabel": {
@@ -717,7 +732,7 @@
   },
   "editorPlaceMissing": "Enter both latitude and longitude to set the pin.",
   "@editorPlaceMissing": {
-    "description": "A coordinate is missing or a location proof has no pin."
+    "description": "Only one of the two coordinates is filled in."
   },
   "editorMapLabel": "Map for choosing where the action happens",
   "@editorMapLabel": {

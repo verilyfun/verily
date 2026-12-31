@@ -2999,9 +2999,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `How sure the check must be`
 	fn editor_confidence_semantic(&self) -> &'static str;
-	/// Expands the latitude and longitude fields.
+	/// Button that opens the latitude and longitude fields, and closes them again.
 	///
-	/// `Enter coordinates`
+	/// `Coordinates`
 	fn editor_coordinates(&self) -> &'static str;
 	/// Shown for out-of-range coordinates.
 	///
@@ -3479,14 +3479,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It opens as soon as you publish it.`
 	fn editor_opens_now_means(&self) -> &'static str;
+	/// Names the pin in the list of things to fix, such as 'One thing to fix: Pin on the map.'
+	///
+	/// `Pin on the map`
+	fn editor_pin_label(&self) -> &'static str;
 	/// Under the pin map once the pin is placed, for proof that has to come from the place.
 	///
 	/// `Move the map to move the pin. The hatched circle is where proof counts.`
 	fn editor_pin_map_area_hint(&self) -> &'static str;
-	/// Under the pin map while it shows too much of the world to place a pin.
+	/// Under the pin map while it shows too much of the world to place a pin, for proof that doesn't check location.
 	///
 	/// `Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out.`
 	fn editor_pin_map_find(&self) -> &'static str;
+	/// Takes the place of editorPinMapFind for proof that has to come from the place, which needs a pin.
+	///
+	/// `Zoom in to your place, or use your location.`
+	fn editor_pin_map_find_checked(&self) -> &'static str;
 	/// Under the pin map once the pin is placed, for proof that doesn't check location.
 	///
 	/// `Move the map to move the pin.`
@@ -3503,7 +3511,11 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Move the map until the pin is on your place.`
 	fn editor_pin_map_ready(&self) -> &'static str;
-	/// A coordinate is missing or a location proof has no pin.
+	/// Under the pin map when the proof checks location and there is no pin.
+	///
+	/// `Place the pin on the map, so that Verily knows where people have to be.`
+	fn editor_pin_missing(&self) -> &'static str;
+	/// Only one of the two coordinates is filled in.
 	///
 	/// `Enter both latitude and longitude to set the pin.`
 	fn editor_place_missing(&self) -> &'static str;
@@ -3719,22 +3731,30 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Stricter match`
 	fn editor_quick_strict(&self) -> &'static str;
-	/// The place's radius in metres.
+	/// The place's radius in metres, between the buttons that make it smaller and larger.
 	///
-	/// `Radius: {meters} m`
+	/// `Within {meters} m of the pin`
 	fn editor_radius(&self, meters: i64) -> String;
-	/// One distance in the creator's radius picker.
-	///
-	/// `{meters} m`
-	fn editor_radius_choice(&self, meters: i64) -> String;
 	/// A location check needs a positive radius.
 	///
 	/// `Choose a radius for the location check.`
 	fn editor_radius_invalid(&self) -> &'static str;
-	/// Accessible label of the radius choices.
+	/// Accessible name of the plus button beside editorRadius.
+	///
+	/// `Larger radius`
+	fn editor_radius_larger(&self) -> &'static str;
+	/// Accessible name of the radius and its two buttons.
 	///
 	/// `Radius around the place`
 	fn editor_radius_semantic(&self) -> &'static str;
+	/// Warns under a radius of less than 50 m.
+	///
+	/// `Phones can be tens of metres out, so people at the pin can still seem too far away.`
+	fn editor_radius_small(&self) -> &'static str;
+	/// Accessible name of the minus button beside editorRadius.
+	///
+	/// `Smaller radius`
+	fn editor_radius_smaller(&self) -> &'static str;
 	/// Shown once above a live, paused, or finished action's read-only form, and when the server refuses to save one.
 	///
 	/// `This action has been published, so its details can't change.`
@@ -9440,7 +9460,7 @@ impl Messages for En {
 		"How sure the check must be"
 	}
 	fn editor_coordinates(&self) -> &'static str {
-		"Enter coordinates"
+		"Coordinates"
 	}
 	fn editor_coordinates_invalid(&self) -> &'static str {
 		"Latitude runs from -90 to 90 and longitude from -180 to 180."
@@ -9829,11 +9849,17 @@ impl Messages for En {
 	fn editor_opens_now_means(&self) -> &'static str {
 		"It opens as soon as you publish it."
 	}
+	fn editor_pin_label(&self) -> &'static str {
+		"Pin on the map"
+	}
 	fn editor_pin_map_area_hint(&self) -> &'static str {
 		"Move the map to move the pin. The hatched circle is where proof counts."
 	}
 	fn editor_pin_map_find(&self) -> &'static str {
 		"Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out."
+	}
+	fn editor_pin_map_find_checked(&self) -> &'static str {
+		"Zoom in to your place, or use your location."
 	}
 	fn editor_pin_map_hint(&self) -> &'static str {
 		"Move the map to move the pin."
@@ -9846,6 +9872,9 @@ impl Messages for En {
 	}
 	fn editor_pin_map_ready(&self) -> &'static str {
 		"Move the map until the pin is on your place."
+	}
+	fn editor_pin_missing(&self) -> &'static str {
+		"Place the pin on the map, so that Verily knows where people have to be."
 	}
 	fn editor_place_missing(&self) -> &'static str {
 		"Enter both latitude and longitude to set the pin."
@@ -10014,16 +10043,22 @@ impl Messages for En {
 		"Stricter match"
 	}
 	fn editor_radius(&self, meters: i64) -> String {
-		format!("Radius: {meters} m")
-	}
-	fn editor_radius_choice(&self, meters: i64) -> String {
-		format!("{meters} m")
+		format!("Within {meters} m of the pin")
 	}
 	fn editor_radius_invalid(&self) -> &'static str {
 		"Choose a radius for the location check."
 	}
+	fn editor_radius_larger(&self) -> &'static str {
+		"Larger radius"
+	}
 	fn editor_radius_semantic(&self) -> &'static str {
 		"Radius around the place"
+	}
+	fn editor_radius_small(&self) -> &'static str {
+		"Phones can be tens of metres out, so people at the pin can still seem too far away."
+	}
+	fn editor_radius_smaller(&self) -> &'static str {
+		"Smaller radius"
 	}
 	fn editor_read_only(&self) -> &'static str {
 		"This action has been published, so its details can't change."

@@ -162,10 +162,12 @@ For a **Be there** check, also set:
   pin is on your place, and select **Place the pin here**. The pin stays in the
   middle, so from then on moving the map moves the pin. The arrow buttons move it
   in small steps. You can also select **Use my location** while you're standing
-  there, or paste coordinates from another map app, such as `55.9441, -3.1618`,
-  into **Latitude**. That fills in **Longitude** too.
-- **Radius**, from 10 m to 5,000 m. The hatched circle on the map is the area
-  where a check-in counts.
+  there. Or select **Coordinates** and paste them from another map app, such as
+  `55.9441, -3.1618`, into **Latitude**. That fills in **Longitude** too.
+- **The radius**, from 10 m to 5,000 m. It's under the map once the pin is
+  placed, such as **Within 100 m of the pin**. The minus and plus buttons beside
+  it make it smaller and larger. The hatched circle on the map is the area where
+  a check-in counts.
 
 Choose 100 m or more unless you've tried a smaller radius on the spot. Phones
 can be tens of metres out, and more near tall buildings.

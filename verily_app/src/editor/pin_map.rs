@@ -13,6 +13,7 @@ use leptoskit_skribble::maps::{Camera, LatLng, MAX_LATITUDE, OnCamera};
 use verily_ink::sketches;
 
 use super::place::Point;
+use super::problems::{Problems, Spot};
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::street_map::{self, Room, Size, StreetMap};
@@ -55,12 +56,13 @@ fn camera(point: Option<Point>, view: Option<Camera>, radius: i64, size: Size) -
 
 /// `checked` is whether proof has to come from the place, within `radius`.
 /// `view` is what the creator chose to look at, until then the map decides.
-/// `place` receives the pin's new point.
+/// `place` receives the pin's new point, and `problems` can say that it's missing.
 pub(super) fn pin_map(
 	point: Option<Point>,
 	radius: i64,
 	checked: bool,
 	view: RwSignal<Option<Camera>>,
+	problems: Problems,
 	place: impl Fn(Point) + Send + Sync + 'static,
 ) -> Element {
 	let l = use_l10n();
@@ -136,6 +138,8 @@ pub(super) fn pin_map(
 		l.editor_pin_map_area_hint()
 	} else if point.is_some() {
 		l.editor_pin_map_hint()
+	} else if camera.zoom < STREETS && checked {
+		l.editor_pin_map_find_checked()
 	} else if camera.zoom < STREETS {
 		l.editor_pin_map_find()
 	} else {
@@ -143,12 +147,19 @@ pub(super) fn pin_map(
 	};
 	// Small steps for a pin, and long ones on the way to its place.
 	let step = if point.is_some() { 24.0 } else { 96.0 };
+	// What's wrong takes the place of the hint, which would say the same again.
+	let hint = problems
+		.at(Spot::Pin)
+		.is_none()
+		.then(|| Text(hint).class(format!("{} {}", theme::LABEL, theme::muted())));
 	View().class(theme::STACK).children(
 		Fragment::new()
-			.with(room.measure(frame))
-			.with(Text(hint).class(format!("{} {}", theme::LABEL, theme::muted())))
+			.with(problems.choices(Spot::Pin, room.measure(frame)))
+			.with(hint)
 			.with(
 				View()
+					// The same arrows with and without a hint, so they keep the focus.
+					.key("moves")
 					.class("flex-row flex-wrap items-center justify-center gap-3 py-1")
 					.child(street_map::moves(camera, move_to, step))
 					.children((point.is_none() && camera.zoom >= STREETS).then(|| {
@@ -158,6 +169,8 @@ pub(super) fn pin_map(
 								// The search is over. Show the whole area.
 								view.set(None);
 								place((camera.center.lat, camera.center.lng));
+								// This button goes away now, and the focus with it.
+								problems.lead_to(Spot::Pin);
 							})
 							.seed(219)
 							.build()

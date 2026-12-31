@@ -1211,6 +1211,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 											radius,
 											saved_radius,
 											problems,
+											fixed,
 										)),
 								)),
 						)
@@ -1484,6 +1485,8 @@ mod tests {
 		ui.tap(&Finder::aria_role(Role::Button, l.editor_prompt_label()))
 			.unwrap();
 		ui.tap(&Finder::aria_role(Role::Button, l.editor_daily()))
+			.unwrap();
+		ui.tap(&Finder::aria_role(Role::Button, l.editor_coordinates()))
 			.unwrap();
 		ui.enter_text(&input(l.editor_reward_amount_label()), "1.25")
 			.unwrap();

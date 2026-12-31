@@ -29,7 +29,14 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::sleep;
 use leptoskit::reactive::Executor;
+use leptoskit::yoga::Dimension;
+use leptoskit_skribble::FocusIndicator;
+use leptoskit_skribble::FocusOutline;
 use leptoskit_skribble::WiredRadio;
+use leptoskit_skribble::focus;
+use leptoskit_skribble::ink;
+use leptoskit_skribble::skribble_core::maps::ZOOM_BUTTON_SIZE;
+use leptoskit_skribble::skribble_core::maps::zoom_button_drawing;
 use verily_ink::sketches;
 
 use crate::l10n::use_l10n;
@@ -173,10 +180,8 @@ pub fn OpenSettings(seed: i64) -> Element {
 }
 
 /// A [`Quiet`] or [`Primary`] button while the request it sent is running: it
-/// looks disabled, says that it's unavailable, and ignores every press.
-///
-/// A browser takes the keyboard focus from a disabled button, so there this
-/// one only says so. A button that is off for another reason is `disabled`.
+/// looks disabled, says that it's unavailable, and ignores every press. It keeps
+/// the keyboard focus. A button that is off for another reason is `disabled`.
 #[component]
 pub fn Waiting(label: impl Into<String>, #[prop(optional)] primary: bool) -> Element {
 	let button = if primary {
@@ -184,10 +189,52 @@ pub fn Waiting(label: impl Into<String>, #[prop(optional)] primary: bool) -> Ele
 	} else {
 		Quiet(label, || {}, true, 0)
 	};
+	unavailable(button)
+}
+
+/// `button`, which does nothing for now and says so.
+///
+/// A browser takes the keyboard focus from a disabled button, so there this one
+/// only says that it's unavailable.
+fn unavailable(button: Element) -> Element {
 	if cfg!(feature = "native") {
-		button
+		button.enabled(false)
 	} else {
 		button.enabled(true).aria_attr("aria-disabled", "true")
+	}
+}
+
+/// A square button that shows a `sign` and is named `label`, drawn like the zoom
+/// buttons on a map. Without `on_press` it has nowhere to go: it's unavailable
+/// then, and keeps the keyboard focus.
+pub(crate) fn sign_button(
+	label: &str,
+	sign: &str,
+	on_press: Option<impl Fn() + Send + Sync + 'static>,
+	seed: i64,
+) -> Element {
+	let drawing = zoom_button_drawing(seed, theme::PEN);
+	let ring = focus::ring_drawing(
+		drawing.width,
+		drawing.height,
+		theme::PEN,
+		theme::PEN.ink(),
+		focus::BUTTON_RING_RADIUS,
+	);
+	let outline = FocusOutline::ring_drawn(ring, FocusIndicator::WhileFocusVisible, label);
+	let button = Pressable(label)
+		.class("shrink-0 items-center justify-center")
+		.child(ink::layer(&drawing))
+		.child(outline.indicator())
+		.child(Text(sign).class("text-2xl font-bold").class(theme::ink()))
+		.with_style(|style| {
+			style.width = Dimension::Points(ZOOM_BUTTON_SIZE);
+			style.height = Dimension::Points(ZOOM_BUTTON_SIZE);
+		});
+	let button = outline.control(button);
+	match on_press {
+		Some(on_press) => button.on_press(on_press),
+		None => unavailable(button.class("opacity-50").on_press(|| {})),
 	}
 }
 
@@ -345,7 +392,6 @@ pub(crate) fn Radios(
 	chosen: Option<usize>,
 	on_choose: impl Fn(usize) + Send + Sync + 'static,
 	seed: i64,
-	#[prop(default = "")] class: &'static str,
 ) -> Element {
 	let focus = FocusRequest::new();
 	let count = options.len();
@@ -372,7 +418,6 @@ pub(crate) fn Radios(
 					let on_choose = Arc::clone(&on_choose);
 					let radio = WiredRadio::builder()
 						.theme(theme::PEN)
-						.class(class)
 						.label(label)
 						.selected(chosen == Some(index))
 						.seed(seed)

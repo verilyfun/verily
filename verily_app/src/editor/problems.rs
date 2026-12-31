@@ -22,6 +22,8 @@ pub(super) enum Spot {
 	Title,
 	Description,
 	Place,
+	/// The pin, while neither coordinate says anything.
+	Pin,
 	Latitude,
 	Longitude,
 	Radius,
@@ -64,6 +66,7 @@ impl Spot {
 			Self::Title => l10n.editor_title_label(),
 			Self::Description => l10n.editor_description_label(),
 			Self::Place => l10n.editor_place_pin(),
+			Self::Pin => l10n.editor_pin_label(),
 			Self::Latitude => l10n.editor_latitude_label(),
 			Self::Longitude => l10n.editor_longitude_label(),
 			Self::Radius => l10n.editor_radius_semantic(),
@@ -114,6 +117,7 @@ pub(super) enum Issue {
 	TooLong {
 		by: usize,
 	},
+	NoPin,
 	Coordinates,
 	HalfAPin,
 	Radius,
@@ -159,6 +163,7 @@ impl Issue {
 			Self::TooLong { by } => {
 				return l10n.editor_text_too_long(i64::try_from(by).unwrap_or(i64::MAX));
 			}
+			Self::NoPin => l10n.editor_pin_missing(),
 			Self::Coordinates => l10n.editor_coordinates_invalid(),
 			Self::HalfAPin => l10n.editor_place_missing(),
 			Self::Radius => l10n.editor_radius_invalid(),
@@ -203,6 +208,11 @@ pub(super) struct Problem {
 impl Problem {
 	pub const fn new(spot: Spot, issue: Issue) -> Self {
 		Self { spot, issue }
+	}
+
+	/// Whether the pin isn't all there yet.
+	const fn lacks_pin(self) -> bool {
+		matches!(self.issue, Issue::NoPin | Issue::HalfAPin)
 	}
 }
 
@@ -294,7 +304,8 @@ struct Shown {
 	problems: Vec<Problem>,
 	/// The server found them, so checking the form again can't settle them.
 	refused: bool,
-	/// Where the page scrolled to. Fixing it must not scroll to the next one.
+	/// Where the page scrolled to, or the focus went since. Fixing it must not
+	/// scroll to the next one.
 	first: Option<Spot>,
 }
 
@@ -340,6 +351,14 @@ impl Problems {
 		is_wrong
 	}
 
+	/// Takes the focus to what is at `spot`, whether or not it has a problem.
+	pub fn lead_to(self, spot: Spot) {
+		let mut shown = self.shown.get();
+		shown.first = Some(spot);
+		self.shown.set(shown);
+		self.focus.request();
+	}
+
 	/// Drops a problem once its field changes, until the next check.
 	pub fn clear(self, spot: Spot) {
 		self.keep(|problem| (problem.spot != spot).then_some(problem));
@@ -356,14 +375,22 @@ impl Problems {
 
 	/// Fixing one field can settle another: an earlier opening makes a closing
 	/// date right, and dropping a proof takes its fields away. `check` is only
-	/// asked while there is something to settle, and never adds a problem.
+	/// asked while there is something to settle, and never adds a problem. A pin
+	/// that's still missing moves to where the rest of it goes.
 	pub fn settle(self, check: impl FnOnce() -> Vec<Problem>) {
 		let shown = self.shown.get();
 		if shown.refused || shown.problems.is_empty() {
 			return;
 		}
 		let left = check();
-		self.keep(|problem| left.iter().find(|now| now.spot == problem.spot).copied());
+		self.keep(|problem| {
+			let same = left.iter().find(|now| now.spot == problem.spot);
+			let rest = || {
+				left.iter()
+					.find(|now| problem.lacks_pin() && now.lacks_pin())
+			};
+			same.or_else(rest).copied()
+		});
 	}
 
 	fn keep(self, change: impl Fn(Problem) -> Option<Problem>) {
@@ -475,8 +502,8 @@ impl Problems {
 		)
 	}
 
-	/// The `choices` at `spot`, which name themselves, with what's wrong under
-	/// them.
+	/// The `choices` at `spot`, or a map, which name themselves, with what's wrong
+	/// under them.
 	pub fn choices(self, spot: Spot, choices: Element) -> Element {
 		let error = self.at(spot);
 		let choices = match &error {
@@ -520,6 +547,7 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::Route;
+	use crate::editor::place::{self, Pin};
 	use crate::editor::schedule::dates::tests as dates;
 	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action, times_sent};
 	use crate::model::{
@@ -1336,27 +1364,146 @@ pub(super) mod tests {
 			wrong(&screen, "What people do").as_deref(),
 			Some("Too long by 1 character.")
 		);
-		for label in ["Latitude", "Longitude"] {
-			assert_eq!(
-				wrong(&screen, label).as_deref(),
-				Some("Enter both latitude and longitude to set the pin.")
-			);
-		}
-		let radius = screen
-			.ui
-			.find(&Finder::aria_role(
-				Role::RadioGroup,
-				"Radius around the place",
-			))
-			.unwrap();
+		assert_eq!(said(&screen, MAP).as_deref(), Some(NO_PIN));
 		assert_eq!(
-			radius.props.aria().description.as_deref(),
+			said(&screen, RADIUS).as_deref(),
 			Some("Choose a radius for the location check.")
 		);
 		assert_eq!(
 			summary(&screen).as_deref(),
-			Some("4 things to fix, starting with What people do.")
+			Some("Three things to fix: What people do, Pin on the map, Radius around the place.")
 		);
+
+		// The radius is there before the pin only to be put right. The button that
+		// does it stays, and so does the focus.
+		let pressed = screen.part("Larger radius");
+		for _ in 0..2 {
+			screen.press("Larger radius");
+			assert_eq!(said(&screen, RADIUS), None);
+			assert_eq!(screen.part("Larger radius"), pressed);
+		}
+		assert_eq!(screen.shows("Within 25 m of the pin"), 1);
+
+		// From then on it comes and goes with the pin.
+		screen.press("Coordinates");
+		enter(&mut screen, "Latitude", "51.507, -0.128");
+		assert_eq!(screen.buttons(&["Larger radius"]), [1]);
+		enter(&mut screen, "Latitude", "");
+		enter(&mut screen, "Longitude", "");
+		assert_eq!(screen.buttons(&["Larger radius"]), [0]);
+	}
+
+	const MAP: &str = "Map for placing the pin";
+	const RADIUS: &str = "Radius around the place";
+	const NO_PIN: &str = "Place the pin on the map, so that Verily knows where people have to be.";
+
+	/// What assistive technology reads for the group `name`.
+	fn said(screen: &Screen, name: &str) -> Option<String> {
+		let group = Finder::aria_role(Role::Group, name);
+		let group = screen.ui.find(&group).unwrap();
+		group.props.aria().description.clone()
+	}
+
+	#[test]
+	fn a_missing_pin_is_one_thing_to_fix_until_it_is_placed_in_any_way() {
+		type Place = fn(&mut Screen, &L10n);
+		let ways: [(&str, Place); 3] = [
+			("map", |screen, l10n| {
+				let size = (358.0, 286.0);
+				screen
+					.owner
+					.with(|| crate::street_map::Room::new("editor.pin").set(size));
+				screen.ui.pump();
+				for _ in 0..6 {
+					screen.press(l10n.map_zoom_in());
+				}
+				// Looking around places nothing.
+				assert_eq!(said(screen, MAP).as_deref(), Some(NO_PIN));
+				let map = Finder::aria_role(Role::Group, MAP);
+				let before = screen.focuses(&map, None);
+				screen.press(l10n.editor_pin_map_place());
+				// The button is gone, so the focus goes to the map.
+				screen.focuses(&map, before);
+			}),
+			("location", |screen, _| {
+				let pin = screen.owner.with(|| Pin::new("editor.river"));
+				place::tests::find(pin, 51.5, -0.12);
+				screen.settle();
+			}),
+			("coordinates", |screen, l10n| {
+				screen.press(l10n.editor_coordinates());
+				enter(screen, "Latitude", "51.5074, -0.1278");
+			}),
+		];
+		let l10n = L10n::new(&[]);
+		let mut draft = ready();
+		draft.proofs.push(ProofKind::Presence);
+		draft.proof_rules.push(crate::model::ProofRule::new(
+			ProofKind::Presence,
+			"There",
+			"Stand on the bridge.",
+		));
+		for (way, place) in ways {
+			let mut screen = Screen::editing(draft.clone());
+			assert_eq!(screen.shows(l10n.editor_pin_map_find_checked()), 1);
+			assert!(screen.scrolls().is_empty());
+			screen.press(SAVE);
+			assert_eq!(said(&screen, MAP).as_deref(), Some(NO_PIN), "{way}");
+			let fix = "One thing to fix: Pin on the map.";
+			assert_eq!(summary(&screen).as_deref(), Some(fix), "{way}");
+			assert_eq!(screen.scrolls().len(), 1, "{way}");
+			// Once, right under the map, where the hint was.
+			assert_eq!(screen.shows(NO_PIN), 1, "{way}");
+			assert_eq!(screen.shows(l10n.editor_pin_map_find_checked()), 0);
+			let map = Finder::aria_role(Role::Group, MAP);
+			let frame = screen.ui.find(&map).unwrap().frame;
+			let words = screen.ui.find(&Finder::text(NO_PIN)).unwrap().frame;
+			let bottom = frame.y + frame.height;
+			assert!((bottom..bottom + 24.0).contains(&words.y), "{way}");
+			// The fields hold nothing wrong, so they stay closed.
+			let latitude = Finder::aria_role(Role::TextBox, "Latitude");
+			assert!(screen.ui.find_all(&latitude).is_empty(), "{way}");
+			screen
+				.owner
+				.with(|| assert!(Problems::new("editor.river").focus()));
+			screen.ui.pump();
+			screen.focuses(&map, None);
+
+			place(&mut screen, &l10n);
+			assert_eq!(said(&screen, MAP), None, "{way}");
+			assert_eq!(screen.shows(NO_PIN), 0, "{way}");
+			assert_eq!(summary(&screen), None, "{way}");
+			screen.press(SAVE);
+			assert_eq!(summary(&screen), None, "{way}");
+		}
+
+		// Half a pin is wrong at the half that's empty.
+		let mut screen = Screen::editing(draft);
+		screen.press(SAVE);
+		screen.press(l10n.editor_coordinates());
+		let check = |screen: &Screen, half: bool| {
+			let fix = if half {
+				"One thing to fix: Longitude."
+			} else {
+				"One thing to fix: Pin on the map."
+			};
+			assert_eq!(summary(screen).as_deref(), Some(fix));
+			assert_eq!(said(screen, MAP).is_none(), half);
+			assert_eq!(wrong(screen, "Latitude"), None);
+			let half = half.then_some("Enter both latitude and longitude to set the pin.");
+			assert_eq!(wrong(screen, "Longitude").as_deref(), half);
+		};
+		// It's still one thing to fix, before anybody saves again.
+		for text in ["51.5", "", "-", "51.5"] {
+			enter(&mut screen, "Latitude", text);
+			check(&screen, !text.is_empty());
+		}
+		screen.press(SAVE);
+		check(&screen, true);
+		enter(&mut screen, "Latitude", "");
+		check(&screen, false);
+		enter(&mut screen, "Latitude", "51.507, -0.128");
+		assert_eq!(summary(&screen), None);
 	}
 
 	#[test]

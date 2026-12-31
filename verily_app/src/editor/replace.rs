@@ -413,12 +413,20 @@ pub(super) mod tests {
 				enter(screen, l10n.editor_place_pin(), "Mine");
 			}),
 			("half a pin", |screen, l10n| {
+				screen.press(l10n.editor_coordinates());
 				enter(screen, l10n.editor_latitude_label(), "51.5");
 			}),
-			("radius", |screen, _| {
-				let radius = Finder::aria_role(Role::Radio, "500 m");
-				screen.ui.tap(&radius).unwrap();
-				screen.ui.pump();
+			// Only a pin has a radius to change. It stays changed without one.
+			("radius", |screen, l10n| {
+				let pin = [l10n.editor_latitude_label(), l10n.editor_longitude_label()];
+				screen.press(l10n.editor_coordinates());
+				for label in pin {
+					enter(screen, label, "51.5");
+				}
+				screen.press(l10n.editor_radius_larger());
+				for label in pin {
+					enter(screen, label, "");
+				}
 			}),
 			("proof", |screen, l10n| tick(screen, l10n.do_proof_audio())),
 			("rule", |screen, l10n| {

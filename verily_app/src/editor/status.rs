@@ -459,6 +459,7 @@ pub(super) fn published(
 pub(super) mod tests {
 	use std::any::Any;
 	use std::cell::RefCell;
+	use std::fmt::Debug;
 	use std::pin::Pin;
 	use std::time::Duration;
 
@@ -794,6 +795,22 @@ pub(super) mod tests {
 			parts
 		}
 
+		/// The button `name` itself, which keeps the focus for as long as it's the
+		/// same.
+		pub fn part(&self, name: &str) -> impl PartialEq + Debug + use<> {
+			let page = self.ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			let mut found = None;
+			while let Some(id) = left.pop() {
+				let is_button = page.kind(id) == NativeKind::Pressable;
+				if is_button && page.props(id).accessible_name() == Some(name) {
+					assert_eq!(found.replace(id), None, "two buttons {name}");
+				}
+				left.extend(page.children(id));
+			}
+			found.expect(name)
+		}
+
 		/// What the page was asked to scroll to. A later request has a higher
 		/// number.
 		pub fn scrolls(&self) -> Vec<u64> {
@@ -809,7 +826,7 @@ pub(super) mod tests {
 
 		/// Asserts that what `finder` finds asked for the focus after `before`, and
 		/// nothing else since. Returns that request.
-		fn focuses(&self, finder: &Finder, before: Option<u64>) -> Option<u64> {
+		pub fn focuses(&self, finder: &Finder, before: Option<u64>) -> Option<u64> {
 			let found = self.ui.find(finder).unwrap();
 			let asked = found.props.focus_request;
 			assert_eq!(asked, self.focus(), "{finder:?}");
