@@ -25,10 +25,20 @@ use verily_backend::schema::NewVerilyAppRow;
 use verily_backend::schema::VerilyAppRow;
 
 async fn create(world: &World, owner: &Person, name: &str, slug: &str) -> rpc::Result<App> {
+	create_with(world, owner, name, slug, None).await
+}
+
+async fn create_with(
+	world: &World,
+	owner: &Person,
+	name: &str,
+	slug: &str,
+	webhook_url: Option<String>,
+) -> rpc::Result<App> {
 	let create = CreateApp {
 		name: name.into(),
 		slug: slug.into(),
-		webhook_url: None,
+		webhook_url,
 	};
 	let created = world.call(&owner.identity, create).await?;
 	Ok(created.app)
@@ -247,14 +257,40 @@ async fn an_app_needs_a_name_that_shows_something() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let mut app = create(&world, &owner, "★", "star").await.unwrap();
-	for name in ["\u{fff9}", "\u{fffc} \u{200b}"] {
+	let long = "é".repeat(81);
+	for (name, code) in [
+		("\u{fff9}", "nameRequired"),
+		("\u{fffc} \u{200b}", "nameRequired"),
+		(long.as_str(), "nameTooLong"),
+		("Walking \u{202e}Club", "nameUnsafe"),
+	] {
 		let refused = create(&world, &owner, name, "").await;
-		assert_invalid(refused, "invalidRequest");
+		assert_invalid(refused, code);
 		app.name = name.into();
 		let refused = update(&world, &owner, &app, true).await;
-		assert_invalid(refused, "invalidRequest");
+		assert_invalid(refused, code);
 	}
 	assert_eq!(apps(&world, &owner).await[0].name, "★");
+}
+
+#[tokio::test]
+async fn a_webhook_address_that_is_too_long_says_so() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let address = |length| format!("{:a<length$}", "https://hiker.example/");
+	let create = |length| create_with(&world, &owner, "Walking Club", "", Some(address(length)));
+	assert_invalid(create(513).await, "webhookUrlTooLong");
+	assert_eq!(apps(&world, &owner).await.len(), 0);
+	let mut app = create(512).await.unwrap();
+	assert_eq!(app.webhook_url, Some(address(512)));
+	assert!(update(&world, &owner, &app, true).await.is_ok());
+	app.webhook_url = Some(address(513));
+	let refused = update(&world, &owner, &app, true).await;
+	assert_invalid(refused, "webhookUrlTooLong");
+	assert_eq!(
+		apps(&world, &owner).await[0].webhook_url,
+		Some(address(512))
+	);
 }
 
 /// Two requests at once, as from a second press: one creator gets one App,

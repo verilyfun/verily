@@ -819,7 +819,7 @@ async fn an_app_name_may_be_as_long_in_every_script() {
 			webhook_url: None,
 		};
 		let refused = world.call(&owner.identity, create(81)).await;
-		assert_invalid(refused, "invalidRequest");
+		assert_invalid(refused, "nameTooLong");
 		let app = world.call(&owner.identity, create(80)).await.unwrap().app;
 		assert_eq!(app.name, letter.repeat(80));
 
@@ -830,7 +830,7 @@ async fn an_app_name_may_be_as_long_in_every_script() {
 			active: true,
 		};
 		let refused = world.call(&owner.identity, rename(81)).await;
-		assert_invalid(refused, "invalidRequest");
+		assert_invalid(refused, "nameTooLong");
 		let renamed = world.call(&owner.identity, rename(79)).await.unwrap();
 		assert_eq!(renamed.name, letter.repeat(79));
 	}

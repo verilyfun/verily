@@ -1995,6 +1995,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Changes saved`
 	fn apps_webhook_saved(&self) -> &'static str;
+	/// Why a webhook URL was refused that is otherwise fine.
+	///
+	/// `Keep the webhook address to 512 characters or fewer.`
+	fn apps_webhook_too_long(&self) -> &'static str;
 	/// The server has no webhook signing configured.
 	///
 	/// `Webhooks aren't switched on for Verily yet. Try again later.`
@@ -8700,6 +8704,9 @@ impl Messages for En {
 	}
 	fn apps_webhook_saved(&self) -> &'static str {
 		"Changes saved"
+	}
+	fn apps_webhook_too_long(&self) -> &'static str {
+		"Keep the webhook address to 512 characters or fewer."
 	}
 	fn apps_webhooks_unavailable(&self) -> &'static str {
 		"Webhooks aren't switched on for Verily yet. Try again later."

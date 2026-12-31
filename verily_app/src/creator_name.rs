@@ -3,6 +3,7 @@
 
 use leptoskit::native::Role;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
@@ -34,11 +35,22 @@ use crate::theme;
 /// The longest name the server takes.
 const LENGTH: usize = 80;
 
-/// What came of the last press on Save.
+/// What the button says came of the last press on Save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
 	Saved,
-	Refused(&'static str),
+	/// It isn't about the name.
+	Failed(&'static str),
+}
+
+/// What to change about the name, for its field to say. A screen reader says an
+/// `alert` at once, because nothing takes the focus there.
+fn wrong_name(why: &str, alert: bool) -> chrome::FieldError {
+	chrome::FieldError {
+		id: "public-name-problem".into(),
+		text: why.into(),
+		alert,
+	}
 }
 
 /// The name as it is now, and the way to change it.
@@ -52,9 +64,15 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 	// What they typed since the last save, also after they looked elsewhere.
 	let typed = remember("settings.name", || None::<String>);
 	let answer = remember("settings.name_answer", || None::<Answer>);
+	// It stays until the name changes or is saved, whatever else fails.
+	let wrong = remember("settings.name_wrong", || None::<chrome::FieldError>);
 	// An answer belongs to the visit that got it.
-	remember_keyed("settings.name", || answer.set(None));
-	let save = mutation("settings.save_name", saving(scope, typed, answer, l10n));
+	remember_keyed("settings.name", || {
+		answer.set(None);
+		wrong.set(None);
+	});
+	let scope = saving(scope, typed, answer, wrong, l10n);
+	let save = mutation("settings.save_name", scope);
 	let Some(current) = query.data() else {
 		return if query.is_error() {
 			View()
@@ -77,6 +95,7 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 	} else {
 		current.name.clone()
 	};
+	let field = FocusRequest::new();
 	let written = move || typed.get().unwrap_or_else(|| known.clone());
 	let shown = written();
 	let button = if save.is_pending() {
@@ -88,12 +107,13 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 				if save.is_pending() {
 					return;
 				}
+				answer.set(None);
 				let name = written();
-				if let Some(problem) = problem(&name, l10n) {
-					answer.set(Some(Answer::Refused(problem)));
+				if let Some(why) = problem(&name, l10n) {
+					wrong.set(Some(wrong_name(why, false)));
+					field.request();
 					return;
 				}
-				answer.set(None);
 				save.mutate(SetCreatorName { name });
 			},
 			false,
@@ -101,9 +121,12 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 		)
 	};
 	let said = answer.get().map(|answer| match answer {
+		Answer::Failed(why) => chrome::Body(why).role(Role::Alert),
 		Answer::Saved => chrome::Body(l10n.settings_name_saved()).role(Role::Status),
-		Answer::Refused(why) => chrome::Body(why).role(Role::Alert),
 	});
+	// It's what somebody sends again now. If it's still wrong, a screen reader says
+	// so again once it's back.
+	let shown_wrong = wrong.get().filter(|_| !save.is_pending());
 	View()
 		.class(theme::STACK)
 		// Sets an answer apart from the sentence about signing out.
@@ -115,12 +138,13 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 			move |next| {
 				typed.set(Some(next.to_owned()));
 				answer.set(None);
+				wrong.set(None);
 			},
 			None,
 			false,
 			635,
-			None,
-			None,
+			shown_wrong,
+			Some(field),
 		))
 		.child(
 			View()
@@ -130,12 +154,13 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 		)
 }
 
-/// `scope`, with what its answers change on the screen: the `typed` name, and
-/// the `answer` under it.
+/// `scope`, with what its answers change on the screen: the `typed` name, the
+/// `answer` about it, and what is `wrong` with it.
 fn saving(
 	scope: MutationScope<SetCreatorName, CreatorName, FnError>,
 	typed: RwSignal<Option<String>>,
 	answer: RwSignal<Option<Answer>>,
+	wrong: RwSignal<Option<chrome::FieldError>>,
 	l10n: L10n,
 ) -> MutationScope<SetCreatorName, CreatorName, FnError> {
 	// Someone can type on while it's being saved, and would take an answer about
@@ -148,6 +173,7 @@ fn saving(
 	let saved = move |sent: String, client: &QueryClient| {
 		if still_there(sent) {
 			typed.set(None);
+			wrong.set(None);
 			answer.set(Some(Answer::Saved));
 		}
 		drop(client.invalidate_scope(&query_scope::<GetAction>()));
@@ -165,7 +191,11 @@ fn saving(
 		.with_on_error(move |args| {
 			let (sent, client) = (args.variables.name, args.client);
 			if still_there(sent.clone()) {
-				answer.set(Some(Answer::Refused(refusal(&args.error, l10n))));
+				match refusal(&args.error, l10n) {
+					// They may be somewhere else by now, so the focus stays there.
+					Ok(why) => wrong.set(Some(wrong_name(why, true))),
+					Err(why) => answer.set(Some(Answer::Failed(why))),
+				}
 			}
 			let signed_out = typed.try_get_untracked().is_none();
 			if signed_out || is_final(&args.error) {
@@ -197,17 +227,18 @@ fn problem(name: &str, l10n: L10n) -> Option<&'static str> {
 	}
 }
 
-/// What to do about a name that the server didn't take.
-fn refusal(error: &FnError, l10n: L10n) -> &'static str {
+/// What to change about a name that the server didn't take, or else why it
+/// wasn't saved.
+fn refusal(error: &FnError, l10n: L10n) -> Result<&'static str, &'static str> {
 	if error.code() == Some("rate_limited") {
-		return l10n.settings_name_too_often();
+		return Err(l10n.settings_name_too_often());
 	}
 	match error.message() {
-		"nameRequired" => l10n.settings_name_required(),
-		"nameTooLong" => l10n.apps_name_too_long(),
-		"nameUnsafe" => l10n.settings_name_unsafe(),
-		"nameReserved" => l10n.settings_name_reserved(),
-		_ => l10n.settings_name_failed(),
+		"nameRequired" => Ok(l10n.settings_name_required()),
+		"nameTooLong" => Ok(l10n.apps_name_too_long()),
+		"nameUnsafe" => Ok(l10n.settings_name_unsafe()),
+		"nameReserved" => Ok(l10n.settings_name_reserved()),
+		_ => Err(l10n.settings_name_failed()),
 	}
 }
 
@@ -227,16 +258,19 @@ mod tests {
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
+	use crate::follow::tests::Led;
 	use crate::partner_test::ButtonState;
 	use crate::partner_test::Visit;
 	use crate::partner_test::any_action;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
+	use crate::partner_test::wrong;
 	use crate::session_tests::signed_in;
 	use crate::test_runtime::advance;
 	use crate::test_runtime::set_clock;
 	use crate::test_runtime::settle;
 
+	const NAME: &str = "Your public name";
 	const SAVE: &str = "Save name";
 	const SAVED: &str = "Saved. Actions you've already posted show it too.";
 	const FAILED: &str = "We couldn't save your name. Try again.";
@@ -244,7 +278,7 @@ mod tests {
 		"People could think that name is Verily's own. Choose one without the word “Verily”.";
 
 	fn field() -> Finder {
-		Finder::aria_role(Role::TextBox, "Your public name")
+		Finder::aria_role(Role::TextBox, NAME)
 	}
 
 	fn named(name: &str) -> CreatorName {
@@ -391,6 +425,35 @@ mod tests {
 				assert!(ui.tree().contains(shown), "{typed}: {}", ui.tree());
 			}
 		}
+	}
+
+	#[test]
+	fn a_refused_name_says_why_until_it_changes_or_is_saved() {
+		let refused = || Err(FnError::Invalid("nameReserved".into()));
+		let limited = FnError::Refused {
+			status: 429,
+			code: "rate_limited".into(),
+			message: "private diagnostic".into(),
+			retry_after: None,
+		};
+		let answers = vec![refused(), Err(limited), refused(), Ok(named("Bea"))];
+		let (mut ui, _) = form_of("Ada", answers);
+		ui.enter_text(&field(), "Bea").unwrap();
+		for failed in [false, true, false] {
+			ui.tap(&button(SAVE)).unwrap();
+			// A screen reader says it again once it's back.
+			assert_eq!(wrong(&ui, NAME), None);
+			settle();
+			ui.pump();
+			assert_eq!(wrong(&ui, NAME).as_deref(), Some(RESERVED));
+			assert!(says(&ui, Role::Alert, RESERVED));
+			assert_eq!(ui.tree().contains("a lot of changes"), failed);
+		}
+		ui.tap(&button(SAVE)).unwrap();
+		settle();
+		ui.pump();
+		assert_eq!(wrong(&ui, NAME), None);
+		assert!(says(&ui, Role::Status, SAVED));
 	}
 
 	#[test]
@@ -676,17 +739,29 @@ mod tests {
 			message: "private diagnostic".into(),
 			retry_after: None,
 		};
-		for (error, words) in [
+		for (error, words, in_field) in [
+			(
+				refused("nameRequired"),
+				"Type the name you want people to see.",
+				true,
+			),
+			(
+				refused("nameTooLong"),
+				"Keep the name to 80 characters or fewer.",
+				true,
+			),
 			(
 				refused("nameUnsafe"),
 				"Part of that name can't be shown. Type it yourself instead of pasting it.",
+				true,
 			),
-			(refused("nameReserved"), RESERVED),
+			(refused("nameReserved"), RESERVED, true),
 			(
 				limited,
 				"That's a lot of changes in a short time. Wait a few minutes, then save it again.",
+				false,
 			),
-			(FnError::Network("private diagnostic".into()), FAILED),
+			(FnError::Network("private diagnostic".into()), FAILED, false),
 		] {
 			let (mut ui, sent) = form_of("Ada", vec![Err(error), Ok(named("Bea"))]);
 			ui.enter_text(&field(), "Bea").unwrap();
@@ -694,6 +769,12 @@ mod tests {
 			settle();
 			ui.pump();
 			assert!(says(&ui, Role::Alert, words), "{}", ui.tree());
+			assert_eq!(wrong(&ui, NAME).as_deref(), in_field.then_some(words));
+			let place = |finder: &Finder| ui.find(finder).unwrap().frame.y;
+			let below_button = place(&Finder::text(words)) > place(&button(SAVE));
+			assert_eq!(below_button, !in_field, "{words}");
+			// They may be somewhere else by now, so only the words come to them.
+			assert!(Led::default().stays(&ui), "{words}");
 			assert!(!ui.tree().contains("private diagnostic"));
 			assert_eq!(value(&ui), "Bea");
 			assert!(ui.tree().contains("people see “Ada”."));
@@ -704,6 +785,7 @@ mod tests {
 			ui.pump();
 			assert_eq!(sent.lock().unwrap().len(), 2);
 			assert!(says(&ui, Role::Status, SAVED));
+			assert_eq!(wrong(&ui, NAME), None);
 		}
 	}
 
@@ -711,14 +793,21 @@ mod tests {
 	fn a_name_that_is_missing_or_too_long_is_not_sent() {
 		let (mut ui, sent) = form_of("Verily member", vec![Ok(named("Ada"))]);
 		let long = "é".repeat(LENGTH + 1);
+		let mut last = None;
 		for (name, words) in [
 			("", "Type the name you want people to see."),
 			("  ", "Type the name you want people to see."),
 			(&long, "Keep the name to 80 characters or fewer."),
 		] {
 			ui.enter_text(&field(), name).unwrap();
+			assert_eq!(wrong(&ui, NAME), None, "{name:?}: typing takes it away");
 			ui.tap(&button(SAVE)).unwrap();
-			assert!(says(&ui, Role::Alert, words), "{name:?}");
+			assert_eq!(wrong(&ui, NAME).as_deref(), Some(words), "{name:?}");
+			// The press leads there, and that alone makes a screen reader say it.
+			let asked = ui.find(&field()).unwrap().props.focus_request;
+			assert!(asked > last, "{name:?}");
+			last = asked;
+			assert!(!says(&ui, Role::Alert, words), "{name:?}");
 			settle();
 		}
 		assert!(sent.lock().unwrap().is_empty());

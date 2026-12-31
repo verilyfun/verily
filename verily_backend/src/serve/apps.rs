@@ -86,6 +86,9 @@ const LISTED: u8 = 50;
 /// The longest name of an App or a creator, as their tables limit it.
 const NAME_LENGTH: usize = 80;
 
+/// The longest webhook address, as the table limits it.
+const WEBHOOK_LENGTH: usize = 512;
+
 /// The longest slug, as the table limits it.
 const SLUG_LENGTH: usize = 64;
 
@@ -146,7 +149,7 @@ pub async fn create_app(
 ) -> rpc::Result<VerilyAppCreated> {
 	let owner = me(cx.context())?;
 	active_owner(cx.tx(), owner).await?;
-	let name = check_name(&name).map_err(|_| rpc::Error::invalid("invalidRequest"))?;
+	let name = check_name(&name).map_err(rpc::Error::invalid)?;
 	let slug = slug.trim().to_ascii_lowercase();
 	if slug.len() > SLUG_LENGTH {
 		return Err(rpc::Error::invalid("invalidRequest"));
@@ -161,7 +164,7 @@ pub async fn create_app(
 		.map(|u| u.trim().to_owned())
 		.filter(|u| !u.is_empty());
 	if let Some(url) = &webhook_url {
-		validate_outbound_url(url).map_err(|_| rpc::Error::invalid("invalidWebhookUrl"))?;
+		check_webhook(url).map_err(rpc::Error::invalid)?;
 	}
 
 	// Without this, a second press or a request sent again after a lost answer
@@ -261,7 +264,7 @@ pub async fn update_app(
 	let update = VerilyAppRow::update()
 		.filter(|r| r.id.eq(row.id) & r.owner_id.eq(row.owner_id) & r.active.eq(true));
 	let changed = if active {
-		let name = check_name(&name).map_err(|_| rpc::Error::invalid("invalidRequest"))?;
+		let name = check_name(&name).map_err(rpc::Error::invalid)?;
 		// Apps from before this rule can share a name, and keep it when their
 		// other settings change.
 		if name != row.name {
@@ -272,7 +275,7 @@ pub async fn update_app(
 			.map(|u| u.trim().to_owned())
 			.filter(|u| !u.is_empty());
 		if let Some(url) = &row.webhook_url {
-			validate_outbound_url(url).map_err(|_| rpc::Error::invalid("invalidWebhookUrl"))?;
+			check_webhook(url).map_err(rpc::Error::invalid)?;
 		}
 		update
 			.set(|r| r.name, row.name.clone())
@@ -994,6 +997,16 @@ pub(super) fn check_name(name: &str) -> Result<String, &'static str> {
 	} else {
 		Ok(name.to_owned())
 	}
+}
+
+/// The code for why Verily can't call the webhook address `url`, if it can't.
+fn check_webhook(url: &str) -> Result<(), &'static str> {
+	if url.chars().count() > WEBHOOK_LENGTH {
+		return Err("webhookUrlTooLong");
+	}
+	validate_outbound_url(url)
+		.map(drop)
+		.map_err(|_| "invalidWebhookUrl")
 }
 
 /// Whether nobody can see `c` by itself: all that Unicode takes for neither a

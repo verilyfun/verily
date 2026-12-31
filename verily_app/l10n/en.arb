@@ -8061,6 +8061,10 @@
   "@appsWebhookInvalid": {
     "description": "Why a webhook URL was refused."
   },
+  "appsWebhookTooLong": "Keep the webhook address to 512 characters or fewer.",
+  "@appsWebhookTooLong": {
+    "description": "Why a webhook URL was refused that is otherwise fine."
+  },
   "appsWebhooksUnavailable": "Webhooks aren't switched on for Verily yet. Try again later.",
   "@appsWebhooksUnavailable": {
     "description": "The server has no webhook signing configured."
