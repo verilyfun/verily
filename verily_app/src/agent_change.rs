@@ -417,18 +417,27 @@ fn total(amount: &str, payouts: i64) -> Option<String> {
 /// editor has no seconds, but an agent can send some, and then they are part of
 /// the terms. Text that is not a date is shown as it is instead of hiding a
 /// term.
+///
+/// Clocks that go back show an hour twice. The second time is in UTC, so that no
+/// two moments ever read the same.
 fn date(text: &str) -> String {
 	text.parse::<Timestamp>().map_or_else(
 		|_| text.to_owned(),
 		|date| {
 			let whole_minute = date.timestamp() % 60 == 0 && date.timestamp_subsec_nanos() == 0;
-			let format = match (whole_minute, zone::current().is_some()) {
+			let here = zone::current().and_then(|zone| {
+				let local = zone.local(date);
+				(zone.instant(local) == Some(date)).then_some(local)
+			});
+			let format = match (whole_minute, here.is_some()) {
 				(true, true) => "%Y-%m-%d %H:%M",
 				(true, false) => "%Y-%m-%d %H:%M UTC",
 				(false, true) => "%Y-%m-%d %H:%M:%S%.f",
 				(false, false) => "%Y-%m-%d %H:%M:%S%.f UTC",
 			};
-			zone::local(date).format(format).to_string()
+			here.unwrap_or_else(|| date.naive_utc())
+				.format(format)
+				.to_string()
 		},
 	)
 }
@@ -813,6 +822,24 @@ mod tests {
 			("2027-01-31T23:59:59Z", "2027-02-01 05:29:59"),
 			("2027-01-31T23:59:00.5Z", "2027-02-01 05:29:00.500"),
 			("soon", "soon"),
+		] {
+			assert_eq!(date(text), shown);
+		}
+	}
+
+	#[test]
+	fn two_moments_never_read_the_same_when_the_clocks_go_back() {
+		crate::test_runtime::install();
+		let _here = crate::zone::somewhere::set_zone("Europe/London");
+		for (text, shown) in [
+			("2027-10-30T23:59:59Z", "2027-10-31 00:59:59"),
+			("2027-10-31T00:30:00Z", "2027-10-31 01:30"),
+			("2027-10-31T01:30:00Z", "2027-10-31 01:30 UTC"),
+			("2027-10-31T01:59:59Z", "2027-10-31 01:59:59 UTC"),
+			("2027-10-31T02:00:00Z", "2027-10-31 02:00"),
+			// None is shown twice when they go forward.
+			("2027-03-28T00:59:59Z", "2027-03-28 00:59:59"),
+			("2027-03-28T01:00:00Z", "2027-03-28 02:00"),
 		] {
 			assert_eq!(date(text), shown);
 		}

@@ -206,9 +206,9 @@ impl Date {
 		}
 	}
 
-	/// What was typed is stored now as `instant`. From here on it's that moment,
-	/// also when the creator turns out to be in another time zone.
-	pub fn keep(self, instant: Option<&str>) {
+	/// What was typed goes out as `instant`. From here on it's that moment, also
+	/// when the creator turns out to be in another time zone.
+	pub fn pin(self, instant: Option<&str>) {
 		let Some(at) = instant.and_then(|at| at.parse().ok()) else {
 			return;
 		};
@@ -462,17 +462,18 @@ pub(in crate::editor) mod tests {
 
 	use leptoskit::native::{Keyboard, NativeEvent, Tristate};
 	use leptoskit::reactive::{ImmediateEffect, Owner};
+	use leptoskit::rpc::FnError;
 	use leptoskit_testing::{Finder, Widget};
 	use verily_api::{DraftFunding, DraftInput, DraftSaved, DraftSchedule, DraftStatus};
 
 	use super::*;
 	use crate::Route;
 	use crate::editor::problems::tests::ready;
-	use crate::editor::status::tests::{SAVE, Screen, sent, server_answers};
+	use crate::editor::status::tests::{SAVE, Screen, sent, server_answers, server_answers_late};
 	use crate::ops::SaveAction;
 	use crate::partner_test::button;
 	use crate::routes::EditAction;
-	use crate::test_runtime::set_clock;
+	use crate::test_runtime::{advance, set_clock};
 	use crate::zone::somewhere::set_zone;
 
 	pub const OPENS: &str = "Opens";
@@ -1150,6 +1151,40 @@ pub(in crate::editor) mod tests {
 		assert_eq!(value(&screen, &time(CLOSES)), "00:59");
 		assert_eq!(chosen(&screen, ENDS), [AT_CLOSE]);
 		assert_eq!(saved(&mut screen), [None, end, end]);
+	}
+
+	/// A phone learns its zone a moment after it starts, and that can be while a
+	/// save is on its way.
+	#[test]
+	fn a_typed_date_stays_the_instant_it_was_sent_as_whatever_becomes_of_the_save() {
+		let end = Some(at("2027-02-10T18:30:00Z"));
+		for (answer, says) in [
+			(
+				Ok(DraftSaved {
+					id: "river".into(),
+					revision: 2,
+				}),
+				1,
+			),
+			(Err(FnError::Invalid("invalidTitle".into())), 0),
+		] {
+			set_clock(at(NOW).timestamp_millis());
+			let mut screen = editing(DraftSchedule::default());
+			enter(&mut screen, CLOSES, "2027-02-10");
+			enter_time(&mut screen, CLOSES, "18:30");
+			tap(&mut screen, ENDS, AT_CLOSE);
+			server_answers_late::<SaveAction>(answer);
+			screen.press(SAVE);
+			let _here = set_zone("Africa/Lagos");
+			screen.ui.pump();
+			assert_eq!(value(&screen, &time(CLOSES)), "19:30");
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			// Nothing was changed since, so nothing is left to save.
+			assert_eq!(screen.shows("Draft saved."), says);
+			assert_eq!(value(&screen, &time(CLOSES)), "19:30");
+			assert_eq!(saved(&mut screen), [None, end, end]);
+		}
 	}
 
 	#[test]

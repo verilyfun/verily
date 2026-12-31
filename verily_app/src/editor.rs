@@ -235,10 +235,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				.contains(&ProofKind::VenueCode)
 				.then_some(draft.title),
 		);
-		match draft.schedule {
-			Some(terms) => schedule.keep(draft.reward_amount, terms),
-			None => schedule.saved.set(None),
-		}
+		schedule
+			.saved
+			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
 		saved_id.set(Some(saved.id));
 		true
 	};
@@ -918,6 +917,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			match compose(true) {
 				Ok(draft) => {
 					problems.show(Vec::new());
+					if let Some(terms) = &draft.schedule {
+						schedule.send(terms);
+					}
 					save.mutate(SaveAction {
 						draft,
 						new_id: new_id.and_then(|id| id.get()),

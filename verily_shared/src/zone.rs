@@ -48,7 +48,8 @@ impl Zone {
 	#[must_use]
 	pub fn known(name: &str, now: Timestamp, offset: impl Fn(Timestamp) -> i32) -> Option<Self> {
 		let first = DateTime::from_timestamp(FIRST, 0)?;
-		let last = now.checked_add_months(AHEAD)?;
+		// A clock can be years behind, and the table still needs what is ahead.
+		let last = now.max(first).checked_add_months(AHEAD)?;
 		Self::between(name, first..last, offset)
 	}
 
@@ -230,8 +231,13 @@ mod tests {
 	}
 
 	fn zone(name: &str) -> Zone {
+		zone_on("2026-12-30T12:00:00Z", name)
+	}
+
+	/// The zone `name` as a device has it whose clock says `now`.
+	fn zone_on(now: &str, name: &str) -> Zone {
 		let zone = real(name);
-		Zone::known(name, at("2026-12-30T12:00:00Z"), |at| {
+		Zone::known(name, at(now), |at| {
 			zone.offset_from_utc_datetime(&at.naive_utc())
 				.fix()
 				.local_minus_utc()
@@ -400,6 +406,11 @@ mod tests {
 		// A phone whose clock says 1970 still gets the offset it has today.
 		let early = Zone::known("Africa/Lagos", Timestamp::UNIX_EPOCH, |_| 3600);
 		assert_eq!(early, Some(lagos));
+		// And it knows when the clocks change.
+		assert_eq!(
+			zone_on("1970-01-01T00:00:00Z", "America/New_York"),
+			zone_on("2026-01-01T00:00:00Z", "America/New_York")
+		);
 	}
 
 	#[test]

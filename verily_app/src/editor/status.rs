@@ -533,7 +533,7 @@ pub(super) mod tests {
 	}
 
 	/// The server takes a second for this one, until [`advance`] lets it pass.
-	fn server_answers_late<M: Operation>(answer: Result<M::Output, FnError>) {
+	pub(in crate::editor) fn server_answers_late<M: Operation>(answer: Result<M::Output, FnError>) {
 		answers_with::<M>(Box::pin(async {
 			try_sleep(Duration::from_secs(1)).await.unwrap();
 			answer

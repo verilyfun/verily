@@ -98,13 +98,13 @@ impl Schedule {
 		self.saved.set(Some((amount, schedule)));
 	}
 
-	/// The `terms` of a reward of `amount` are stored now. What the form shows can
-	/// have been typed since they were sent, and that stays.
-	pub fn keep(self, amount: String, terms: DraftSchedule) {
-		self.opens.keep(terms.opens_at.as_deref());
-		self.closes.keep(terms.closes_at.as_deref());
-		self.expiry.keep(terms.expires_at.as_deref());
-		self.saved.set(Some((amount, terms)));
+	/// The dates go out as those of `terms`. The time zone can come before the
+	/// answer, and must not turn them into other moments than the server has. If it
+	/// never gets them, they are still what the creator meant.
+	pub fn send(self, terms: &DraftSchedule) {
+		self.opens.pin(terms.opens_at.as_deref());
+		self.closes.pin(terms.closes_at.as_deref());
+		self.expiry.pin(terms.expires_at.as_deref());
 	}
 
 	/// Takes over how another action runs and what it gives out for `amount`.
@@ -435,9 +435,10 @@ impl Schedule {
 				self.expiry.follow_close();
 				problems.clear(Spot::Closes);
 			}
+			let here = zone::current();
 			notice.set_while(set, move || {
 				last.is_none_or(|last| positive(&self.capacity.get(), i64::MAX) == Some(last))
-					&& end.is_none_or(|end| self.closing() == Some(end))
+					&& end.is_none_or(|end| self.closing() == Some(end) && zone::current() == here)
 			});
 			above.request();
 		};
@@ -684,6 +685,11 @@ mod tests {
 		assert_eq!(said(&screen, CLOSES), IN_A_MONTH);
 		assert_eq!(said(&screen, ENDS), IN_A_MONTH);
 		assert_eq!(screen.shows(SET), 1);
+
+		// The date it names is another one where they are now.
+		let _here = crate::zone::somewhere::set_zone("Africa/Lagos");
+		screen.ui.pump();
+		assert_eq!(screen.shows(SET), 0);
 	}
 
 	#[test]

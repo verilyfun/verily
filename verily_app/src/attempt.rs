@@ -43,7 +43,7 @@ use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
 
-/// `3 January, 09:00 UTC`, or nothing without a date.
+/// `3 January, 09:00` in the person's own time, or nothing without a date.
 pub(crate) fn dated(instant: Option<&str>, l10n: &L10n) -> Option<String> {
 	instant.and_then(|at| availability::words(at, availability::now(), l10n))
 }

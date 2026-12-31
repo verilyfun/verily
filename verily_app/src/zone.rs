@@ -23,9 +23,11 @@ thread_local! {
 }
 
 /// The zone this device is in, once that's known. A screen that reads it is
-/// drawn again when it changes.
+/// drawn again when it changes. Nothing for someone in UTC, who reads "UTC"
+/// beside the time.
 pub(crate) fn current() -> Option<Arc<Zone>> {
-	CURRENT.with(Clone::clone).get()
+	let zone = CURRENT.with(Clone::clone).get();
+	zone.filter(|zone| !zone.is_utc())
 }
 
 /// What a clock shows at an instant, here or in UTC.
@@ -39,14 +41,13 @@ pub(crate) fn instant(local: LocalTime) -> Option<Timestamp> {
 	current().map_or_else(|| Some(local.and_utc()), |zone| zone.instant(local))
 }
 
-/// Takes in where the device is now. Someone in UTC, or on a device that has
-/// no zone, reads "UTC" beside the time.
+/// Takes in where the device is now, or that it can't tell.
 #[cfg(any(
 	test,
 	all(target_arch = "wasm32", any(feature = "native", feature = "web"))
 ))]
 pub(crate) fn know(zone: Option<Zone>) {
-	let zone = zone.filter(|zone| !zone.is_utc()).map(Arc::new);
+	let zone = zone.map(Arc::new);
 	let shown = CURRENT.with(Clone::clone);
 	if shown.get_untracked() != zone {
 		shown.set(zone);
@@ -108,10 +109,10 @@ pub(crate) fn watch() {
 			return;
 		};
 		loop {
-			let name = plugin.snapshot().await.ok().and_then(|here| here.time_zone);
-			learn(name, async |name| {
-				leptoskit::rpc::client::call(crate::ops::TimeZone { name }).await
-			})
+			learn(
+				async || plugin.snapshot().await.ok()?.time_zone,
+				async |name| leptoskit::rpc::client::call(crate::ops::TimeZone { name }).await,
+			)
 			.await;
 			if !came_back(leptoskit_bridge::guest::app_state_change).await {
 				return;
@@ -142,11 +143,13 @@ async fn came_back(
 	}
 }
 
-/// Asks the server for the zone `name` when it's another one than before. The
-/// old one goes at once, because its times would be wrong here.
+/// Asks the server for the zone that the phone is in `here`, when that's another
+/// one than before. The old one goes at once, because its times would be wrong
+/// here. All of this can take a while, and somebody who travels meanwhile must
+/// not get the zone they left.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "native")))]
 async fn learn(
-	name: Option<String>,
+	here: impl AsyncFn() -> Option<String>,
 	ask: impl AsyncFn(String) -> Result<Zone, leptoskit::rpc::FnError>,
 ) {
 	use std::time::Duration;
@@ -159,25 +162,31 @@ async fn learn(
 		Duration::from_secs(25),
 	];
 
-	let Some(name) = name else {
-		return know(None);
-	};
-	if is_known(&name) {
-		return;
-	}
-	know(None);
-	let mut waits = WAITS.into_iter();
-	loop {
-		match ask(name.clone()).await {
-			Ok(zone) if zone.name() == name => return know(Some(zone)),
-			Ok(_) => return,
-			Err(error) if crate::state::is_final(&error) => return,
-			Err(_) => {}
-		}
-		let Some(wait) = waits.next() else {
-			return;
+	'zone: loop {
+		let Some(name) = here().await else {
+			return know(None);
 		};
-		leptoskit::query::sleep(wait).await;
+		if is_known(&name) {
+			return;
+		}
+		know(None);
+		let mut waits = WAITS.into_iter();
+		loop {
+			let answer = ask(name.clone()).await;
+			if here().await.as_ref() != Some(&name) {
+				continue 'zone;
+			}
+			match answer {
+				Ok(zone) if zone.name() == name => return know(Some(zone)),
+				Ok(_) => return,
+				Err(error) if crate::state::is_final(&error) => return,
+				Err(_) => {}
+			}
+			let Some(wait) = waits.next() else {
+				return;
+			};
+			leptoskit::query::sleep(wait).await;
+		}
 	}
 }
 
@@ -239,12 +248,12 @@ mod tests {
 		let asked = Rc::new(Cell::new(0));
 		let (count, name) = (Rc::clone(&asked), name.to_owned());
 		Executor::spawn_local(async move {
-			learn(Some(name.clone()), async |sent| {
+			let ask = async |sent| {
 				assert_eq!(sent, name);
 				count.set(count.get() + 1);
 				answers[count.get() - 1].clone()
-			})
-			.await;
+			};
+			learn(async || Some(name.clone()), ask).await;
 		});
 		advance(Duration::ZERO);
 		asked
@@ -278,6 +287,44 @@ mod tests {
 		assert_eq!(phone(LAGOS, vec![Ok(real_zone(LAGOS))]).get(), 1);
 		assert_eq!(name().as_deref(), Some(LAGOS));
 		assert_eq!(phone(LAGOS, vec![]).get(), 0);
+		// UTC is one too, although nobody sees it.
+		assert_eq!(phone("UTC", vec![Ok(real_zone("UTC"))]).get(), 1);
+		assert_eq!(name(), None);
+		assert_eq!(phone("UTC", vec![]).get(), 0);
+	}
+
+	#[test]
+	fn a_phone_that_travels_while_it_asks_gets_the_zone_it_is_in_then() {
+		set_clock(1_798_000_000_000);
+		let _here = set_zone("Asia/Kolkata");
+		// It leaves London while the answer is on its way, or before another try.
+		for first in [
+			Ok(real_zone(LONDON)),
+			Err(FnError::Network("offline".into())),
+			Err(FnError::Invalid("invalidTimeZone".into())),
+		] {
+			let asked = Rc::new(std::cell::RefCell::new(Vec::new()));
+			let sent = Rc::clone(&asked);
+			Executor::spawn_local(async move {
+				let here = async || {
+					let left = !sent.borrow().is_empty();
+					Some(if left { LAGOS } else { LONDON }.to_owned())
+				};
+				let ask = async |name: String| {
+					sent.borrow_mut().push(name.clone());
+					if name == LONDON {
+						first.clone()
+					} else {
+						Ok(real_zone(&name))
+					}
+				};
+				learn(here, ask).await;
+			});
+			advance(Duration::ZERO);
+			assert_eq!(*asked.borrow(), [LONDON, LAGOS]);
+			assert_eq!(name().as_deref(), Some(LAGOS));
+			know(None);
+		}
 	}
 
 	#[test]
@@ -309,7 +356,7 @@ mod tests {
 			assert_eq!((asked.get(), name()), (asks, None));
 		}
 		let _here = set_zone(LONDON);
-		Executor::spawn_local(learn(None, async |_| unreachable!()));
+		Executor::spawn_local(learn(async || None, async |_| unreachable!()));
 		advance(Duration::ZERO);
 		assert_eq!(name(), None, "the phone doesn't say where it is");
 	}
