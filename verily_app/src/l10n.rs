@@ -1507,6 +1507,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Show an example`
 	fn apps_guide_show(&self) -> &'static str;
+	/// Link outside Verily to the guide for setting up a Verily App.
+	///
+	/// `How to set up an App, step by step`
+	fn apps_guide_steps(&self) -> &'static str;
 	/// Explains the values of the example request. show is the button that shows a participant's code.
 	///
 	/// `Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you.`
@@ -1799,6 +1803,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `An App can have at most {max} return addresses. Remove one first.`
 	fn apps_redirect_too_many(&self, max: i64) -> String;
+	/// Link outside Verily to the reference for App developers.
+	///
+	/// `Every call, limit and error code`
+	fn apps_reference(&self) -> &'static str;
 	/// Button that registers a new App.
 	///
 	/// `Register App`
@@ -4467,6 +4475,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Fund reward`
 	fn hub_fund(&self) -> &'static str;
+	/// What the guide for creators covers.
+	///
+	/// `From the first idea to paying the people who did it.`
+	fn hub_guide_body(&self) -> &'static str;
+	/// Title beside the appeals and Apps sections of Create, above the link to the guide for creators.
+	///
+	/// `New to this?`
+	fn hub_guide_heading(&self) -> &'static str;
+	/// Link that opens the guide for creators outside Verily.
+	///
+	/// `Read the guide for creators`
+	fn hub_guide_open(&self) -> &'static str;
 	/// Problem title when the creator's actions fail to load.
 	///
 	/// `We couldn't load your actions`
@@ -8331,6 +8351,9 @@ impl Messages for En {
 	fn apps_guide_show(&self) -> &'static str {
 		"Show an example"
 	}
+	fn apps_guide_steps(&self) -> &'static str {
+		"How to set up an App, step by step"
+	}
 	fn apps_guide_values(&self, show: &str) -> String {
 		format!(
 			"Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you."
@@ -8555,6 +8578,9 @@ impl Messages for En {
 	}
 	fn apps_redirect_too_many(&self, max: i64) -> String {
 		format!("An App can have at most {max} return addresses. Remove one first.")
+	}
+	fn apps_reference(&self) -> &'static str {
+		"Every call, limit and error code"
 	}
 	fn apps_register(&self) -> &'static str {
 		"Register App"
@@ -10686,6 +10712,15 @@ impl Messages for En {
 	}
 	fn hub_fund(&self) -> &'static str {
 		"Fund reward"
+	}
+	fn hub_guide_body(&self) -> &'static str {
+		"From the first idea to paying the people who did it."
+	}
+	fn hub_guide_heading(&self) -> &'static str {
+		"New to this?"
+	}
+	fn hub_guide_open(&self) -> &'static str {
+		"Read the guide for creators"
 	}
 	fn hub_load_failed_title(&self) -> &'static str {
 		"We couldn't load your actions"

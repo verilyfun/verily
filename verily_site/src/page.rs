@@ -518,6 +518,8 @@ fn footer(config: &SiteConfig) -> impl IntoView + use<> {
 						<li><a href="#how">"How it works"</a></li>
 						<li><a href="#proof">"Proof"</a></li>
 						<li><a href="#faq">"Questions"</a></li>
+						<li><a href="https://github.com/verilyfun/verily/blob/main/docs/create-a-rewarded-action.md">"Guide for creators"</a></li>
+						<li><a href="https://github.com/verilyfun/verily/blob/main/docs/platform.md">"For developers"</a></li>
 						<li><a href=mail>{email}</a></li>
 					</ul>
 				</nav>

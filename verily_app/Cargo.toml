@@ -89,6 +89,8 @@ ssr = ["web", "leptoskit/ssr"]
 native = [
   "dep:flate2",
   "leptoskit/guest",
+  # Without it a pressed link does nothing on a phone or desktop.
+  "leptoskit/links",
   "dep:leptoskit_bridge",
   "dep:leptoskit_plugin_app_integrity",
   "dep:leptoskit_plugin_camera",
