@@ -814,6 +814,9 @@ pub(crate) mod tests {
 		ui.resize(390.0, 600.0).unwrap();
 		ui.pump();
 		let link = Finder::aria_role(AccessibilityRole::Link, WORDS);
+		// Whoever reads there keeps the screen they were on.
+		let target = ui.find(&link).unwrap().props.link_target();
+		assert_eq!(target, LinkTarget::NewTab);
 		let wide = ui.find(&link).unwrap().frame;
 		assert!(wide.height >= 44.0, "{wide:?}");
 		ui.resize(200.0, 600.0).unwrap();
@@ -840,7 +843,11 @@ pub(crate) mod tests {
 	#[test]
 	fn each_address_names_a_file_and_heading_of_this_repository() {
 		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-		for address in [CREATOR_GUIDE, APP_GUIDE, APP_REFERENCE] {
+		for (address, heading) in [
+			(CREATOR_GUIDE, None),
+			(APP_GUIDE, Some("Do it through the API")),
+			(APP_REFERENCE, None),
+		] {
 			let path = address
 				.strip_prefix("https://github.com/verilyfun/verily/blob/main/")
 				.expect(address);
@@ -848,18 +855,15 @@ pub(crate) mod tests {
 				Some((path, section)) => (path, Some(section)),
 				None => (path, None),
 			};
+			assert_eq!(section, heading.map(anchor).as_deref(), "{address}");
 			let file = std::fs::read_to_string(root.join(path)).expect(address);
-			let Some(section) = section else { continue };
+			let Some(heading) = heading else { continue };
 			// A `#` in a block of code is a comment, not a heading.
 			let mut code = false;
 			let found = file.lines().any(|line| {
 				code ^= line.starts_with("```");
-				let heading = line.trim_start_matches('#');
-				!code
-					&& heading.len() < line.len()
-					&& heading
-						.strip_prefix(' ')
-						.is_some_and(|heading| anchor(heading.trim()) == section)
+				let words = line.trim_start_matches('#');
+				!code && words.len() < line.len() && words.trim() == heading
 			});
 			assert!(found, "{address}");
 		}

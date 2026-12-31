@@ -129,9 +129,12 @@ fn the_page_loads_nothing_from_anyone_else() {
 fn the_footer_leads_to_the_guide_and_the_reference() {
 	let html = page();
 	let (_, footer) = html.split_once("<footer").unwrap();
+	let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
 	for (address, words) in DOCS {
 		let link = format!("<a href=\"{address}\">{words}</a>");
 		assert_eq!(footer.matches(&link).count(), 1, "{link}");
+		let path = address.strip_prefix("https://github.com/verilyfun/verily/blob/main/");
+		assert!(root.join(path.unwrap()).is_file(), "{address}");
 	}
 }
 
