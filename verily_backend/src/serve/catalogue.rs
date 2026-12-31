@@ -313,6 +313,12 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		let planned = opportunity.reward.as_ref();
 		planned.filter(|_| creators_only && rewarded)
 	});
+	let blocked_by = if opportunity.status == ActionDefinitionStatus::Draft {
+		let app_unavailable = !unconfirmable(cx.db(), [&action]).await?.is_empty();
+		draft_block(&opportunity, app_unavailable, now)
+	} else {
+		None
+	};
 	let schedule = schedule::read(&opportunity);
 	let uptake = if is_creator {
 		let counts = uptake::counts(cx.db(), viewer, [action.id]).await?;
@@ -360,6 +366,7 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		}),
 		viewer_is_creator: is_creator,
 		availability: Some(availability),
+		blocked_by,
 		opens_at: schedule.opens_at,
 		closes_at: schedule.closes_at,
 		recurrence: Some(schedule.recurrence),

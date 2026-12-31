@@ -402,11 +402,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		if !is_old && !on_its_way {
 			at_button.set(None);
 		}
-		// A save on its way changes what's stored, not what was typed since.
+		// A save on its way changes what's stored, not what was typed since. And what
+		// the phone is about to find isn't saved either.
 		let unsaved = shown.is_some()
 			&& status.get().is_draft()
 			&& !schedule.locked()
-			&& (status::is_saving(&key) || !is_saved());
+			&& (status::is_saving(&key) || pin.locating() || !is_saved());
 		if is_old {
 			// It was read before the last save and arrived after it, so it says
 			// nothing new: versions only go up. Whoever opens or copies the draft

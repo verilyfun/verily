@@ -245,6 +245,7 @@ mod tests {
 			payouts_remaining: None,
 			viewer_is_creator: false,
 			availability: Some(availability),
+			blocked_by: None,
 			opens_at: None,
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),

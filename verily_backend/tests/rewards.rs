@@ -1974,6 +1974,7 @@ async fn a_creators_list_says_which_date_an_unfunded_draft_needs() {
 	.await;
 	let block = listed(&world, &ada, &id).await.blocked_by;
 	assert_eq!(block, Some(DraftBlock::RewardEnded));
+	assert_eq!(detail(&world, &ada, &id).await.blocked_by, block);
 	assert_invalid(prepare(&id).await, "poolEnded");
 	assert!(
 		!publish_draft(&world, &ada, &id, true)
@@ -1986,6 +1987,7 @@ async fn a_creators_list_says_which_date_an_unfunded_draft_needs() {
 	close_now(&world, &id).await;
 	let row = listed(&world, &ada, &id).await;
 	assert_eq!(row.blocked_by, Some(DraftBlock::Closed));
+	assert_eq!(detail(&world, &ada, &id).await.blocked_by, row.blocked_by);
 	assert!(!row.closed_for_good);
 	assert_invalid(prepare(&id).await, "rewardAfterClosing");
 	assert!(
@@ -2001,6 +2003,7 @@ async fn a_creators_list_says_which_date_an_unfunded_draft_needs() {
 	(schedule.closes_at, schedule.expires_at) = (week.clone(), week);
 	world.call(&ada.identity, save_draft(later)).await.unwrap();
 	assert_eq!(listed(&world, &ada, &id).await.blocked_by, None);
+	assert_eq!(detail(&world, &ada, &id).await.blocked_by, None);
 	prepare(&id).await.unwrap();
 }
 
@@ -2254,6 +2257,15 @@ async fn a_draft_that_is_held_for_safety_gets_no_funding_plan() {
 	assert_conflict(publish_draft(&world, &ada, &id, true).await, "safetyHold");
 	assert_eq!(stored(&world, &id).await, before);
 
+	// Its page says what else is in the way, too.
+	assert_eq!(detail(&world, &ada, &id).await.blocked_by, None);
+	let ends = pool_row(&world, &id).await.expires_at;
+	let past = Utc::now() - Duration::seconds(1);
+	change_pool(&world, &id, |pool| pool.expires_at = past).await;
+	let block = detail(&world, &ada, &id).await.blocked_by;
+	assert_eq!(block, Some(DraftBlock::RewardEnded));
+	change_pool(&world, &id, |pool| pool.expires_at = ends).await;
+
 	"cleared".clone_into(&mut hold.status);
 	hold.save(&world.db).await.unwrap();
 	prepare_funding(&world, &ada, &id).await.unwrap();
@@ -2287,6 +2299,8 @@ async fn a_creators_list_says_when_a_draft_is_stuck_with_its_app() {
 	let block = listed(&world, &ada, &open).await.blocked_by;
 	assert_eq!(block, Some(DraftBlock::AppUnavailable));
 	assert_eq!(listed(&world, &ada, &funded).await.blocked_by, LOCKED);
+	assert_eq!(detail(&world, &ada, &open).await.blocked_by, block);
+	assert_eq!(detail(&world, &ada, &funded).await.blocked_by, LOCKED);
 	for id in [&open, &funded] {
 		let refused = publish_draft(&world, &ada, id, true).await;
 		assert_invalid(refused, "appUnavailable");

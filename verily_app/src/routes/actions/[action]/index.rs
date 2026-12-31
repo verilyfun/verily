@@ -43,6 +43,7 @@ use crate::model::ActionDetail;
 use crate::model::ActionUptake;
 use crate::model::AttemptOpened;
 use crate::model::AttemptStatus;
+use crate::model::DraftBlock;
 use crate::model::DraftRecurrence;
 use crate::model::ProofNeed;
 use crate::model::WinLimit;
@@ -309,6 +310,14 @@ fn details(
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
+	// The date can pass while the page is open.
+	let state = availability::state(&item);
+	let closed = state == ActionAvailability::Draft && availability::has_closed(&item, now);
+	let blocked_by = if closed {
+		Some(DraftBlock::Closed)
+	} else {
+		item.blocked_by
+	};
 	let finished = item
 		.mine
 		.clone()
@@ -317,8 +326,8 @@ fn details(
 	let creator_panel = item.viewer_is_creator.then(|| {
 		CreatorPanel(
 			item.id.clone(),
-			availability::state(&item),
-			availability::has_closed(&item, now),
+			state,
+			closed,
 			item.uptake,
 			navigation.clone(),
 			seed + 19,
@@ -435,6 +444,7 @@ fn details(
 					Reward(
 						item.reward_label,
 						item.funded,
+						blocked_by,
 						item.payouts_remaining,
 						item.win_limit,
 						seed + 13,
@@ -708,22 +718,29 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 
 /// What the reward pays, how many are left, and how often one person can win it.
 /// Only a funded one is in escrow. The creator of a draft reads before that what
-/// people will, and what's still to do.
+/// people will, and what's still to do. As long as something else keeps it from
+/// going live, funding isn't next, and nobody can earn it.
 #[component]
 fn Reward(
 	label: String,
 	funded: bool,
+	blocked_by: Option<DraftBlock>,
 	remaining: Option<i64>,
 	limit: Option<WinLimit>,
 	seed: i64,
 ) -> Element {
 	let l10n = use_l10n();
+	let to_do = match blocked_by {
+		None => Some(l10n.hub_reward_needs_funding()),
+		Some(DraftBlock::RewardEnded) => Some(l10n.hub_draft_reward_ended()),
+		Some(_) => None,
+	};
 	if label.trim().is_empty() {
 		return chrome::Card(
 			seed,
 			Fragment::new()
 				.with(chrome::Label(l10n.editor_reward_heading()))
-				.with(chrome::Body(l10n.hub_reward_needs_funding())),
+				.with(to_do.map(chrome::Body)),
 		);
 	}
 	let availability = match remaining {
@@ -767,9 +784,10 @@ fn Reward(
 			// More proof earns this person nothing. A win that waits for a wallet says
 			// so itself, on their attempt and under Me.
 			.with(if funded {
-				(!exhausted && !capped).then(|| chrome::Label(l10n.action_funded_proof_check()))
+				(blocked_by.is_none() && !exhausted && !capped)
+					.then(|| chrome::Label(l10n.action_funded_proof_check()))
 			} else {
-				Some(chrome::Label(l10n.hub_reward_needs_funding()))
+				to_do.map(chrome::Label)
 			}),
 	)
 	.class("gap-1 max-sm:px-3 max-sm:py-2")
@@ -849,6 +867,7 @@ mod tests {
 			payouts_remaining: Some(20),
 			viewer_is_creator: false,
 			availability: Some(ActionAvailability::Open),
+			blocked_by: None,
 			opens_at: None,
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
@@ -1149,6 +1168,59 @@ mod tests {
 			assert_eq!(ui.find_all(&Finder::text(line)).len(), 1, "{line}");
 		}
 		assert!(!ui.tree().contains("needs funding"));
+	}
+
+	/// Neither funding it nor sending proof leads anywhere then.
+	#[test]
+	fn the_reward_of_a_draft_that_cannot_go_live_promises_nothing() {
+		const ENDED: &str =
+			"Its reward's end date has passed. Choose a later one before you fund it.";
+		let past = Some("2020-01-31T23:59:00Z");
+		let ended = Some(DraftBlock::RewardEnded);
+		for (state, funded, blocked_by, closes_at, says) in [
+			// The server may not have said so yet.
+			(ActionAvailability::Draft, false, None, past, None),
+			(ActionAvailability::Draft, true, None, past, None),
+			(ActionAvailability::Draft, false, ended, None, Some(ENDED)),
+			(ActionAvailability::Draft, false, ended, past, None),
+			(ActionAvailability::Held, false, ended, None, Some(ENDED)),
+			(
+				ActionAvailability::Held,
+				true,
+				Some(DraftBlock::Closed),
+				past,
+				None,
+			),
+			(
+				ActionAvailability::Draft,
+				false,
+				Some(DraftBlock::FundingUnsettled),
+				None,
+				None,
+			),
+			(
+				ActionAvailability::Draft,
+				true,
+				Some(DraftBlock::AppUnavailableLocked),
+				None,
+				None,
+			),
+		] {
+			let (ui, _) = screen(ActionDetail {
+				funded,
+				blocked_by,
+				closes_at: closes_at.map(str::to_owned),
+				..creators(state, None)
+			});
+			let case = format!("{state:?} {funded} {blocked_by:?} {closes_at:?}");
+			let tree = ui.tree();
+			assert!(tree.contains("2 USDC") && tree.contains("20 rewards left"));
+			assert!(!tree.contains("needs funding"), "{case}");
+			assert!(!tree.contains(REWARD_RULE), "{case}");
+			assert_eq!(tree.contains(ENDED), says.is_some(), "{case}");
+			let start = ui.find(&button("Start")).unwrap().frame;
+			assert!(start.y + start.height <= 700.0, "{case}");
+		}
 	}
 
 	#[test]

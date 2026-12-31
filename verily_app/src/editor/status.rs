@@ -3735,6 +3735,38 @@ pub(super) mod tests {
 		assert!(screen.ui.tap(&button(PREVIEW)).is_err(), "it still looks");
 	}
 
+	/// Another version would take the place of what the phone finds.
+	#[test]
+	fn a_newer_version_waits_while_the_phone_looks_for_the_place() {
+		for saves in [false, true] {
+			set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+			let mut screen = changed();
+			if saves {
+				preview_slowly(&mut screen, stored_as(2));
+			} else {
+				server_answers::<SaveAction>(stored_as(2));
+				screen.press(SAVE);
+				screen.settle();
+			}
+			screen.owner.with(|| {
+				let store = use_context::<Store>().expect("a form");
+				locates(&store, "editor.river");
+			});
+			screen.ui.pump();
+			advance(Duration::from_millis(1));
+			screen.answer(DraftInput {
+				revision: Some(3),
+				..elsewhere(DraftStatus::Draft)
+			});
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			screen.settle();
+			assert_eq!(screen.title(), FILM, "{saves}");
+			assert_eq!(screen.navigation.current(), river_editor());
+			assert!(screen.ui.tap(&button(PREVIEW)).is_err(), "it still looks");
+		}
+	}
+
 	/// Nothing else happens after the save, so the page has to ask for that draw.
 	/// And it's drawn with every step of the press and of the answer before that,
 	/// when the page would still show what was stored earlier.
