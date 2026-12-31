@@ -379,15 +379,41 @@ pub enum AppealStatus {
 /// The shared limit for a participant's appeal, counted in characters.
 pub const MAX_APPEAL_REASON_CHARS: usize = 1000;
 
+/// The limit for what a person writes with a decision, counted in characters.
+pub const MAX_REVIEW_NOTE_CHARS: usize = 500;
+
+/// Why a text that someone wrote about a decision can't be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextProblem {
+	/// It says nothing.
+	Empty,
+	/// It has this many characters too many.
+	TooLong { by: usize },
+	/// It holds a control character other than a line break or a tab.
+	Unsendable,
+}
+
+/// What is wrong with a `text` that is held to `most` characters once it's
+/// trimmed.
+#[must_use]
+pub fn text_problem(text: &str, most: usize) -> Option<TextProblem> {
+	let text = text.trim();
+	let by = text.chars().count().saturating_sub(most);
+	if text.is_empty() {
+		Some(TextProblem::Empty)
+	} else if by > 0 {
+		Some(TextProblem::TooLong { by })
+	} else {
+		text.chars()
+			.any(|c| c.is_control() && c != '\n' && c != '\t')
+			.then_some(TextProblem::Unsendable)
+	}
+}
+
 /// Whether an appeal contains a bounded, nonblank explanation.
 #[must_use]
 pub fn valid_appeal_reason(reason: &str) -> bool {
-	let reason = reason.trim();
-	!reason.is_empty()
-		&& reason.chars().count() <= MAX_APPEAL_REASON_CHARS
-		&& !reason
-			.chars()
-			.any(|c| c.is_control() && c != '\n' && c != '\t')
+	text_problem(reason, MAX_APPEAL_REASON_CHARS).is_none()
 }
 
 /// What the server says about an attempt. The words on screen come from translations.
@@ -2394,6 +2420,20 @@ mod tests {
 			"please\u{7f}look",
 		] {
 			assert!(!valid_appeal_reason(reason), "{reason:?}");
+		}
+	}
+
+	#[test]
+	fn a_text_that_cannot_be_sent_says_why() {
+		for (text, problem) in [
+			("  four\n\t ", None),
+			(" \r\n ", Some(TextProblem::Empty)),
+			("ééééé", Some(TextProblem::TooLong { by: 1 })),
+			("a\0b", Some(TextProblem::Unsendable)),
+			// Both are wrong, and the length is said first.
+			("a\0bcd", Some(TextProblem::TooLong { by: 1 })),
+		] {
+			assert_eq!(text_problem(text, 4), problem, "{text:?}");
 		}
 	}
 }

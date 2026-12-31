@@ -28,6 +28,7 @@ use crate::attempt::appeal_answer;
 use crate::availability;
 use crate::chrome;
 use crate::follow;
+use crate::follow::Follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppealItem;
@@ -51,6 +52,7 @@ use crate::state::use_rpc_query;
 use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;
+use crate::written::Written;
 
 /// The list of appeals to decide, for [`Decided`].
 const APPEALS: &str = "appeals";
@@ -229,6 +231,8 @@ fn review_card(
 	let proof = use_appealed(&item.id);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
 	let decided = Decided::of(APPEALS);
+	let key = format!("appeal.{}", item.id);
+	let written = Written::note(&key, note, Follow::of(&key));
 	// Both taken here, because an answer comes when no screen is being drawn, and
 	// the signals can't be found then.
 	let after = listed_after();
@@ -303,7 +307,7 @@ fn review_card(
 			.label(label)
 			.disabled(sent.is_some() || !answered || !seen || (overturn && item.accept_blocked))
 			.on_press(move || {
-				if !resolve.is_pending() {
+				if !resolve.is_pending() && written.sends() {
 					decided_in.set(after.get_untracked());
 					resolve.mutate(ResolveAppeal {
 						appeal_id: appeal_id.clone(),
@@ -364,14 +368,13 @@ fn review_card(
 			.with(
 				View()
 					.class("flex flex-col gap-2")
-					.child(
-						chrome::Field::builder()
-							.label(l10n.appeals_note_label())
-							.value(note.get())
-							.on_change(decided.write(note, move || resolve.is_pending()))
-							.seed(seed + 2)
-							.build(),
-					)
+					.child(written.field(
+						&item.id,
+						l10n.appeals_note_label(),
+						"",
+						false,
+						decided.write(note, move || resolve.is_pending()),
+					))
 					.child(chrome::Muted(l10n.appeals_note_hint())),
 			)
 			.with((!item.accept_blocked).then(|| match &item.reward_label {
@@ -433,8 +436,8 @@ fn refusal(error: &str, overturn: bool, l10n: &L10n) -> &'static str {
 	match error {
 		"alreadyResolved" | "notFound" | "notRejected" => l10n.appeals_already_decided(),
 		RECORDING_UNAVAILABLE if overturn => l10n.appeals_recording_unavailable(),
-		// Nobody can send an empty one.
-		"reviewNote" => l10n.review_note_too_long(),
+		// The app sends none that this server's rules refuse, so another's do.
+		"reviewNote" => l10n.review_note_refused(),
 		_ if is_final(error, overturn) => l10n.appeals_cannot_accept(),
 		_ => l10n.appeals_save_failed(),
 	}
@@ -787,6 +790,33 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn an_answer_that_cannot_be_sent_says_why_and_decides_nothing() {
+		for (answer, said) in [
+			("a".repeat(501), "Too long by 1 character."),
+			(
+				"Look\0again.".to_owned(),
+				"Part of that text can't be sent. Type it yourself instead of pasting it.",
+			),
+		] {
+			let mut page = visit(vec![appeal("bridge")]);
+			page.ui.pump();
+			for choice in ["Accept", "Reject"] {
+				page.write("Your answer", 0, "");
+				page.write("Your answer", 0, &answer);
+				assert_eq!(page.shows(said), 0, "nothing before a press");
+				assert_eq!(page.state(choice), [ButtonState::Ready], "{choice}");
+				page.press(choice, 0);
+				assert_eq!(page.shows(said), 1, "{choice}");
+				assert_eq!(page.sent::<ResolveAppeal>(), 0, "{choice}");
+				let field = page.ui.find(&answer_field()).unwrap();
+				assert!(field.props.focus_request.is_some(), "{choice}");
+			}
+			page.write("Your answer", 0, "I see it.\nThank you.");
+			assert_eq!(page.shows(said), 0);
+		}
+	}
+
 	/// What the participant wrote is "Your appeal" to them, and never "Their
 	/// words".
 	#[test]
@@ -808,7 +838,7 @@ mod tests {
 	const CANNOT_ACCEPT: &str = "You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.";
 	const FOR_REVIEWERS: &str = "Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.";
 	const DECIDED: &str = "That appeal was already decided, so your answer wasn't saved.";
-	const TOO_LONG: &str = "That's too long. Use up to 500 characters.";
+	const NOTE_REFUSED: &str = "We couldn't save that note. Change it and try again.";
 	const NO_RECORDING: &str = "We can't open the recording right now, so your answer isn't saved. Try again in a few minutes.";
 	const TRY_AGAIN: &str = "We couldn't save that. Try again.";
 
@@ -823,8 +853,8 @@ mod tests {
 			("alreadyResolved", "Reject", DECIDED, TRY_AGAIN),
 			("notRejected", "Reject", DECIDED, CANNOT_ACCEPT),
 			(RECORDING_UNAVAILABLE, "Accept", NO_RECORDING, CANNOT_ACCEPT),
-			("reviewNote", "Accept", TOO_LONG, CANNOT_ACCEPT),
-			("reviewNote", "Reject", TOO_LONG, TRY_AGAIN),
+			("reviewNote", "Accept", NOTE_REFUSED, CANNOT_ACCEPT),
+			("reviewNote", "Reject", NOTE_REFUSED, TRY_AGAIN),
 			("network", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
 			("network", "Reject", TRY_AGAIN, CANNOT_ACCEPT),
 		] {

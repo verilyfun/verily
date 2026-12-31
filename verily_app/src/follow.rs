@@ -27,6 +27,8 @@ pub(crate) enum At {
 	Form,
 	/// What came of it.
 	Answer,
+	/// The field whose text a press couldn't send.
+	Text,
 	/// Somewhere in it, where the focus is already.
 	Somewhere,
 }
@@ -132,14 +134,19 @@ impl Follow {
 
 	/// The `element` that is there.
 	pub(crate) fn at(self, at: At, element: Element) -> Element {
-		let place = self.place.get();
-		if place
-			.is_some_and(|place| place.page == self.page && place.at == at && self.holds(&place))
-		{
-			element.focus_on(self.focus)
-		} else {
-			element
+		match self.asks(at) {
+			Some(focus) => element.focus_on(focus),
+			None => element,
 		}
+	}
+
+	/// What the element that is there asks for the focus with, for one that
+	/// takes it as it is built.
+	pub(crate) fn asks(self, at: At) -> Option<FocusRequest> {
+		let place = self.place.get();
+		place
+			.is_some_and(|place| place.page == self.page && place.at == at && self.holds(&place))
+			.then_some(self.focus)
 	}
 
 	/// Whether the `place` is in this form.
@@ -197,7 +204,7 @@ pub(crate) mod tests {
 	/// Where a page led the focus, one request after the other. Like a browser, it
 	/// only carries out a request that is newer than the last.
 	#[derive(Default)]
-	pub(crate) struct Led(u64);
+	pub(crate) struct Led(pub(crate) u64);
 
 	impl Led {
 		/// The words of what a new request leads to. Only one element may have it,

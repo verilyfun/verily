@@ -25,6 +25,7 @@ use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
 
 use crate::chrome;
+use crate::follow::Follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ModerationCaseDetail;
@@ -38,6 +39,7 @@ use crate::state::remember;
 use crate::state::row_options;
 use crate::theme;
 use crate::theme::Role;
+use crate::written::Written;
 
 /// One report that waits for a decision. The buttons come with the reported
 /// item and the owner's appeal, so nobody decides without seeing them.
@@ -153,6 +155,7 @@ fn case_card(
 	let note = remember(&format!("{key}.note"), String::new);
 	let feedback = remember(&format!("{key}.feedback"), String::new);
 	let decided = Decided::of(REPORTS);
+	let written = Written::note(&key, note, Follow::of(&key));
 	let decide = mutation(
 		&format!("{key}.decision"),
 		scope
@@ -164,7 +167,7 @@ fn case_card(
 				match args.error.message() {
 					"caseChanged" | "alreadyResolved" => {}
 					"reviewNote" => {
-						feedback.set(l10n.review_note_too_long().to_owned());
+						feedback.set(l10n.review_note_refused().to_owned());
 						return;
 					}
 					_ => {
@@ -221,8 +224,8 @@ fn case_card(
 						.class(theme::STACK)
 						.children(detail.data().map(|detail| {
 							let seen = detail.case.status.clone();
-							decision(&detail, note, sent, seed, move |new_status: &str| {
-								if !decide.is_pending() {
+							decision(&detail, written, sent, seed, move |new_status: &str| {
+								if !decide.is_pending() && written.sends() {
 									decide.mutate(ReviewModerationCase {
 										case_id: id.clone(),
 										seen_status: seen.clone(),
@@ -303,7 +306,7 @@ struct Sent {
 /// The reported item, every step since the report, and the ways to decide.
 fn decision(
 	detail: &ModerationCaseDetail,
-	note: RwSignal<String>,
+	written: Written,
 	sent: Option<Sent>,
 	seed: i64,
 	decide: impl Fn(&str) + Clone + Send + Sync + 'static,
@@ -331,7 +334,7 @@ fn decision(
 		chrome::Muted(l10n.moderation_another_reviewer())
 	} else {
 		let waits = sent.is_some();
-		let disabled = waits || note.get().trim().is_empty();
+		let disabled = waits || written.says_nothing();
 		let buttons = ways(&l10n, detail)
 			.into_iter()
 			.zip(3..)
@@ -351,15 +354,13 @@ fn decision(
 			});
 		View()
 			.class(theme::STACK)
-			.child(
-				chrome::Field::builder()
-					.label(l10n.review_note_label())
-					.value(note.get())
-					.placeholder(l10n.review_note_hint())
-					.on_change(Decided::of(REPORTS).write(note, move || waits))
-					.seed(seed + 2)
-					.build(),
-			)
+			.child(written.field(
+				&detail.case.id,
+				l10n.review_note_label(),
+				l10n.review_note_hint(),
+				false,
+				Decided::of(REPORTS).write(written.text(), move || waits),
+			))
 			.child(
 				View()
 					.class("flex flex-row flex-wrap items-center justify-end gap-3")
@@ -471,8 +472,11 @@ mod tests {
 		let ui = tester(move || {
 			let seen = seen.clone();
 			let note = remember("note", String::new);
-			decision(&detail, note, None, 1, move |status| {
-				seen.lock().unwrap().push(status.to_owned());
+			let written = Written::note("case", note, Follow::of("case"));
+			decision(&detail, written, None, 1, move |status| {
+				if written.sends() {
+					seen.lock().unwrap().push(status.to_owned());
+				}
 			})
 		});
 		(ui, decided)
@@ -611,16 +615,34 @@ mod tests {
 	}
 
 	#[test]
-	fn a_note_that_is_too_long_says_how_long_it_can_be() {
+	fn a_note_that_another_server_refuses_says_so() {
 		let l10n = L10n::new(&[]);
 		let (ui, _) = refused("reviewNote", true);
 		let shown = [
-			l10n.review_note_too_long(),
+			l10n.review_note_refused(),
 			l10n.review_save_failed(),
 			l10n.moderation_changed(),
 		]
 		.map(|words| ui.find_all(&Finder::text(words)).len());
 		assert_eq!(shown, [1, 0, 0]);
+	}
+
+	#[test]
+	fn a_note_that_is_too_long_says_so_and_decides_nothing() {
+		let l10n = L10n::new(&[]);
+		let (mut ui, decided) = deciding(appealed());
+		let note = Finder::aria_role(AriaRole::TextBox, l10n.review_note_label());
+		ui.enter_text(&note, "a".repeat(502)).unwrap();
+		ui.tap(&button(l10n.moderation_lift())).unwrap();
+		ui.pump();
+		let said = Finder::text("Too long by 2 characters.");
+		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
+		assert!(decided.lock().unwrap().is_empty());
+		ui.enter_text(&note, "The signal is back.").unwrap();
+		ui.pump();
+		assert!(ui.find_all(&said).is_empty());
+		ui.tap(&button(l10n.moderation_lift())).unwrap();
+		assert_eq!(*decided.lock().unwrap(), ["cleared"]);
 	}
 
 	/// Its card is gone, and with it everything that the card could say.

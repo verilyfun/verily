@@ -30,6 +30,7 @@ use verily_ink::sketches;
 
 use crate::availability;
 use crate::chrome;
+use crate::follow::Follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ModerationCaseRow;
@@ -58,6 +59,7 @@ use crate::state::remember;
 use crate::state::use_rpc_query;
 use crate::theme;
 use crate::theme::Role;
+use crate::written::Written;
 
 // Inspection belongs to this response, even if a later fetch returns the
 // same row and deadline. Callbacks hold only handles, never the store.
@@ -124,8 +126,8 @@ fn is_out_of_date(error: &str) -> bool {
 fn refusal(error: &str, l10n: &L10n) -> Option<&'static str> {
 	match error {
 		"reviewMediaUnavailable" => None,
-		// Nobody can send an empty one.
-		"reviewNote" => Some(l10n.review_note_too_long()),
+		// The app sends none that this server's rules refuse, so another's do.
+		"reviewNote" => Some(l10n.review_note_refused()),
 		// The card is read again, and offers only to accept it.
 		"reviewAcceptOnly" => Some(l10n.review_verified_first()),
 		_ => Some(l10n.review_save_failed()),
@@ -231,6 +233,8 @@ fn review_card(
 	let note = remember(&format!("review.{}.note", row.id), String::new);
 	let message = remember(&format!("review.{}.message", row.id), String::new);
 	let decided = Decided::of(PROOF);
+	let key = format!("review.{}", row.id);
+	let written = Written::note(&key, note, Follow::of(&key));
 	let expiry = row
 		.media_expires_at_ms
 		.and_then(|ms| u64::try_from(ms).ok());
@@ -331,7 +335,10 @@ fn review_card(
 			// The record needs a reason.
 			.disabled(sent.is_some() || note.get().trim().is_empty())
 			.on_press(move || {
-				if mounted.try_get_untracked() == Some(true) && can_decide() && !decide.is_pending()
+				if mounted.try_get_untracked() == Some(true)
+					&& can_decide()
+					&& !decide.is_pending()
+					&& written.sends()
 				{
 					decide.mutate_with(
 						ReviewAttempt {
@@ -394,15 +401,13 @@ fn review_card(
 			.with(Show(can_decide, move || {
 				View()
 					.class(theme::STACK)
-					.child(
-						chrome::Field::builder()
-							.label(l10n.review_note_label())
-							.value(note.get())
-							.placeholder(l10n.review_note_hint())
-							.on_change(decided.write(note, move || decide.is_pending()))
-							.seed(seed + 2)
-							.build(),
-					)
+					.child(written.field(
+						&row.id,
+						l10n.review_note_label(),
+						l10n.review_note_hint(),
+						false,
+						decided.write(note, move || decide.is_pending()),
+					))
 					.child(
 						View()
 							.class("flex flex-row flex-wrap items-center justify-end gap-3")
@@ -874,6 +879,32 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn a_note_that_cannot_be_saved_says_why_and_decides_nothing() {
+		for (note, said) in [
+			("a".repeat(501), "Too long by 1 character."),
+			(
+				"Seen\0twice.".to_owned(),
+				"Part of that text can't be sent. Type it yourself instead of pasting it.",
+			),
+		] {
+			let mut page = Visit::open(Route::Reviews, |client| queues(client, &["one"], &[]));
+			page.ui.enter_text(&note_field(), &note).unwrap();
+			assert_eq!(page.shows(said), 0, "nothing before a press");
+			for choice in ["Accept", "Reject"] {
+				page.press(choice, 0);
+				assert_eq!(page.shows(said), 1, "{choice}");
+				assert_eq!(page.sent::<ReviewAttempt>(), 0, "{choice}");
+			}
+			let field = page.ui.find(&note_field()).unwrap();
+			assert!(field.props.focus_request.is_some());
+			page.ui.enter_text(&note_field(), "Seen\ntwice.").unwrap();
+			assert_eq!(page.shows(said), 0);
+			page.press("Accept", 0);
+			assert_eq!(page.sent::<ReviewAttempt>(), 1);
+		}
+	}
+
 	/// Rejects proof, which the server refuses with `code`. The proof leaves the
 	/// queue then, unless it `waits`.
 	fn refused(code: &'static str, waits: bool) -> WidgetTester {
@@ -930,7 +961,7 @@ mod tests {
 
 	#[test]
 	fn a_refused_decision_says_what_trying_again_cannot_change() {
-		const TOO_LONG: &str = "That's too long. Use up to 500 characters.";
+		const NOTE_REFUSED: &str = "We couldn't save that note. Change it and try again.";
 		for (code, said) in [
 			("reviewNote", [1, 0]),
 			("network", [0, 1]),
@@ -938,7 +969,7 @@ mod tests {
 			("reviewMediaUnavailable", [0, 0]),
 		] {
 			let ui = refused(code, true);
-			let shown = [TOO_LONG, FAILED].map(|words| {
+			let shown = [NOTE_REFUSED, FAILED].map(|words| {
 				ui.find_all(&Finder::aria_role(AriaRole::Alert, words))
 					.len()
 			});
