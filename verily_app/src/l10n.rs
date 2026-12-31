@@ -1331,10 +1331,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Calls and your server's responses, newest first.`
 	fn apps_deliveries_body(&self) -> &'static str;
-	/// The App's webhook has never been called.
+	/// The App's webhook has never been called, and nothing can call it now, because the App is turned off or stopped for safety.
 	///
-	/// `No calls yet. Check that your app has a webhook address and a signing secret.`
+	/// `Verily hasn't called your server.`
 	fn apps_deliveries_empty(&self) -> &'static str;
+	/// The App's webhook has never been called. It has no address, no signing secret, or one that can't sign now.
+	///
+	/// `No calls yet. Verily needs a webhook address and a signing secret to call your server.`
+	fn apps_deliveries_empty_setup(&self) -> &'static str;
+	/// The App's webhook has never been called, and it's all set. “Send a test” is appsTestSend and Webhook is appsWebhookHeading.
+	///
+	/// `No calls yet. To see one here, select “Send a test” under Webhook.`
+	fn apps_deliveries_empty_test(&self) -> &'static str;
 	/// The webhook call log could not be loaded.
 	///
 	/// `Webhook calls didn't load`
@@ -8145,7 +8153,13 @@ impl Messages for En {
 		"Calls and your server's responses, newest first."
 	}
 	fn apps_deliveries_empty(&self) -> &'static str {
-		"No calls yet. Check that your app has a webhook address and a signing secret."
+		"Verily hasn't called your server."
+	}
+	fn apps_deliveries_empty_setup(&self) -> &'static str {
+		"No calls yet. Verily needs a webhook address and a signing secret to call your server."
+	}
+	fn apps_deliveries_empty_test(&self) -> &'static str {
+		"No calls yet. To see one here, select “Send a test” under Webhook."
 	}
 	fn apps_deliveries_failed(&self) -> &'static str {
 		"Webhook calls didn't load"

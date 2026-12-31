@@ -8223,9 +8223,17 @@
   "@appsDeliveriesFailed": {
     "description": "The webhook call log could not be loaded."
   },
-  "appsDeliveriesEmpty": "No calls yet. Check that your app has a webhook address and a signing secret.",
+  "appsDeliveriesEmpty": "Verily hasn't called your server.",
   "@appsDeliveriesEmpty": {
-    "description": "The App's webhook has never been called."
+    "description": "The App's webhook has never been called, and nothing can call it now, because the App is turned off or stopped for safety."
+  },
+  "appsDeliveriesEmptySetup": "No calls yet. Verily needs a webhook address and a signing secret to call your server.",
+  "@appsDeliveriesEmptySetup": {
+    "description": "The App's webhook has never been called. It has no address, no signing secret, or one that can't sign now."
+  },
+  "appsDeliveriesEmptyTest": "No calls yet. To see one here, select “Send a test” under Webhook.",
+  "@appsDeliveriesEmptyTest": {
+    "description": "The App's webhook has never been called, and it's all set. “Send a test” is appsTestSend and Webhook is appsWebhookHeading."
   },
   "appsDeliveriesMore": "Show older calls",
   "@appsDeliveriesMore": {
