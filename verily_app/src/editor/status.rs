@@ -494,6 +494,7 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::editor::funding::tests::browser_of;
+	use crate::editor::place::tests::locates;
 	use crate::editor::problems::tests::{CLOSED, NO_TIME, PASSED};
 	use crate::editor::schedule::dates::tests::at;
 	use crate::model::{ActionDetail, DraftSchedule, ProofKind, ProofRule};
@@ -1072,6 +1073,12 @@ pub(super) mod tests {
 			let back = screen.focuses(&publish, asked);
 			let waiting = screen.ui.find(&publish).unwrap();
 			assert_eq!(ButtonState::of(&waiting), ButtonState::BUSY, "{status:?}");
+			// Nothing can be saved until it's there.
+			for other in [SAVE, PREVIEW] {
+				let other = screen.ui.find(&button(other)).ok();
+				let other = other.map(|other| ButtonState::of(&other));
+				assert_eq!(other, status.is_draft().then_some(ButtonState::Disabled));
+			}
 			// Another read changes nothing about that.
 			screen.later(elsewhere(status));
 			screen.settle();
@@ -3709,9 +3716,31 @@ pub(super) mod tests {
 		}
 	}
 
+	/// The page would throw away what the phone finds.
+	#[test]
+	fn a_page_does_not_open_while_the_phone_looks_for_the_place() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut screen = changed();
+		preview_slowly(&mut screen, stored_as(2));
+		screen.owner.with(|| {
+			let store = use_context::<Store>().expect("a form");
+			locates(&store, "editor.river");
+		});
+		screen.ui.pump();
+		advance(Duration::from_secs(1));
+		screen.ui.pump();
+		screen.settle();
+		assert_eq!(screen.shows(SAVED), 1);
+		assert_eq!(screen.navigation.current(), river_editor());
+		assert!(screen.ui.tap(&button(PREVIEW)).is_err(), "it still looks");
+	}
+
 	/// Nothing else happens after the save, so the page has to ask for that draw.
+	/// And it's drawn with every step of the press and of the answer before that,
+	/// when the page would still show what was stored earlier.
 	#[test]
 	fn a_browser_shows_the_page_by_itself_once_the_draft_is_saved() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
 		let page = EditAction {
 			action: "river".into(),
 		};
@@ -3719,9 +3748,12 @@ pub(super) mod tests {
 		let (mut ui, _) = browser_of(page.into(), &query_scope::<GetDraft>(), draft, |_| {});
 		let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 		ui.enter_text(&title, FILM).unwrap();
-		save_answered(2);
+		server_answers_late::<SaveAction>(stored_as(2));
 		ui.tap(&button(PREVIEW)).unwrap();
 		settle();
+		ui.pump();
+		assert_eq!(ui.find_all(&title).len(), 1, "too early");
+		advance(Duration::from_secs(1));
 		ui.pump();
 		assert_eq!(saves(), [edit(FILM, 1)]);
 		let shown = ui.semantics();
@@ -3778,6 +3810,12 @@ pub(super) mod tests {
 		let types: Meanwhile = |screen| screen.type_title("Film the river twice");
 		// It wouldn't be stored, but it's typed.
 		let types_a_space: Meanwhile = |screen| screen.type_title("Film the river ");
+		// Nothing has changed by the time the save is answered.
+		let types_and_undoes: Meanwhile = |screen| {
+			let had = screen.title();
+			screen.type_title("Film the river twice");
+			screen.type_title(&had);
+		};
 		let chooses: Meanwhile = |screen| {
 			let daily = L10n::new(&[]).editor_daily();
 			screen.press(daily);
@@ -3797,6 +3835,7 @@ pub(super) mod tests {
 		for (index, meanwhile) in [
 			types,
 			types_a_space,
+			types_and_undoes,
 			chooses,
 			leaves,
 			leaves_and_returns,
@@ -3864,6 +3903,75 @@ pub(super) mod tests {
 			// Her words are the ones that are live, so nothing is left to load.
 			assert_eq!([screen.shows(CHANGED), screen.buttons(&[VIEW])[0]], [0, 1]);
 		}
+	}
+
+	/// The same, when the other version can still be edited. A read that was there
+	/// before the answer to her save counts, too.
+	#[test]
+	fn a_page_does_not_open_with_somebody_elses_words() {
+		const OTHERS: &str = "Photograph the river at noon";
+		let l10n = L10n::new(&[]);
+		let newer = |revision| DraftInput {
+			revision: Some(revision),
+			..elsewhere(DraftStatus::Draft)
+		};
+		for goes_on in [false, true] {
+			set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+			let mut screen = changed();
+			preview_slowly(&mut screen, stored_as(2));
+			advance(Duration::from_millis(1));
+			screen.answer(newer(3));
+			// Until her save is answered, that can be hers.
+			assert_eq!((screen.shows(CHANGED), screen.title().as_str()), (0, FILM));
+			if goes_on {
+				screen.type_title(PHOTO);
+			}
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			screen.ui.pump();
+			assert_eq!(screen.navigation.current(), river_editor());
+			let shown = screen.shows(l10n.editor_newer_shown());
+			let expected = if goes_on { (0, PHOTO) } else { (1, OTHERS) };
+			assert_eq!((shown, screen.title().as_str()), expected);
+		}
+
+		// It's her own that was read, so the page has her words.
+		let mut screen = changed();
+		preview_slowly(&mut screen, stored_as(2));
+		advance(Duration::from_millis(1));
+		screen.answer(stored(FILM));
+		advance(Duration::from_secs(1));
+		screen.ui.pump();
+		assert_eq!(screen.navigation.current(), river_page());
+	}
+
+	/// A browser draws the form while the answer is still being taken in.
+	#[test]
+	fn a_browser_does_not_open_a_page_with_somebody_elses_words() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let page = EditAction {
+			action: "river".into(),
+		};
+		let (server, draft) = (query_scope::<GetDraft>(), action(DraftStatus::Draft));
+		let (mut ui, client) = browser_of(page.into(), &server, draft, |_| {});
+		let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
+		ui.enter_text(&title, FILM).unwrap();
+		server_answers_late::<SaveAction>(stored_as(2));
+		ui.tap(&button(PREVIEW)).unwrap();
+		settle();
+		advance(Duration::from_millis(1));
+		let read = GetDraft {
+			action_id: "river".into(),
+		};
+		let newer = DraftInput {
+			revision: Some(3),
+			..elsewhere(DraftStatus::Draft)
+		};
+		client.set_query_data(&server, read.into(), newer.clone());
+		advance(Duration::from_secs(1));
+		ui.pump();
+		let shown = ui.find(&title).unwrap().props.value.clone();
+		assert_eq!(shown, Some(newer.title));
 	}
 
 	/// She has read by then that it went wrong.

@@ -301,10 +301,11 @@ Do these in order. Each step needs the one before it.
    one.
 2. **Read the whole draft again, then select Preview.** That opens the action's
    page as people will see it once it's live, and saves first if you changed
-   anything. For now, only you can see it. **Edit** leads back to the form. Once
-   the draft is funded, every field is fixed, not only the reward. People are
-   owed what the action said when you locked the money, so to change anything
-   after that you need a new action.
+   anything. For now, only you can see it. The reward is there too, with a note
+   that it still needs funding. **Edit** leads back to the form. Once the draft
+   is funded, every field is fixed, not only the reward. People are owed what the
+   action said when you locked the money, so to change anything after that you
+   need a new action.
 3. **Select Fund reward** in the Android app and approve the transaction in
    your wallet. If you wrote the draft on a computer, scan the code under
    **Reward** with that phone. If its browser opens, select **Open the Verily

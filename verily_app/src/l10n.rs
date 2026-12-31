@@ -159,6 +159,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This is what people will see once it's live. For now, only you can see it.`
 	fn action_creator_draft(&self) -> &'static str;
+	/// Creator panel on a draft whose closing date has passed, so it can't go live as it is. The page gives that date further down.
+	///
+	/// `Only you can see this draft.`
+	fn action_creator_draft_closed(&self) -> &'static str;
 	/// Tells the creator beside Start that their action is hidden for safety, during a review or for good. safetyState on the same page says which.
 	///
 	/// `We've hidden this action for safety, so nobody can start it.`
@@ -7242,6 +7246,9 @@ impl Messages for En {
 	}
 	fn action_creator_draft(&self) -> &'static str {
 		"This is what people will see once it's live. For now, only you can see it."
+	}
+	fn action_creator_draft_closed(&self) -> &'static str {
+		"Only you can see this draft."
 	}
 	fn action_creator_held(&self) -> &'static str {
 		"We've hidden this action for safety, so nobody can start it."

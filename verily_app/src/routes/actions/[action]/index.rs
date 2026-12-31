@@ -318,6 +318,7 @@ fn details(
 		CreatorPanel(
 			item.id.clone(),
 			availability::state(&item),
+			availability::has_closed(&item, now),
 			item.uptake,
 			navigation.clone(),
 			seed + 19,
@@ -466,6 +467,7 @@ fn Start(status: Option<String>, button: Option<Element>) -> Element {
 fn CreatorPanel(
 	id: String,
 	state: ActionAvailability,
+	closed: bool,
 	uptake: Option<ActionUptake>,
 	navigation: Navigation,
 	seed: i64,
@@ -473,6 +475,8 @@ fn CreatorPanel(
 	let l10n = use_l10n();
 	// Beside Start is the reason for every other state.
 	let status = match state {
+		// It may never go live. The date is with the schedule.
+		ActionAvailability::Draft if closed => Some(l10n.action_creator_draft_closed()),
 		ActionAvailability::Draft => Some(l10n.action_creator_draft()),
 		ActionAvailability::Open => Some(l10n.action_creator_live()),
 		_ => None,
@@ -702,7 +706,9 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 		)
 }
 
-/// Only show an amount in escrow when the action has a funded reward.
+/// What the reward pays, how many are left, and how often one person can win it.
+/// Only a funded one is in escrow. The creator of a draft reads before that what
+/// people will, and what's still to do.
 #[component]
 fn Reward(
 	label: String,
@@ -712,7 +718,7 @@ fn Reward(
 	seed: i64,
 ) -> Element {
 	let l10n = use_l10n();
-	if !funded || label.trim().is_empty() {
+	if label.trim().is_empty() {
 		return chrome::Card(
 			seed,
 			Fragment::new()
@@ -733,7 +739,7 @@ fn Reward(
 			l10n.action_reward_per_person(limit.most)
 		}
 	});
-	let amount = if exhausted {
+	let amount = if exhausted || !funded {
 		label
 	} else {
 		l10n.reward_in_escrow(&label)
@@ -760,7 +766,11 @@ fn Reward(
 			)
 			// More proof earns this person nothing. A win that waits for a wallet says
 			// so itself, on their attempt and under Me.
-			.with((!exhausted && !capped).then(|| chrome::Label(l10n.action_funded_proof_check()))),
+			.with(if funded {
+				(!exhausted && !capped).then(|| chrome::Label(l10n.action_funded_proof_check()))
+			} else {
+				Some(chrome::Label(l10n.hub_reward_needs_funding()))
+			}),
 	)
 	.class("gap-1 max-sm:px-3 max-sm:py-2")
 }
@@ -1108,11 +1118,45 @@ mod tests {
 		}
 	}
 
+	/// It's the same card as people will see, but nothing is in escrow yet.
+	#[test]
+	fn the_creator_of_a_draft_sees_its_reward_before_it_is_funded() {
+		let draft = ActionDetail {
+			funded: false,
+			win_limit: Some(WinLimit { won: 0, most: 1 }),
+			..creators(ActionAvailability::Draft, None)
+		};
+		let (ui, _) = screen(draft.clone());
+		for line in [
+			"2 USDC",
+			"20 rewards left",
+			"One reward per person",
+			"The reward needs funding before this action can go live.",
+		] {
+			assert_eq!(ui.find_all(&Finder::text(line)).len(), 1, "{line}");
+		}
+		let (tree, start) = (ui.tree(), ui.find(&button("Start")).unwrap().frame);
+		assert!(!tree.contains("in escrow") && !tree.contains(REWARD_RULE));
+		// On a small phone, too.
+		assert!(start.y + start.height <= 700.0);
+
+		// Once it's funded, that's all that changes.
+		let (ui, _) = screen(ActionDetail {
+			funded: true,
+			..draft
+		});
+		for line in ["2 USDC · in escrow", "20 rewards left", REWARD_RULE] {
+			assert_eq!(ui.find_all(&Finder::text(line)).len(), 1, "{line}");
+		}
+		assert!(!ui.tree().contains("needs funding"));
+	}
+
 	#[test]
 	fn only_a_funded_amount_gets_escrow_and_wallet_copy() {
+		// An older server doesn't say what a reward pays before it's funded.
 		for (rewarded, funded, label) in [
 			(false, false, "2 USDC"),
-			(true, false, "2 USDC"),
+			(true, false, ""),
 			(true, true, " "),
 		] {
 			let (ui, _) = screen(ActionDetail {
@@ -1532,22 +1576,28 @@ mod tests {
 
 	#[test]
 	fn the_creator_sees_whose_it_is_and_can_edit_a_draft_or_read_its_details() {
-		for (availability, status, opens) in [
+		let [over, ahead] = ["2020-01-31T23:59:00Z", "2999-01-31T23:59:00Z"].map(Some);
+		let seen = "This is what people will see once it's live. For now, only you can see it.";
+		for (availability, closes, status, opens) in [
+			(ActionAvailability::Draft, None, seen, "Edit"),
+			(ActionAvailability::Draft, ahead, seen, "Edit"),
+			// It can't go live like this, and once it's funded it never can.
 			(
 				ActionAvailability::Draft,
-				"This is what people will see once it's live. For now, only you can see it.",
+				over,
+				"Only you can see this draft.",
 				"Edit",
 			),
 			(
 				ActionAvailability::Open,
+				ahead,
 				"It's live. This is what people see.",
 				"Details",
 			),
 		] {
 			let (mut ui, navigation) = screen(ActionDetail {
-				viewer_is_creator: true,
-				availability: Some(availability),
-				..action()
+				closes_at: closes.map(str::to_owned),
+				..creators(availability, None)
 			});
 			ui.find(&Finder::text("This is your action")).unwrap();
 			ui.find(&Finder::text(status)).unwrap();

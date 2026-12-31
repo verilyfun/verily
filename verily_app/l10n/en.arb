@@ -3153,6 +3153,10 @@
   "@actionCreatorDraft": {
     "description": "Creator panel on a draft, which the button editorPreview opens."
   },
+  "actionCreatorDraftClosed": "Only you can see this draft.",
+  "@actionCreatorDraftClosed": {
+    "description": "Creator panel on a draft whose closing date has passed, so it can't go live as it is. The page gives that date further down."
+  },
   "actionCreatorLive": "It's live. This is what people see.",
   "@actionCreatorLive": {
     "description": "Creator panel: live status."

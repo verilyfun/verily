@@ -117,6 +117,8 @@ pub struct ActionDetail {
 	pub place_name: String,
 	pub radius_meters: i64,
 	pub proofs: Vec<ProofNeed>,
+	/// What the reward pays each time, or empty without one. The creator of a draft
+	/// reads this, how many there are, and the limit before it's funded, too.
 	pub reward_label: String,
 	/// The action pays a reward. Without one there is nothing to fund.
 	pub rewarded: bool,

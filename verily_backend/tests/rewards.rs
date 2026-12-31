@@ -2853,6 +2853,14 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 		.unwrap()
 		.id;
 	assert_eq!(reward_state(&world, &ada, &draft).await, needs_funding);
+	// Its page shows the reward the way people will see it.
+	let planned = async |action: &str| {
+		let page = detail(&world, &ada, action).await;
+		(page.reward_label, page.payouts_remaining, page.win_limit)
+	};
+	let before = planned(&draft).await;
+	let once = WinLimit { won: 0, most: 1 };
+	assert_eq!(before, ("2.5 USDC".into(), Some(10), Some(once)));
 	world
 		.call(
 			&ada.identity,
@@ -2865,6 +2873,7 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 		.await
 		.unwrap();
 	assert_eq!(reward_state(&world, &ada, &draft).await, needs_funding);
+	assert_eq!(planned(&draft).await, before);
 	let refused = publish(&draft, 1).await;
 	assert!(!refused.published && !refused.is_live());
 	assert_eq!((refused.rewarded, refused.funded), needs_funding);
@@ -2889,6 +2898,7 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 		}
 		let over = (false, false);
 		assert_eq!(reward_state(&world, &ada, &action).await, over, "{early}");
+		assert_eq!(planned(&action).await, (String::new(), None, None));
 		assert_eq!(pause(&action, true).await, over);
 		// The action goes live again without a reward, and says that it did.
 		let live = publish(&action, 3).await;

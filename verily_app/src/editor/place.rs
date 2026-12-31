@@ -494,6 +494,14 @@ pub(super) mod tests {
 		}
 	}
 
+	/// What a press on "Use my location" does to the form `key`, until the phone
+	/// answers. Only the app has that button, and not its tests.
+	pub fn locates(store: &Store, key: &str) {
+		let request: RwSignal<(u64, Status)> =
+			store.signal(&format!("{key}.location"), || (0, Status::Idle));
+		request.set((1, Status::Locating));
+	}
+
 	/// The phone says that `pin` belongs at `latitude` and `longitude`.
 	pub fn find(pin: Pin, latitude: f64, longitude: f64) {
 		pin.locate(ready(found(latitude, longitude)), pending::<()>());

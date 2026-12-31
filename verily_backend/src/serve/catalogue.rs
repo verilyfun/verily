@@ -306,8 +306,13 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, viewer.uuid())
 		.await
 		.map_err(into_rpc)?;
-	let offered = offered_reward(&opportunity, now);
 	let (rewarded, funded) = reward_state(&opportunity, now);
+	// The page of a draft shows what people will see, and only its creator can read
+	// it. So the reward that still waits for its escrow is there, too.
+	let reward = offered_reward(&opportunity, now).or_else(|| {
+		let planned = opportunity.reward.as_ref();
+		planned.filter(|_| creators_only && rewarded)
+	});
 	let schedule = schedule::read(&opportunity);
 	let uptake = if is_creator {
 		let counts = uptake::counts(cx.db(), viewer, [action.id]).await?;
@@ -344,12 +349,12 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 			.unwrap_or_default(),
 		radius_meters: place.as_ref().map_or(0, ActionPlace::pin_radius),
 		proofs,
-		reward_label: reward_label(offered),
+		reward_label: reward_label(reward),
 		rewarded,
 		funded,
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
-		payouts_remaining: offered.map(|reward| reward.payouts_remaining),
-		win_limit: offered.map(|reward| WinLimit {
+		payouts_remaining: reward.map(|reward| reward.payouts_remaining),
+		win_limit: reward.map(|reward| WinLimit {
 			won: reward.my_wins,
 			most: reward.max_wins_per_account,
 		}),
@@ -1351,9 +1356,9 @@ fn offered_reward(
 		.filter(|reward| reward.status == RewardPoolStatus::Funded && now < reward.expires_at)
 }
 
-/// What an offered reward pays, or empty without one.
-fn reward_label(offered: Option<&RewardSummary>) -> String {
-	offered
+/// What a reward pays, or empty without one.
+fn reward_label(reward: Option<&RewardSummary>) -> String {
+	reward
 		.map(|reward| {
 			amount_label(
 				reward.amount_per_payout,

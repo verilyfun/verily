@@ -125,6 +125,19 @@ enum Starter {
 	Templates,
 }
 
+/// What becomes of a press on Preview that saves the draft first. A browser draws
+/// the form after every write, also halfway through a press, so only the answer to
+/// the save says that the page can open.
+#[derive(Clone, PartialEq)]
+enum Preview {
+	/// The save is on its way, and this is what was typed at the press.
+	Opens((Written, Beside)),
+	/// It's still on its way, but the form is in use again.
+	Stays,
+	/// It went through, so the page opens.
+	Stored((Written, Beside)),
+}
+
 /// What the buttons go by that can ask before the form is filled.
 const PROMPT: &str = "prompt";
 const TEMPLATES: &str = "templates";
@@ -180,11 +193,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// that's on its way takes it, or the read after a failure, which can say that it
 	// went through after all. Once anything else is typed, the focus is there.
 	let at_button = remember(&format!("{key}.at_button"), || None);
-	// What was typed when Preview was pressed, while that save is on its way, and
-	// once it's stored. A browser draws the form after every write, also halfway
-	// through a press, so only the answer says that the page can open.
+	// How far a press on Preview is, while its save is on its way.
 	let previewing = remember(&format!("{key}.previewing"), || None);
-	let previewed = remember(&format!("{key}.previewed"), || None);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let reread = remember(&format!("{key}.reread"), || None::<i64>);
@@ -195,7 +205,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		proofs.settle();
 		at_button.set(None);
 		previewing.set(None);
-		previewed.set(None);
 	});
 	// What a template or an AI draft answers, up there where it was asked for. A
 	// draft can take its time, so that waits for a later visit.
@@ -280,6 +289,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	});
 	let existing = use_query_with(drafts.clone(), stored, options);
 	let saved = existing.data();
+	let last_read = saved.as_ref().and_then(|draft| draft.revision);
 	// It's read once, so what becomes of it leaves the copy alone.
 	let copied = move || {
 		copy_of
@@ -373,10 +383,16 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	}
 
 	// Every answer says where the action stands. It fills the form the first
-	// time, and again with anything new, but never replaces unsaved edits.
+	// time, and again with anything new, but never replaces unsaved edits. While a
+	// save is on its way, only its answer says whose words a newer version has.
 	let answered = existing.data_updated_at();
 	if let Some(loaded) = saved
 		&& synced.get() != answered
+		&& !(status::is_saving(&key)
+			&& status::can_edit(&loaded)
+			&& revision
+				.get()
+				.is_some_and(|shown| loaded.revision > Some(shown)))
 	{
 		synced.set(answered);
 		let shown = revision.get();
@@ -471,20 +487,28 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			started.set(String::new());
 		}
 	}
-	// The save that Preview sent went through. The page opens from here and not from
-	// the answer: whoever has left the form doesn't get here, and a new draft has the
-	// address by now that "Edit" and Back lead to. Whoever typed since stays.
+	// The page opens from here and not from the answer to the save: whoever has left
+	// the form doesn't get here, and a new draft has the address by now that "Edit"
+	// and Back lead to. Whoever does something else on the form meanwhile stays, also
+	// when that's undone again.
 	let preview = saved_id
 		.get()
 		.map(|action| status::preview(navigation.clone(), action));
-	if let Some(before) = previewed.get() {
-		previewed.set(None);
-		if !outdated.get()
-			&& before == typed()
-			&& let Some(preview) = &preview
-		{
-			preview();
+	let goes_on = |before: &(Written, Beside)| *before != typed() || pin.locating();
+	match previewing.get() {
+		Some(Preview::Opens(before)) if goes_on(&before) => previewing.set(Some(Preview::Stays)),
+		Some(Preview::Stored(before)) => {
+			previewing.set(None);
+			// Another version can be stored by now. The form tells, or shows it.
+			if !outdated.get()
+				&& last_read <= revision.get()
+				&& !goes_on(&before)
+				&& let Some(preview) = &preview
+			{
+				preview();
+			}
 		}
+		_ => {}
 	}
 	// Fills the form with what isn't stored as this action. Nothing the form
 	// remembers about a stored one comes along.
@@ -810,9 +834,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			}
 			status::refresh(&args.client);
 			// Last, because the page opens right here in a browser.
-			let next = previewing.get().filter(|_| stored);
-			previewing.set(None);
-			previewed.set(next);
+			previewing.set(match previewing.get() {
+				Some(Preview::Opens(before)) if stored => Some(Preview::Stored(before)),
+				_ => None,
+			});
 		}),
 	);
 	// Funding fixes the whole draft, so every edit has to be saved by then.
@@ -937,9 +962,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		let off = funding.is_off();
 		let still_off = funding.still_refuses_all();
 		let is_saving = save.is_pending();
-		let save_off = is_saving || schedule.locked() || pin.locating();
+		// A read can close the question before the answer to it is there.
+		let is_busy = move || save.is_pending() || publishing();
+		let save_off = is_busy() || schedule.locked() || pin.locating();
 		let submit = move |then_preview: bool| {
-			if save.is_pending() {
+			if is_busy() {
 				return;
 			}
 			notice.set(String::new());
@@ -950,7 +977,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					if let Some(terms) = &draft.schedule {
 						schedule.send(terms);
 					}
-					previewing.set(then_preview.then(typed));
+					previewing.set(then_preview.then(|| Preview::Opens(typed())));
 					save.mutate(SaveAction {
 						draft,
 						new_id: new_id.and_then(|id| id.get()),
@@ -959,11 +986,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				Err(found) => problems.show(found),
 			}
 		};
-		let preview_off = is_saving || pin.locating();
+		let preview_off = is_busy() || pin.locating();
 		// The page shows what's stored, so that has to be what the form says. Once
 		// funding starts, it is.
 		let on_preview = move || {
-			if save.is_pending() {
+			if is_busy() {
 				return;
 			}
 			match &preview {
