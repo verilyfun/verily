@@ -105,7 +105,18 @@ impl Zone {
 	/// says.
 	#[must_use]
 	pub fn is_utc(&self) -> bool {
-		let named = ["UTC", "GMT", "UCT", "Zulu", "Universal"].contains(&self.name.as_str())
+		let named = [
+			"UTC",
+			"GMT",
+			"UCT",
+			"Zulu",
+			"Universal",
+			"Greenwich",
+			"GMT0",
+			"GMT+0",
+			"GMT-0",
+		]
+		.contains(&self.name.as_str())
 			|| self.name.starts_with("Etc/");
 		named && self.changes.iter().all(|(_, offset)| *offset == 0)
 	}
@@ -415,8 +426,13 @@ mod tests {
 
 	#[test]
 	fn only_utc_itself_is_utc() {
-		for name in ["UTC", "GMT", "Etc/UTC", "Etc/GMT"] {
+		for name in ["UTC", "GMT", "UCT", "Zulu", "Universal", "Greenwich"] {
 			assert!(zone(name).is_utc(), "{name}");
+			assert!(zone(&format!("Etc/{name}")).is_utc(), "{name}");
+		}
+		for name in ["GMT0", "GMT+0", "GMT-0"] {
+			assert!(zone(name).is_utc(), "{name}");
+			assert!(zone(&format!("Etc/{name}")).is_utc(), "{name}");
 		}
 		for name in [
 			"Etc/GMT+5",

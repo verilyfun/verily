@@ -227,7 +227,12 @@ async fn an_idea_becomes_a_draft_the_editor_can_open() {
 async fn a_daily_idea_stays_daily_whatever_time_zone_the_model_answers() {
 	for (zone, stored) in [
 		("Asia/Tokyo", "Asia/Tokyo"),
+		// Not UTC, though its clocks agree with it.
+		("Atlantic/Reykjavik", "Atlantic/Reykjavik"),
 		("UTC", "UTC"),
+		("GMT", "UTC"),
+		("Etc/GMT", "UTC"),
+		("Etc/UTC", "UTC"),
 		("Mars/Olympus", "UTC"),
 		("the creator's own", "UTC"),
 		(" ", "UTC"),
