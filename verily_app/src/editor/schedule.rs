@@ -67,7 +67,7 @@ pub(super) struct Typed {
 	recurrence: DraftRecurrence,
 	zone: Option<String>,
 	texts: [String; 4],
-	dates: [dates::Typed; 3],
+	dates: [dates::Entry; 3],
 }
 
 impl Schedule {

@@ -235,6 +235,7 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::Route;
+	use crate::editor::schedule::dates::tests::at;
 	use crate::editor::status::tests::{SAVE, Screen, sent, server_answers, times_sent};
 	use crate::l10n::L10n;
 	use crate::model::{
@@ -244,6 +245,7 @@ pub(super) mod tests {
 	use crate::ops::{DraftActionFromPrompt, ListTemplates, SaveAction};
 	use crate::partner_test::{ButtonState, button};
 	use crate::state::query_scope;
+	use crate::test_runtime::set_clock;
 	use crate::zone::somewhere::set_zone;
 
 	pub(in crate::editor) const TEMPLATES: &str = "Start from a template";
@@ -742,6 +744,26 @@ pub(super) mod tests {
 			assert_eq!(screen.shows("Stay on the path."), usize::from(yes));
 			// It's the draft that arrived, and not another one.
 			assert_eq!(drafts_sent(), before + 1);
+		}
+	}
+
+	/// Payouts end in a month, and by then that can be another day.
+	#[test]
+	fn an_ai_draft_that_arrives_on_another_day_is_still_shown() {
+		for zone in [None, Some("Africa/Lagos")] {
+			set_clock(at("2026-12-31T23:30:00Z").timestamp_millis());
+			let mut screen = blank();
+			describe(&mut screen);
+			server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+			screen.press(DRAFT);
+			let _here = zone.map(set_zone);
+			if zone.is_none() {
+				set_clock(at("2027-01-01T00:30:00Z").timestamp_millis());
+			}
+			let scrolls = screen.scrolls();
+			screen.settle();
+			assert_eq!(screen.shows(READY), 1, "{zone:?}");
+			assert!(screen.scrolls() > scrolls, "{zone:?}");
 		}
 	}
 
