@@ -164,8 +164,8 @@ pub(super) fn guide() -> Guide {
 		.section(
 			"Example",
 			format!(
-				"Arguments for `propose_new_action`. Replace both `ENDS_AT` with the same date, \
-				 such as 2027-01-31T18:00:00Z.\n\n```json\n{EXAMPLE}\n```"
+				"Arguments for `propose_new_action`. Replace both `ENDS_AT` with the same date in \
+				 the future, written like 2027-01-31T18:00:00Z.\n\n```json\n{EXAMPLE}\n```"
 			),
 		)
 		.level_instructions(|level: Access| match level {
