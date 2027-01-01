@@ -56,7 +56,8 @@ rejection. Use an action to get something done, not to collect photos or
 recordings.
 
 The rest of this guide uses one example. A made-up walking club wants people to
-climb Arthur's Seat, a hill in Edinburgh, before the end of January.
+climb Arthur's Seat, a hill in Edinburgh, before the end of January. If you try it
+yourself after its dates have passed, choose later ones.
 
 ## 2. Write the action
 
@@ -680,7 +681,9 @@ For step 2, open the draft in Verily, fill in **Where the action happens**, set
 the reward, save, and fund it as in [step 6](#6-set-the-reward) and
 [step 7](#7-save-fund-and-publish). The API can't set or fund a reward.
 
-In this example the walking club's software confirms who came on a guided walk:
+In this example the walking club's software confirms who came on a guided walk.
+Put your own dates in it: `closesAt` has to be in the future, and `occurredAt` is
+when the person did it, within the last 24 hours:
 
 ```sh
 VERILY_URL=https://app.example.com
