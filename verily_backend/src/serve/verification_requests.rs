@@ -297,11 +297,6 @@ pub async fn list_app_proof_requests(
 		.db()
 		.connection()
 		.system("tell an App's owner what its receipts say");
-	// An App that staff hold gets no receipts, so its owner learns no results here.
-	let app_held = !held_targets(&system, "app", [app.id.to_string()])
-		.await
-		.map_err(db)?
-		.is_empty();
 	let attempts = Attempt::query()
 		.filter(|row| {
 			row.id
@@ -311,6 +306,13 @@ pub async fn list_app_proof_requests(
 		.await
 		.map_err(db)?;
 	let held = held_attempts(&system, &attempts).await?;
+	// An App that staff hold gets no receipts, so its owner learns no results here.
+	// This is read last: a proof decided after the hold can't be among the attempts
+	// without the hold being seen here.
+	let app_held = !held_targets(&system, "app", [app.id.to_string()])
+		.await
+		.map_err(db)?
+		.is_empty();
 	let attempts: HashMap<_, _> = attempts
 		.into_iter()
 		.map(|attempt| (attempt.id, attempt))
