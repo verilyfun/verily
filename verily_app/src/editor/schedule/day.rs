@@ -99,6 +99,8 @@ impl Schedule {
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
 	use leptoskit::native::Role;
 	use leptoskit::rpc::FnError;
 	use leptoskit_testing::{Finder, Widget};
@@ -108,12 +110,12 @@ mod tests {
 	use crate::editor::problems::tests::ready;
 	use crate::editor::schedule::dates::tests::saved;
 	use crate::editor::status::tests::{
-		PUBLISH, SAVE, Screen, rewarded, sent, server_answers, times_sent,
+		PUBLISH, SAVE, Screen, rewarded, sent, server_answers, server_answers_late, times_sent,
 	};
 	use crate::model::DraftFunding;
 	use crate::ops::{PublishAction, SaveAction};
 	use crate::partner_test::{ButtonState, button};
-	use crate::test_runtime::install;
+	use crate::test_runtime::{advance, install, set_clock};
 	use crate::zone::somewhere::set_zone;
 	use crate::{CopyAction, Route};
 
@@ -487,6 +489,53 @@ mod tests {
 			screen.press(DAILY);
 			assert_day(&screen, LAGOS);
 			assert_eq!(sends(&mut screen), daily(LAGOS));
+		}
+	}
+
+	/// The answer is about the zone that was sent, not about the one that's there by
+	/// then.
+	#[test]
+	fn a_zone_typed_before_another_one_is_refused_stays() {
+		let _here = set_zone(LAGOS);
+		for last in [ONCE, DAILY] {
+			set_clock(1_800_000_000_000);
+			let mut screen = Screen::editing(stored(daily("Mars/Olympus")));
+			server_answers_late::<SaveAction>(Err(FnError::Invalid("invalidTimeZone".into())));
+			screen.press(SAVE);
+			screen.settle();
+			screen.press(CHANGE);
+			enter(&mut screen, LONDON);
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			let open = opened(&screen).expect("still open");
+			assert_eq!(open.props.aria().description.as_deref(), None);
+			screen.press(last);
+			screen.press(DAILY);
+			assert_eq!(sends(&mut screen), daily(LONDON), "{last}");
+		}
+	}
+
+	/// By then nobody sees the field, so nothing would say that the zone behind it
+	/// is wrong.
+	#[test]
+	fn a_zone_refused_after_a_look_at_the_other_choice_goes_too() {
+		let _here = set_zone(LAGOS);
+		for (meant, kept) in [("Mars/Olympus", LAGOS), (LONDON, LONDON)] {
+			set_clock(1_800_000_000_000);
+			let mut screen = new_action();
+			screen.press(DAILY);
+			screen.press(CHANGE);
+			enter(&mut screen, "Mars/Olympus");
+			server_answers_late::<SaveAction>(Err(FnError::Invalid("invalidTimeZone".into())));
+			screen.press(SAVE);
+			screen.settle();
+			enter(&mut screen, meant);
+			screen.press(ONCE);
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			screen.press(DAILY);
+			assert_day(&screen, kept);
+			assert_eq!(sends(&mut screen), daily(kept));
 		}
 	}
 

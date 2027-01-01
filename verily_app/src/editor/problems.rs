@@ -207,6 +207,11 @@ impl Problem {
 		Self { spot, issue }
 	}
 
+	/// Whether it's only wrong while there's a reward.
+	pub fn needs_reward(self) -> bool {
+		matches!(self.spot, Spot::Amount | Spot::Ends) || self.issue == Issue::ClosesPassed
+	}
+
 	/// Whether the pin isn't all there yet.
 	const fn lacks_pin(self) -> bool {
 		matches!(self.issue, Issue::NoPin | Issue::HalfAPin)
@@ -363,10 +368,17 @@ impl Problems {
 
 	/// Choosing other proofs answers whatever the server refused about them.
 	pub fn clear_refused_proofs(self) {
+		self.clear_refused(|problem| matches!(problem.spot, Spot::Proofs | Spot::Proof(..)));
+	}
+
+	/// Without a reward, nothing that the server refused about it is left.
+	pub fn clear_refused_reward(self) {
+		self.clear_refused(Problem::needs_reward);
+	}
+
+	fn clear_refused(self, is_settled: impl Fn(Problem) -> bool) {
 		if self.shown.get().refused {
-			self.keep(|problem| {
-				(!matches!(problem.spot, Spot::Proofs | Spot::Proof(..))).then_some(problem)
-			});
+			self.keep(|problem| (!is_settled(problem)).then_some(problem));
 		}
 	}
 
@@ -541,6 +553,7 @@ pub(super) mod tests {
 
 	use leptoskit::native::{Invalid, NativeKind, Role};
 	use leptoskit::query::use_query_client;
+	use leptoskit::rpc::FnError;
 	use leptoskit_testing::{Finder, Widget};
 
 	use super::*;
@@ -548,14 +561,16 @@ pub(super) mod tests {
 	use crate::editor::place::{self, Pin};
 	use crate::editor::replace::tests::TEMPLATES;
 	use crate::editor::schedule::dates::tests as dates;
-	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action, times_sent};
+	use crate::editor::status::tests::{
+		LOAD, PUBLISH, SAVE, Screen, action, server_answers_late, times_sent,
+	};
 	use crate::model::{
 		ActionTemplateItem, DraftInput, DraftRecurrence, DraftStatus, VerilyAppRow,
 	};
 	use crate::ops::{GetDraft, ListMyApps, ListTemplates, PublishAction, SaveAction};
 	use crate::partner_test::{button, tester};
 	use crate::state::query_scope;
-	use crate::test_runtime::set_clock;
+	use crate::test_runtime::{advance, set_clock};
 
 	const TITLE: &str = "Title";
 	const PLACE: &str = "Where the action happens";
@@ -1245,6 +1260,149 @@ pub(super) mod tests {
 			}
 			assert_eq!(summary(&screen), None, "{code}");
 		}
+	}
+
+	/// Somebody can put it right before they hear that it was wrong. What's there
+	/// then was never refused.
+	#[test]
+	fn a_refusal_is_not_about_what_was_typed_since() {
+		const ZONE: &str = "Time zone for daily resets";
+		const CAPACITY: &str = "Most completions (optional)";
+		const AGAIN: &str =
+			"Part of this action can't be saved yet. Check each step and try again.";
+		let l10n = L10n::new(&[]);
+		let proof = l10n.editor_proof_title_label();
+		for (code, at, about) in [
+			("invalidTimeZone", ZONE, &[(ZONE, "Europe/London")][..]),
+			(
+				"invalidCapacity",
+				CAPACITY,
+				&[(CAPACITY, "20"), (PAYOUTS, "20")],
+			),
+			(
+				"rewardEndsBeforeOpening",
+				ENDS,
+				&[
+					(ENDS, "2027-02-01"),
+					(OPENS, "2027-01-02"),
+					(ZONE, "Europe/London"),
+				],
+			),
+			("invalidProofRule", proof, &[(proof, "The far bank")]),
+		] {
+			let other = (TITLE, "Film the river");
+			for (index, (label, text)) in about.iter().copied().chain([other]).enumerate() {
+				set_clock(dates::at("2026-12-26T21:00:00+00:00").timestamp_millis());
+				let mut screen = Screen::editing(DraftInput {
+					reward_amount: "2.5".into(),
+					schedule: Some(DraftSchedule {
+						recurrence: crate::model::DraftRecurrence::Daily,
+						expires_at: Some("2027-01-26T00:00:00Z".into()),
+						..DraftSchedule::default()
+					}),
+					..ready()
+				});
+				screen.press("Change the time zone");
+				server_answers_late::<SaveAction>(Err(FnError::Invalid(code.into())));
+				screen.press(SAVE);
+				screen.settle();
+				enter(&mut screen, label, text);
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				let case = format!("{code}: {label}");
+				let is_other = index == about.len();
+				assert_eq!(summary(&screen).is_some(), is_other, "{case}");
+				assert_eq!(screen.shows(AGAIN), usize::from(!is_other), "{case}");
+				if at != proof {
+					assert_eq!(wrong(&screen, at).is_some(), is_other, "{case}");
+				}
+			}
+		}
+	}
+
+	/// Its part of the form goes with the movement, and with the reward. What that
+	/// was refused for is gone then, whether it goes before the answer or after it.
+	#[test]
+	fn a_refusal_is_not_about_what_is_gone_from_the_form() {
+		type Change = fn(&mut Screen);
+		let unticks: Change = |screen| {
+			let movement = L10n::new(&[]).do_proof_motion();
+			let choice = Finder::aria_role(Role::Checkbox, movement);
+			screen.ui.tap(&choice).unwrap();
+			screen.ui.pump();
+		};
+		let empties: Change = |screen| enter(screen, AMOUNT, " ");
+		let both = "Two things to fix: Closes, Payouts end.";
+		let closes = "One thing to fix: Closes.";
+		for (code, change, says, left) in [
+			(
+				"invalidMotion",
+				unticks,
+				"One thing to fix: Movement under “Move the phone”.",
+				None,
+			),
+			(
+				"rewardEndsBeforeOpening",
+				empties,
+				"One thing to fix: Payouts end.",
+				None,
+			),
+			("rewardAfterClosing", empties, closes, None),
+			("invalidScheduleDate", empties, both, Some(closes)),
+			// Without a reward, it still closes before it opens.
+			("invalidActionWindow", empties, closes, Some(closes)),
+			(
+				"rewardsUnavailable",
+				empties,
+				"One thing to fix: Per completion (USDC).",
+				None,
+			),
+		] {
+			for is_late in [false, true] {
+				set_clock(dates::at("2026-12-26T21:00:00+00:00").timestamp_millis());
+				let mut draft = ready();
+				draft.proofs.push(ProofKind::Movement);
+				draft.motion = Some(crate::model::PhoneMotion::Shake { repetitions: 3 });
+				let mut screen = Screen::editing(DraftInput {
+					reward_amount: "2.5".into(),
+					schedule: Some(DraftSchedule {
+						closes_at: Some("2027-01-30T00:00:00Z".into()),
+						expires_at: Some("2027-01-26T00:00:00Z".into()),
+						..DraftSchedule::default()
+					}),
+					..draft
+				});
+				server_answers_late::<SaveAction>(Err(FnError::Invalid(code.into())));
+				screen.press(SAVE);
+				screen.settle();
+				if !is_late {
+					change(&mut screen);
+				}
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				if is_late {
+					assert_eq!(summary(&screen).as_deref(), Some(says), "{code}");
+					change(&mut screen);
+				}
+				assert_eq!(summary(&screen).as_deref(), left, "{code} {is_late}");
+			}
+		}
+	}
+
+	/// The server has no rewards at all, so it would refuse every other one too.
+	#[test]
+	fn a_reward_that_is_refused_stays_so_with_another_amount() {
+		set_clock(dates::at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut draft = ready();
+		draft.reward_amount = "2.5".into();
+		let mut screen = Screen::editing(draft);
+		server_answers_late::<SaveAction>(Err(FnError::Invalid("rewardsUnavailable".into())));
+		screen.press(SAVE);
+		screen.settle();
+		enter(&mut screen, AMOUNT, "3");
+		advance(Duration::from_secs(1));
+		screen.ui.pump();
+		assert!(wrong(&screen, AMOUNT).is_some());
 	}
 
 	pub(in crate::editor) fn river_club() -> VerilyAppRow {
