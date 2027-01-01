@@ -615,7 +615,8 @@ com.example.bakery://verily?request_id=01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071&stat
 **The same person can come back twice**, on their phone and on their computer. After
 a no, both times say `status=declined`. Otherwise each time has a `code` of its own,
 and only the newest one works. So the other one can be refused with `invalid_grant`.
-That isn't a no: `{}` still gets the receipt.
+That isn't a no: `{}` still gets the receipt. Like the event, that receipt doesn't
+show who came back.
 
 Don't count on anybody coming back. Somebody may close Verily right after they sent
 their proof. The event tells you then, and so does asking for the receipt with `{}`,

@@ -183,9 +183,6 @@ impl Answer {
 		match error {
 			FnError::Server(code) if code == "tooManyRequests" => Self::RateLimited,
 			FnError::Invalid(code) if code == "proofMissing" => Self::ProofMissing,
-			// The request itself changed, and its new state says how.
-			FnError::Server(code) if code == "requestUnavailable" => Self::Ready,
-			FnError::Invalid(code) if code == "requestExpired" => Self::Ready,
 			_ => Self::Failed,
 		}
 	}
@@ -260,7 +257,15 @@ fn load(
 	})
 	.get();
 	let (data, error) = (request.data(), request.error());
-	let missing = error.as_ref().is_some_and(is_missing);
+	// Once it's gone, only a read that brings it says otherwise. One that fails for
+	// another reason knows nothing about it, and what was there before is still kept.
+	let gone = remember("request.gone", || false);
+	let missing = match (&data, &error) {
+		(_, Some(error)) if is_missing(error) => true,
+		(Some(_), None) => false,
+		_ => gone.get_untracked(),
+	};
+	gone.set(missing);
 	let goes_on = !missing
 		&& data
 			.as_ref()
@@ -274,7 +279,7 @@ fn load(
 			arrive(Some(step(item.state)));
 			answer(route, navigation, &item)
 		}
-		None if error.is_none() => chrome::Loading(l10n.verify_request_loading()),
+		None if !missing && error.is_none() => chrome::Loading(l10n.verify_request_loading()),
 		None if !missing => chrome::failed(
 			title(l10n.verify_request_load_failed_title()),
 			l10n.dialog_retry(),
@@ -414,7 +419,7 @@ fn returning(
 	item: &VerificationRequestView,
 	choose: impl Fn(Choice) + Send + Sync + 'static,
 ) -> Element {
-	let l10n = use_l10n();
+	let (l10n, follow) = (use_l10n(), follow());
 	let app = &item.app_name;
 	let again = if item.state == VerificationRequestState::Declined {
 		Choice::Decline
@@ -434,6 +439,7 @@ fn returning(
 				885,
 			)),
 	)
+	.on_focus(move || follow.here())
 }
 
 /// Sends an answer. Only the visit that asked, for the same person, hears back.
@@ -872,6 +878,7 @@ mod tests {
 	use std::sync::atomic::AtomicUsize;
 	use std::sync::atomic::Ordering;
 
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::{Owner, RenderEffect};
 	use leptoskit::remember::ScreenState;
 
@@ -1151,6 +1158,33 @@ mod tests {
 		}
 	}
 
+	/// They can go to "Back to Verily" and come back before the request is gone.
+	#[test]
+	fn somebody_who_comes_back_to_open_the_app_again_is_led_on() {
+		const BACK: &str = "Back to Verily";
+		for (last, leads) in [("Open Hiker", true), (BACK, false)] {
+			let item = view(VerificationRequestState::Checking);
+			let mut ui = tester(move || {
+				let follow = follow();
+				let becomes = move || follow.answered(At::Answer);
+				View()
+					.child(returning(&item, |_| {}))
+					.child(chrome::Quiet(BACK, || {}, false, 1).on_focus(elsewhere()))
+					.child(chrome::Quiet("It's gone", becomes, false, 2))
+			});
+			for place in ["Open Hiker", BACK, last] {
+				go_to(&mut ui, place);
+			}
+			let mut led = Led::default();
+			ui.tap(&button("It's gone")).unwrap();
+			ui.pump();
+			if leads {
+				assert_eq!(led.to(&ui), "Returning you to Hiker");
+			}
+			assert!(led.stays(&ui), "{last}");
+		}
+	}
+
 	/// The buttons are gone while an answer is on its way, and the focus with them.
 	#[test]
 	fn every_answer_takes_the_focus_to_what_it_says() {
@@ -1295,9 +1329,9 @@ mod tests {
 		let invalid = |code: &str| Answer::refused(&FnError::Invalid(code.into()));
 		assert!(server("tooManyRequests") == Answer::RateLimited);
 		assert!(invalid("proofMissing") == Answer::ProofMissing);
-		// The reloaded request explains these two by itself.
-		assert!(server("requestUnavailable") == Answer::Ready);
-		assert!(invalid("requestExpired") == Answer::Ready);
+		// The request says more about these two, once it has been read again.
+		assert!(server("requestUnavailable") == Answer::Failed);
+		assert!(invalid("requestExpired") == Answer::Failed);
 		assert!(server("anything else") == Answer::Failed);
 	}
 
@@ -1576,6 +1610,41 @@ mod tests {
 		}
 	}
 
+	/// What became of the request isn't known then, and its old buttons are still there.
+	#[test]
+	fn a_refusal_without_a_new_state_is_said_until_there_is_one() {
+		use VerificationRequestState as State;
+		const WRONG: &str = "Something went wrong. Try again in a moment.";
+		let _browser = handoff::on(Device::Browser);
+		for (refused, state, title) in [
+			(
+				FnError::Invalid("requestExpired".into()),
+				State::Expired,
+				"This request has expired",
+			),
+			(
+				FnError::Server("requestUnavailable".into()),
+				State::Taken,
+				"Someone else answered this request",
+			),
+		] {
+			let mut ui = visit(vec![Ok(view(State::Open))]);
+			server_answers::<DeclineVerificationRequest>(Err(refused));
+			// It can't be read again at first, and an app asks four times.
+			ui.tap(&button("Decline")).unwrap();
+			for _ in 0..4 {
+				server_answers::<GetVerificationRequest>(Err(FnError::Network("offline".into())));
+			}
+			crate::test_runtime::advance(Duration::from_secs(8));
+			ui.pump();
+			shows(&ui, &["Hiker wants a live video", "Decline", WRONG]);
+			server_answers::<GetVerificationRequest>(Ok(view(state)));
+			later(&mut ui);
+			shows(&ui, &[title]);
+			assert!(!ui.tree().contains(WRONG));
+		}
+	}
+
 	/// Two answers at once would be one too many.
 	#[test]
 	fn an_answer_on_its_way_holds_the_page_whatever_comes_meanwhile() {
@@ -1660,6 +1729,58 @@ mod tests {
 		assert!(asked.load(Ordering::Relaxed) > 2);
 	}
 
+	/// The page for a browser, and the client that knows its request.
+	fn open() -> (leptoskit_testing::WidgetTester, QueryClient) {
+		crate::test_runtime::install();
+		crate::test_runtime::set_clock(1_000);
+		let route = VerifyRequest {
+			request: "request-7".into(),
+		};
+		let nav = Navigation::new(route.clone());
+		let client = Arc::new(Mutex::new(None));
+		let known = client.clone();
+		let ui = tester(move || {
+			*known.lock().unwrap() = Some(use_query_client());
+			Page(&route, &nav)
+		});
+		let client = client.lock().unwrap().clone().unwrap();
+		(ui, client)
+	}
+
+	/// What was there before is still kept, and it would come back with its buttons.
+	#[test]
+	fn a_request_that_is_gone_stays_gone_until_it_can_be_read() {
+		use VerificationRequestState as State;
+		const GONE: &str = "We couldn't find this request";
+		let _browser = handoff::on(Device::Browser);
+		let gone = || Err(FnError::Server("notFound".into()));
+		for first in [Ok(view(State::Open)), gone()] {
+			server_answers::<GetVerificationRequest>(first);
+			let (mut ui, client) = open();
+			// Somebody comes back to the window.
+			let mut reads = |answer, asked| {
+				for _ in 0..asked {
+					server_answers::<GetVerificationRequest>(Clone::clone(&answer));
+				}
+				let before = ui.tree();
+				drop(client.invalidate_scope(&requests()));
+				ui.pump();
+				assert_eq!(ui.tree(), before);
+				for _ in 0..8 {
+					crate::test_runtime::advance(Duration::from_secs(1));
+				}
+				ui.pump();
+				ui.tree()
+			};
+			assert!(reads(gone(), 1).contains(GONE));
+			// A lost connection is asked three times more.
+			let offline = reads(Err(FnError::Network("offline".into())), 4);
+			assert!(offline.contains(GONE), "{offline}");
+			assert!(!offline.contains("Decline"));
+			assert!(reads(Ok(view(State::Accepted)), 1).contains("Your proof for Hiker"));
+		}
+	}
+
 	/// The phone takes the button away that somebody is on, and a browser would put the
 	/// focus back at the top of the page.
 	#[test]
@@ -1671,19 +1792,7 @@ mod tests {
 			(Some("Decline"), true),
 			(Some("Back to Verily"), false),
 		] {
-			crate::test_runtime::install();
-			crate::test_runtime::set_clock(1_000);
-			let route = VerifyRequest {
-				request: "request-7".into(),
-			};
-			let nav = Navigation::new(route.clone());
-			let client = Arc::new(Mutex::new(None));
-			let known = client.clone();
-			let mut ui = tester(move || {
-				*known.lock().unwrap() = Some(use_query_client());
-				Page(&route, &nav)
-			});
-			let client = client.lock().unwrap().clone().unwrap();
+			let (mut ui, client) = open();
 			let becomes = |ui: &mut leptoskit_testing::WidgetTester, state| {
 				client.set_query_data(&requests(), "request-7".to_owned(), view(state));
 				ui.pump();
