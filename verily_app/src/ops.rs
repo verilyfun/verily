@@ -62,6 +62,7 @@ use crate::model::VerilyAppConfirmation;
 use crate::model::VerilyAppCreated;
 use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKeyRotated;
+use crate::model::VerilyAppProofRequest;
 use crate::model::VerilyAppRow;
 use crate::model::VerilyAppSecretRotated;
 use crate::model::WalletChallenge;
@@ -891,6 +892,16 @@ pub async fn list_app_confirmations(
 	app_id: String,
 ) -> leptoskit::rpc::Result<Vec<VerilyAppConfirmation>> {
 	verily_backend::serve::list_app_confirmations(cx, app_id).await
+}
+
+/// Lists the newest proofs that a partner app asked for, each with what its receipt
+/// says now.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn list_app_proof_requests(
+	cx: &leptoskit::rpc::QueryCx,
+	app_id: String,
+) -> leptoskit::rpc::Result<Vec<VerilyAppProofRequest>> {
+	verily_backend::serve::list_app_proof_requests(cx, app_id).await
 }
 
 /// Previews an account link without creating a code or a connection.

@@ -577,7 +577,8 @@ somebody else answered.
   `request_id` or `status` parameter.
 
 The App's page in Verily has this request ready to copy, under **Ask for a
-proof**.
+proof**. Below that, **Requests for a proof** lists the newest 50, with what the
+receipt of each says now.
 
 ### Consent
 

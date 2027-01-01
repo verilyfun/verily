@@ -57,6 +57,7 @@ use verily_app::ops::DescribeAppLink;
 use verily_app::ops::GetAction;
 use verily_app::ops::ListAppConfirmations;
 use verily_app::ops::ListAppDeliveries;
+use verily_app::ops::ListAppProofRequests;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::ListReviewQueue;
@@ -3974,7 +3975,7 @@ async fn fill_history(world: &World, app: &str, action: &str, member: Id<leptosk
 }
 
 /// The next event is answered without reading the ones before it. A lookup finds
-/// one row at most and the owner's list fifty, so what `PostgreSQL` counts as
+/// one row at most and each of the owner's lists fifty, so what `PostgreSQL` counts as
 /// read must stay far below what is stored. That needs no clock and no plan.
 #[tokio::test]
 #[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_partner_lookups_test with PostGIS"]
@@ -4016,6 +4017,11 @@ async fn postgres_answers_an_app_without_reading_its_history() {
 	};
 	let calls = world.call(&owner.identity, list).await.unwrap();
 	assert_eq!(calls.len(), 50);
+	let list = ListAppProofRequests {
+		app_id: app.app.id.clone(),
+	};
+	let requests = world.call(&owner.identity, list).await.unwrap();
+	assert_eq!(requests.len(), 50);
 
 	// A connection has reported all that it read once it has ended.
 	let after = Db::connect(&url).await.unwrap();

@@ -5,6 +5,8 @@
 //! capture, upload, provenance and verification run exactly as they do for
 //! every other action. It is in no feed and pays no reward.
 
+use std::collections::HashMap;
+
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
@@ -28,6 +30,7 @@ use verily_api::VerificationRequestCapture;
 use verily_api::VerificationRequestKind;
 use verily_api::VerificationRequestState;
 use verily_api::VerificationRequestView;
+use verily_api::VerilyAppProofRequest;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_shared::ActionRecurrence;
@@ -40,10 +43,12 @@ use verily_verification::asn1::hex_lower;
 
 use super::Backend;
 use super::apps::ACCOUNT_CHECK;
+use super::apps::LISTED;
 use super::apps::check_accounts;
 use super::apps::in_use;
 use super::apps::keys_work;
 use super::apps::random_token;
+use super::apps::readable_app;
 use super::apps::registered_return;
 use super::apps::return_registered;
 use super::apps::unsafe_display_char;
@@ -55,6 +60,7 @@ use super::attempts::status_of;
 use super::backend;
 use super::db;
 use super::me;
+use super::moderation::held_attempts;
 use super::moderation::is_attempt_held;
 use super::parse_id;
 use super::receipts;
@@ -266,6 +272,58 @@ pub async fn finish_verification_request(
 		view: view(tx, &request, &app, caller).await?,
 		redirect_to: Some(return_link(&request, "code", &code)),
 	})
+}
+
+/// Lists the newest proofs that an App asked for, each with what its receipt says
+/// now, also once the App is revoked. Like a receipt that isn't ready, it doesn't
+/// tell whether somebody has accepted a request.
+pub async fn list_app_proof_requests(
+	cx: &rpc::QueryCx,
+	app_id: String,
+) -> rpc::Result<Vec<VerilyAppProofRequest>> {
+	let app = readable_app(cx, &app_id).await?;
+	let requests = VerificationRequestRow::query()
+		.filter(|row| row.app_id.eq(app.id))
+		.order_by(|row| row.created_at.desc())
+		.order_by(|row| row.id.desc())
+		.limit(LISTED.into())
+		.all(cx.db())
+		.await
+		.map_err(db)?;
+	// Only the person who answered may read their attempt. All that leaves here is
+	// the status of the receipt.
+	let system = cx
+		.db()
+		.connection()
+		.system("tell an App's owner what its receipts say");
+	let attempts = Attempt::query()
+		.filter(|row| {
+			row.id
+				.in_list(requests.iter().filter_map(|request| request.attempt_id))
+		})
+		.all(&system)
+		.await
+		.map_err(db)?;
+	let held = held_attempts(&system, &attempts).await?;
+	let attempts: HashMap<_, _> = attempts
+		.into_iter()
+		.map(|attempt| (attempt.id, attempt))
+		.collect();
+	Ok(requests
+		.into_iter()
+		.map(|request| {
+			let attempt = request.attempt_id.and_then(|id| attempts.get(&id));
+			let held = attempt.is_some_and(|attempt| held.contains(&attempt.id));
+			let waiting = receipts::is_waiting(&request, attempt, held);
+			VerilyAppProofRequest {
+				id: request.id.to_string(),
+				kind: kind_of(&request),
+				status: (!waiting).then(|| receipts::status(&request, attempt).to_owned()),
+				instructions: request.instructions,
+				created_at_unix: request.created_at.timestamp(),
+			}
+		})
+		.collect())
 }
 
 /// How a receipt code is stored: only its hash.

@@ -48,10 +48,12 @@ use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
 use crate::model::ConfirmationMode;
 use crate::model::SigningSecretState;
+use crate::model::VerificationRequestKind;
 use crate::model::VerilyAppAction;
 use crate::model::VerilyAppConfirmation;
 use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKey;
+use crate::model::VerilyAppProofRequest;
 use crate::model::VerilyAppRow;
 use crate::ops::AddAppRedirectUri;
 use crate::ops::AppProofStatus;
@@ -60,6 +62,7 @@ use crate::ops::ListActionMap;
 use crate::ops::ListAppActions;
 use crate::ops::ListAppConfirmations;
 use crate::ops::ListAppDeliveries;
+use crate::ops::ListAppProofRequests;
 use crate::ops::ListAvailableActions;
 use crate::ops::ListMyActions;
 use crate::ops::ListMyApps;
@@ -375,6 +378,7 @@ where
 		// A test already says its result beside its button.
 		.child(confirmations(app.id.clone()))
 		.children(app.active.then(|| proof_example(app)).flatten())
+		.child(proof_requests(app.id.clone()))
 		.child(deliveries(app))
 }
 
@@ -1270,6 +1274,21 @@ EOF"#
 	)
 }
 
+fn proof_requests(app_id: String) -> Element {
+	let l10n = use_l10n();
+	// The owner answers one on a phone and comes back here to see what became of it.
+	let rows = use_fresh_query(ListAppProofRequests { app_id });
+	Log {
+		heading: l10n.apps_requests_heading(),
+		about: &[l10n.apps_requests_body()],
+		loading: l10n.apps_requests_loading(),
+		failed: l10n.apps_requests_failed(),
+		empty: l10n.apps_requests_empty().to_owned(),
+		seed: 803,
+	}
+	.show(rows, |row| row.id.clone(), ProofRequestCard)
+}
+
 fn deliveries(app: &VerilyAppRow) -> Element {
 	let l10n = use_l10n();
 	// What they send makes Verily call their server, too.
@@ -1650,6 +1669,42 @@ fn ConfirmationCard(row: VerilyAppConfirmation) -> Element {
 		.children(action.map(|title| chrome::Muted(l10n.apps_confirmation_action(title))))
 		.child(chrome::Muted(l10n.apps_confirmation_event(&row.event_id)))
 		.children(code.map(|code| chrome::Muted(l10n.apps_confirmation_code(code))))
+}
+
+/// What the receipt of a request says now, in plain words.
+fn receipt_status(status: Option<&str>, l10n: L10n) -> &'static str {
+	match status {
+		None => l10n.apps_request_waiting(),
+		Some("pendingReview") => l10n.apps_request_checking(),
+		Some("verified") => l10n.apps_request_passed(),
+		Some("rejected") => l10n.apps_request_failed(),
+		Some("declined") => l10n.apps_request_declined(),
+		Some("expired") => l10n.apps_request_expired(),
+		Some(_) => l10n.apps_request_unknown(),
+	}
+}
+
+#[component]
+fn ProofRequestCard(row: VerilyAppProofRequest) -> Element {
+	let l10n = use_l10n();
+	let seed = chrome::seed_for(&row.id);
+	let kind = match row.kind {
+		VerificationRequestKind::Video => l10n.review_kind_video(),
+		VerificationRequestKind::Photo => l10n.review_kind_photo(),
+		VerificationRequestKind::Audio => l10n.review_kind_audio(),
+		VerificationRequestKind::Location => l10n.review_kind_location(),
+	};
+	let asked = row.instructions.as_deref().map_or_else(
+		|| kind.to_owned(),
+		|words| l10n.apps_request_asked(kind, words),
+	);
+	View()
+		.class("flex flex-col gap-2")
+		.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
+		.child(chrome::Label(receipt_status(row.status.as_deref(), l10n)))
+		.children(moment(row.created_at_unix, l10n).map(chrome::Muted))
+		.child(chrome::Body(asked))
+		.child(chrome::Muted(l10n.apps_request_id(&row.id)))
 }
 
 #[component]
@@ -4239,6 +4294,7 @@ mod tests {
 		let lists = [
 			know(&page.client, ListAppActions { app_id: app_id() }),
 			know(&page.client, ListAppConfirmations { app_id: app_id() }),
+			know(&page.client, ListAppProofRequests { app_id: app_id() }),
 			know(&page.client, ListAppDeliveries { app_id: app_id() }),
 		];
 		page.go(Route::AppDetail(AppDetail {
@@ -4254,7 +4310,7 @@ mod tests {
 			let asked = lists
 				.each_ref()
 				.map(|asked| asked.swap(0, Ordering::SeqCst));
-			assert_eq!(asked, [1, 1, 1], "{visit}");
+			assert_eq!(asked, [1; 4], "{visit}");
 			page.leave();
 			page.enter();
 		}
@@ -4275,6 +4331,8 @@ mod tests {
 		assert_asks_once(route(), list_apps, actions, Vec::new());
 		let confirmations = ListAppConfirmations { app_id: app_id() };
 		assert_asks_once(route(), list_apps, confirmations, Vec::new());
+		let requests = ListAppProofRequests { app_id: app_id() };
+		assert_asks_once(route(), list_apps, requests, Vec::new());
 		let deliveries = ListAppDeliveries { app_id: app_id() };
 		assert_asks_once(route(), list_apps, deliveries, Vec::new());
 	}
@@ -4616,6 +4674,148 @@ mod tests {
 		page.ui.pump();
 		assert_eq!(page.shows(FAILED), 0);
 		assert_eq!(page.shows("Event ID: evt:1"), 1);
+	}
+
+	fn asked(id: &str, status: Option<&str>) -> VerilyAppProofRequest {
+		VerilyAppProofRequest {
+			id: id.into(),
+			kind: VerificationRequestKind::Photo,
+			instructions: Some("Show a pen and a piece of paper.".into()),
+			status: status.map(str::to_owned),
+			created_at_unix: 1_767_430_800,
+		}
+	}
+
+	/// Every line of a request's card, from the top down.
+	fn request_lines(row: VerilyAppProofRequest) -> Vec<String> {
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		lines(&tester(move || ProofRequestCard(row.clone())))
+	}
+
+	#[test]
+	fn a_request_for_a_proof_says_what_its_receipt_says() {
+		for (status, says) in [
+			(None, "No result yet"),
+			(Some("pendingReview"), "Being checked"),
+			(Some("verified"), "Passed"),
+			(Some("rejected"), "Didn't pass"),
+			(Some("declined"), "Declined"),
+			(Some("expired"), "Ran out of time"),
+			(Some("a-newer-status"), "No result to show"),
+		] {
+			assert_eq!(
+				request_lines(asked("01a0b2c4", status)),
+				[
+					says,
+					"3 January, 09:00 UTC",
+					"Photo proof: “Show a pen and a piece of paper.”",
+					"Request ID: 01a0b2c4",
+				]
+			);
+		}
+	}
+
+	#[test]
+	fn a_request_without_instructions_says_only_which_proof_it_asks_for() {
+		for (kind, says) in [
+			(VerificationRequestKind::Video, "Video proof"),
+			(VerificationRequestKind::Photo, "Photo proof"),
+			(VerificationRequestKind::Audio, "Audio proof"),
+			(VerificationRequestKind::Location, "Location proof"),
+		] {
+			let row = VerilyAppProofRequest {
+				kind,
+				instructions: None,
+				..asked("01a0b2c4", None)
+			};
+			assert_eq!(request_lines(row)[2], says);
+		}
+	}
+
+	const REQUESTS: &str = "Requests for a proof";
+	const NO_REQUESTS: &str =
+		"No requests yet. They show up here once Verily has answered them with HTTP 201.";
+
+	fn list_requests(client: &QueryClient, rows: Vec<VerilyAppProofRequest>) {
+		let app_id = "first".into();
+		client.set_query_data(
+			&query_scope::<ListAppProofRequests>(),
+			ListAppProofRequests { app_id }.into(),
+			rows,
+		);
+	}
+
+	#[test]
+	fn the_page_lists_requests_below_the_example_even_of_a_revoked_app() {
+		const ABOUT: &str = "The newest 50, and what your server gets for each. Verily doesn't say here who answered.";
+		for active in [true, false] {
+			serve_from("https://verily.example");
+			let mut page = page(None, true, active);
+			assert_eq!((page.shows(REQUESTS), page.shows(ABOUT)), (1, 1));
+			list_requests(&page.client, Vec::new());
+			page.ui.pump();
+			assert_eq!(page.shows(NO_REQUESTS), 1);
+
+			let rows = vec![asked("second", None), asked("first", Some("verified"))];
+			list_requests(&page.client, rows);
+			page.ui.pump();
+			assert_eq!(page.shows(NO_REQUESTS), 0);
+			let lines = lines(&page.ui);
+			let at = |text: &&str| lines.iter().position(|line| line == text).unwrap();
+			let order = [
+				"Confirmations",
+				REQUESTS,
+				"Request ID: second",
+				"Request ID: first",
+				"Webhook calls",
+			];
+			assert!(order.iter().map(at).is_sorted(), "{lines:?}");
+			assert_eq!(page.shows(PROOF), usize::from(active));
+			if active {
+				assert!(
+					["Confirmations", PROOF, REQUESTS]
+						.iter()
+						.map(at)
+						.is_sorted()
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn requests_that_do_not_load_can_be_asked_for_again() {
+		const LOADING: &str = "Loading requests…";
+		const FAILED: &str = "We couldn't load requests";
+		const RETRY: &str = "Try again";
+		let mut page = page(None, true, true);
+		assert_eq!((page.shows(LOADING), page.shows(FAILED)), (1, 0));
+		// A unit test has no server, so what isn't known fails.
+		wait(&mut page.ui, 60);
+		list_apps(&page.client);
+		list_actions(&page.client, Vec::new());
+		list_confirmations(&page.client, Vec::new());
+		let calls = ListAppDeliveries {
+			app_id: "first".into(),
+		};
+		let scope = query_scope::<ListAppDeliveries>();
+		page.client.set_query_data(&scope, calls.into(), Vec::new());
+		page.ui.pump();
+		// Only this section says so, and the rest of the page stays.
+		assert_eq!((page.shows(LOADING), page.shows(FAILED)), (0, 1));
+		assert_eq!((page.shows(RETRY), page.shows(NO_REQUESTS)), (1, 0));
+		assert_eq!(page.shows(NO_CONFIRMATIONS), 1);
+
+		let asked_for = |page: &Visit| {
+			let lists = QueryFilter::scope(&query_scope::<ListAppProofRequests>());
+			page.client.fetching_count_matching(lists)
+		};
+		assert_eq!(asked_for(&page), 0);
+		page.press(RETRY, 0);
+		assert_eq!(asked_for(&page), 1);
+		list_requests(&page.client, vec![asked("first", None)]);
+		page.ui.pump();
+		assert_eq!(page.shows(FAILED), 0);
+		assert_eq!(page.shows("Request ID: first"), 1);
 	}
 
 	const ACTIONS: &str = "Actions this App confirms";

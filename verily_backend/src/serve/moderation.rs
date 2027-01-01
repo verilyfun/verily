@@ -1011,6 +1011,27 @@ pub(crate) async fn is_attempt_held(
 	Ok(false)
 }
 
+/// The ones among `attempts` that [`is_attempt_held`] is true for, with a fixed
+/// number of reads.
+pub(super) async fn held_attempts(
+	connection: &impl Read,
+	attempts: &[Attempt],
+) -> rpc::Result<HashSet<Id<Attempt>>> {
+	let mut held = HashSet::new();
+	for (kind, id) in HOLDABLE {
+		let targets = held_targets(connection, kind, attempts.iter().map(id))
+			.await
+			.map_err(db)?;
+		held.extend(
+			attempts
+				.iter()
+				.filter(|attempt| targets.contains(&id(attempt)))
+				.map(|attempt| attempt.id),
+		);
+	}
+	Ok(held)
+}
+
 /// What staff decided about a payout's winner, their attempt and its proof.
 pub(crate) struct StaffDecisions;
 

@@ -2207,6 +2207,75 @@
   "@appsAskReference": {
     "description": "Link outside Verily to the part of the reference about asking somebody for a proof."
   },
+  "appsRequestsHeading": "Requests for a proof",
+  "@appsRequestsHeading": {
+    "description": "Heading of the list of the proofs that an App asked somebody for. It stands right below the example request under appsAskHeading."
+  },
+  "appsRequestsBody": "The newest 50, and what your server gets for each. Verily doesn't say here who answered.",
+  "@appsRequestsBody": {
+    "description": "Explains the list of an App's requests for a proof. The server lists at most 50, each with the status of its receipt."
+  },
+  "appsRequestsLoading": "Loading requests…",
+  "@appsRequestsLoading": {
+    "description": "Shown while an App's requests for a proof load."
+  },
+  "appsRequestsFailed": "We couldn't load requests",
+  "@appsRequestsFailed": {
+    "description": "Shown when an App's requests for a proof fail to load."
+  },
+  "appsRequestsEmpty": "No requests yet. They show up here once Verily has answered them with HTTP 201.",
+  "@appsRequestsEmpty": {
+    "description": "Shown when an App has asked nobody for a proof. A request that Verily refused gets another answer than HTTP 201 and is never listed."
+  },
+  "appsRequestWaiting": "No result yet",
+  "@appsRequestWaiting": {
+    "description": "A request for a proof whose receipt isn't ready. It never says whether somebody has accepted it, or whether Verily holds the result for safety."
+  },
+  "appsRequestChecking": "Being checked",
+  "@appsRequestChecking": {
+    "description": "The receipt of a request for a proof says that Verily is still checking the proof (pendingReview)."
+  },
+  "appsRequestPassed": "Passed",
+  "@appsRequestPassed": {
+    "description": "The receipt of a request for a proof says that Verily accepted the proof (verified)."
+  },
+  "appsRequestFailed": "Didn't pass",
+  "@appsRequestFailed": {
+    "description": "The receipt of a request for a proof says that Verily rejected the proof (rejected). The list never says why."
+  },
+  "appsRequestDeclined": "Declined",
+  "@appsRequestDeclined": {
+    "description": "The receipt of a request for a proof says that the person said no (declined)."
+  },
+  "appsRequestExpired": "Ran out of time",
+  "@appsRequestExpired": {
+    "description": "The receipt of a request for a proof says that no proof came in time (expired)."
+  },
+  "appsRequestUnknown": "No result to show",
+  "@appsRequestUnknown": {
+    "description": "The receipt of a request for a proof has a status that this version of the app doesn't know."
+  },
+  "appsRequestAsked": "{proof}: “{instructions}”",
+  "@appsRequestAsked": {
+    "description": "What an App asked for. proof is the kind, such as reviewKindPhoto, and instructions are the App's own words, quoted so they never read as Verily's. A request without instructions shows only the kind.",
+    "placeholders": {
+      "proof": {
+        "type": "String"
+      },
+      "instructions": {
+        "type": "String"
+      }
+    }
+  },
+  "appsRequestId": "Request ID: {requestId}",
+  "@appsRequestId": {
+    "description": "The request's id, as the App got it, for finding it in the App's own records.",
+    "placeholders": {
+      "requestId": {
+        "type": "String"
+      }
+    }
+  },
   "appsConfirmationsHeading": "Confirmations",
   "@appsConfirmationsHeading": {
     "description": "Heading of an App's confirmation log."

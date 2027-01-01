@@ -548,15 +548,13 @@ async fn collect(
 		}
 		None => None,
 	};
-	let waiting = match (request.status.as_str(), &attempt) {
-		("open", _) | ("accepted", None) => true,
-		// While staff hold the proof, neither a receipt nor the recording
-		// leaves Verily, whatever was decided before.
-		("accepted" | "completed", Some(attempt)) => {
-			attempt.status == "collecting_evidence" || is_attempt_held(&tx, attempt).await?
-		}
-		_ => false,
-	};
+	let waits = |held| receipts::is_waiting(&request, attempt.as_ref(), held);
+	let waiting = waits(false)
+		|| match &attempt {
+			// Only read when it decides.
+			Some(attempt) if waits(true) => is_attempt_held(&tx, attempt).await?,
+			_ => false,
+		};
 	if waiting {
 		// The code was not saved as used, so it still works once there is a
 		// result.

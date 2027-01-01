@@ -1859,6 +1859,62 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Register an app`
 	fn apps_register_heading(&self) -> &'static str;
+	/// What an App asked for. proof is the kind, such as reviewKindPhoto, and instructions are the App's own words, quoted so they never read as Verily's. A request without instructions shows only the kind.
+	///
+	/// `{proof}: “{instructions}”`
+	fn apps_request_asked(&self, proof: &str, instructions: &str) -> String;
+	/// The receipt of a request for a proof says that Verily is still checking the proof (pendingReview).
+	///
+	/// `Being checked`
+	fn apps_request_checking(&self) -> &'static str;
+	/// The receipt of a request for a proof says that the person said no (declined).
+	///
+	/// `Declined`
+	fn apps_request_declined(&self) -> &'static str;
+	/// The receipt of a request for a proof says that no proof came in time (expired).
+	///
+	/// `Ran out of time`
+	fn apps_request_expired(&self) -> &'static str;
+	/// The receipt of a request for a proof says that Verily rejected the proof (rejected). The list never says why.
+	///
+	/// `Didn't pass`
+	fn apps_request_failed(&self) -> &'static str;
+	/// The request's id, as the App got it, for finding it in the App's own records.
+	///
+	/// `Request ID: {requestId}`
+	fn apps_request_id(&self, request_id: &str) -> String;
+	/// The receipt of a request for a proof says that Verily accepted the proof (verified).
+	///
+	/// `Passed`
+	fn apps_request_passed(&self) -> &'static str;
+	/// The receipt of a request for a proof has a status that this version of the app doesn't know.
+	///
+	/// `No result to show`
+	fn apps_request_unknown(&self) -> &'static str;
+	/// A request for a proof whose receipt isn't ready. It never says whether somebody has accepted it, or whether Verily holds the result for safety.
+	///
+	/// `No result yet`
+	fn apps_request_waiting(&self) -> &'static str;
+	/// Explains the list of an App's requests for a proof. The server lists at most 50, each with the status of its receipt.
+	///
+	/// `The newest 50, and what your server gets for each. Verily doesn't say here who answered.`
+	fn apps_requests_body(&self) -> &'static str;
+	/// Shown when an App has asked nobody for a proof. A request that Verily refused gets another answer than HTTP 201 and is never listed.
+	///
+	/// `No requests yet. They show up here once Verily has answered them with HTTP 201.`
+	fn apps_requests_empty(&self) -> &'static str;
+	/// Shown when an App's requests for a proof fail to load.
+	///
+	/// `We couldn't load requests`
+	fn apps_requests_failed(&self) -> &'static str;
+	/// Heading of the list of the proofs that an App asked somebody for. It stands right below the example request under appsAskHeading.
+	///
+	/// `Requests for a proof`
+	fn apps_requests_heading(&self) -> &'static str;
+	/// Shown while an App's requests for a proof load.
+	///
+	/// `Loading requests…`
+	fn apps_requests_loading(&self) -> &'static str;
 	/// Button that revokes an App.
 	///
 	/// `Revoke this App`
@@ -8672,6 +8728,48 @@ impl Messages for En {
 	}
 	fn apps_register_heading(&self) -> &'static str {
 		"Register an app"
+	}
+	fn apps_request_asked(&self, proof: &str, instructions: &str) -> String {
+		format!("{proof}: “{instructions}”")
+	}
+	fn apps_request_checking(&self) -> &'static str {
+		"Being checked"
+	}
+	fn apps_request_declined(&self) -> &'static str {
+		"Declined"
+	}
+	fn apps_request_expired(&self) -> &'static str {
+		"Ran out of time"
+	}
+	fn apps_request_failed(&self) -> &'static str {
+		"Didn't pass"
+	}
+	fn apps_request_id(&self, request_id: &str) -> String {
+		format!("Request ID: {request_id}")
+	}
+	fn apps_request_passed(&self) -> &'static str {
+		"Passed"
+	}
+	fn apps_request_unknown(&self) -> &'static str {
+		"No result to show"
+	}
+	fn apps_request_waiting(&self) -> &'static str {
+		"No result yet"
+	}
+	fn apps_requests_body(&self) -> &'static str {
+		"The newest 50, and what your server gets for each. Verily doesn't say here who answered."
+	}
+	fn apps_requests_empty(&self) -> &'static str {
+		"No requests yet. They show up here once Verily has answered them with HTTP 201."
+	}
+	fn apps_requests_failed(&self) -> &'static str {
+		"We couldn't load requests"
+	}
+	fn apps_requests_heading(&self) -> &'static str {
+		"Requests for a proof"
+	}
+	fn apps_requests_loading(&self) -> &'static str {
+		"Loading requests…"
 	}
 	fn apps_revoke_app(&self) -> &'static str {
 		"Revoke this App"
