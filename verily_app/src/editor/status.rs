@@ -772,11 +772,16 @@ pub(super) mod tests {
 
 		/// Presses `name` twice before the page redraws.
 		pub fn press_twice(&mut self, name: &str) {
-			let frame = self.ui.find(&button(name)).unwrap().frame;
-			let surface = self.ui.surface();
-			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
-			let target = surface.hit_test(x, y).unwrap();
-			for _ in 0..2 {
+			self.press_at_once(&[name, name]);
+		}
+
+		/// Presses all `names` before the page redraws.
+		pub fn press_at_once(&mut self, names: &[&str]) {
+			for name in names {
+				let frame = self.ui.find(&button(name)).unwrap().frame;
+				let surface = self.ui.surface();
+				let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+				let target = surface.hit_test(x, y).unwrap();
 				surface.dispatch_event(target, &NativeEvent::Press);
 			}
 			self.ui.pump();

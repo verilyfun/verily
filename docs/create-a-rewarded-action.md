@@ -273,7 +273,8 @@ the date under **Closes** can't have passed.
 
 If you already said under **When** how many completions there can be, **Number of
 payouts** starts with the same number, so there's one for each. You can change
-it.
+it. If you said more than 2,048, which is the most that one reward can pay, it
+starts at 10.
 
 **The total is the amount for one completion times the number of payouts.** You
 lock all of it before the action goes live. Participants can then see that the

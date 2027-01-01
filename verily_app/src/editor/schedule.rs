@@ -114,7 +114,12 @@ impl Schedule {
 		self.copy(&amount, &schedule);
 		self.opens.load(schedule.opens_at.as_deref());
 		self.closes.load(schedule.closes_at.as_deref());
-		if !amount.is_empty() {
+		if amount.is_empty() {
+			// The next amount is for a new reward.
+			self.had_amount.set(false);
+			self.payouts.set(schedule.max_payouts.to_string());
+			self.wins.set(schedule.max_wins_per_account.to_string());
+		} else {
 			self.expiry.load(schedule.expires_at.as_deref());
 			if self.ends().is_ok_and(|end| end == self.closing()) {
 				self.expiry.follow_close();
@@ -555,6 +560,7 @@ mod tests {
 	use crate::test_runtime::set_clock;
 
 	const COMPLETIONS: &str = "Most completions (optional)";
+	const WINS: &str = "Most payouts one person can earn";
 	const PAYOUTS: &str = "Number of payouts";
 	const AMOUNT: &str = "Per completion (USDC)";
 	const STOP: &str = "Stop the action then";
@@ -618,10 +624,11 @@ mod tests {
 	/// over the first.
 	#[test]
 	fn a_reward_starts_with_a_payout_for_everybody_who_can_do_it() {
-		let payouts = |screen: &Screen| {
-			let field = screen.ui.find(&input(PAYOUTS)).unwrap();
+		let said = |screen: &Screen, name| {
+			let field = screen.ui.find(&input(name)).unwrap();
 			field.props.value.clone().unwrap_or_default()
 		};
+		let payouts = |screen: &Screen| said(screen, PAYOUTS);
 		for (most, starts) in [
 			("25", "25"),
 			(" 2048 ", "2048"),
@@ -653,6 +660,26 @@ mod tests {
 			enter(&mut screen, AMOUNT, amount);
 		}
 		assert_eq!(payouts(&screen), "20");
+		// Without that one, as when it was taken away elsewhere, the next is new.
+		for (most, starts) in [("25", "25"), ("", "10")] {
+			let mut draft = paying(None, SOON);
+			draft.schedule.as_mut().unwrap().max_wins_per_account = 15;
+			let mut screen = Screen::editing(draft);
+			assert_eq!(
+				[PAYOUTS, WINS].map(|name| said(&screen, name)),
+				["20", "15"]
+			);
+			screen.later(DraftInput {
+				revision: Some(2),
+				..ready()
+			});
+			enter(&mut screen, COMPLETIONS, most);
+			enter(&mut screen, AMOUNT, "3");
+			assert_eq!(
+				[PAYOUTS, WINS].map(|name| said(&screen, name)),
+				[starts, "1"]
+			);
+		}
 	}
 
 	#[test]

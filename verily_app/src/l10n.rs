@@ -3701,7 +3701,7 @@ pub trait Messages: Send + Sync {
 	fn editor_quick_check_pick_sound(&self) -> &'static str;
 	/// Helper under the verification prompt when a quick check is set.
 	///
-	/// `Optional with a quick check. Add details if the proof needs to show more than the selected match.`
+	/// `Optional with a quick check. Say what else the proof must show. People don't see this, so tell them in “What people do for it” too.`
 	fn editor_quick_check_prompt_help(&self) -> &'static str;
 	/// Button that removes the quick check from a proof.
 	///
@@ -10114,7 +10114,7 @@ impl Messages for En {
 		"Pick a sound"
 	}
 	fn editor_quick_check_prompt_help(&self) -> &'static str {
-		"Optional with a quick check. Add details if the proof needs to show more than the selected match."
+		"Optional with a quick check. Say what else the proof must show. People don't see this, so tell them in “What people do for it” too."
 	}
 	fn editor_quick_check_remove(&self) -> &'static str {
 		"Remove quick check"

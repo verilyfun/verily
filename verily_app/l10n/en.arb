@@ -7517,7 +7517,7 @@
   "@editorQuickCheckNote": {
     "description": "Note in the quick-check settings: the check runs on the server, after capture."
   },
-  "editorQuickCheckPromptHelp": "Optional with a quick check. Add details if the proof needs to show more than the selected match.",
+  "editorQuickCheckPromptHelp": "Optional with a quick check. Say what else the proof must show. People don't see this, so tell them in “What people do for it” too.",
   "@editorQuickCheckPromptHelp": {
     "description": "Helper under the verification prompt when a quick check is set."
   },
