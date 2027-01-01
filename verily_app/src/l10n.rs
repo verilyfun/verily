@@ -3611,7 +3611,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What to call it`
 	fn editor_proof_title_label(&self) -> &'static str;
-	/// Button that publishes the action.
+	/// Button that publishes the action, once its creator has answered a question. On a draft it saves first when something isn't saved yet.
 	///
 	/// `Publish`
 	fn editor_publish(&self) -> &'static str;
@@ -3975,10 +3975,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Save your changes before funding the reward.`
 	fn editor_save_before_funding(&self) -> &'static str;
-	/// Shown when someone presses Publish with unsaved edits. Only the saved draft can go live.
-	///
-	/// `Save your changes before you publish.`
-	fn editor_save_before_publishing(&self) -> &'static str;
 	/// Shown after saving a draft.
 	///
 	/// `Draft saved.`
@@ -10323,9 +10319,6 @@ impl Messages for En {
 	}
 	fn editor_save_before_funding(&self) -> &'static str {
 		"Save your changes before funding the reward."
-	}
-	fn editor_save_before_publishing(&self) -> &'static str {
-		"Save your changes before you publish."
 	}
 	fn editor_saved(&self) -> &'static str {
 		"Draft saved."

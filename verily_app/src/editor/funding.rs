@@ -634,8 +634,8 @@ pub(super) mod tests {
 	use super::*;
 	use crate::editor::qr_drawing;
 	use crate::editor::status::tests::{
-		CHANGED, NEWER, PUBLISH, SAVE, Screen, action, asked_again, assert_held, fund, rewarded,
-		sent as last_sent, server_answers, server_says, times_sent,
+		CHANGED, NEWER, PUBLISH, SAVE, Screen, action, asked_again, assert_held, fund, payable,
+		rewarded, sent as last_sent, server_answers, server_says, times_sent,
 	};
 	use crate::handoff::{Device, Phone, on, on_phone};
 	use crate::model::DraftInput;
@@ -1754,6 +1754,33 @@ pub(super) mod tests {
 		}
 	}
 
+	/// A browser draws the form again as soon as it says something, and ends what the
+	/// drawing before that read the draft with.
+	#[test]
+	fn a_browser_asks_whether_a_reward_was_funded_elsewhere_when_publish_is_pressed() {
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		let server = QueryScope::new(move |_: Args<GetDraft>| {
+			count.fetch_add(1, Ordering::SeqCst);
+			std::future::ready(Ok::<_, FnError>(rewarded(DraftFunding::Locked)))
+		})
+		.with_name(query_scope::<GetDraft>().name());
+		let action = "river".into();
+		let page = EditAction { action }.into();
+		let (mut ui, _) = browser_of(page, &server, payable(), |_| {});
+		let shows = |ui: &WidgetTester, text| ui.find_all(&Finder::text(text)).len();
+		let l10n = L10n::new(&[]);
+		assert_eq!(asked.load(Ordering::SeqCst), 0);
+		advance(Duration::from_secs(1));
+		ui.tap(&button(PUBLISH)).unwrap();
+		assert_eq!(shows(&ui, l10n.editor_fund_first()), 1);
+		advance(Duration::from_secs(1));
+		ui.pump();
+		assert_eq!(asked.load(Ordering::SeqCst), 1);
+		assert_eq!(shows(&ui, l10n.editor_fund_first()), 0);
+		assert_eq!(shows(&ui, l10n.editor_reward_locked()), 1);
+	}
+
 	#[test]
 	fn a_browser_asks_once_for_the_apps_that_it_cannot_read() {
 		set_clock(1_800_000_000_000);
@@ -1898,6 +1925,29 @@ pub(super) mod tests {
 		assert_eq!(last_sent::<SaveAction>().draft.reward_amount, "");
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows("Publish now"), 1);
+	}
+
+	/// Publish saves it first, and that much works without rewards.
+	#[test]
+	fn a_changed_reward_that_nobody_can_fund_is_saved_before_publishing_says_so() {
+		let l10n = L10n::new(&[]);
+		let mut screen = Screen::editing(payable());
+		screen.settle();
+		learn(&mut screen, RewardSupport::Off);
+		let amount = field(l10n.editor_reward_amount_label());
+		screen.ui.enter_text(&amount, "3").unwrap();
+		screen.ui.pump();
+		assert_eq!(screen.shows(OFF_WITH_A_REWARD), 1);
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		}));
+		screen.press(PUBLISH);
+		screen.settle();
+		assert_eq!(last_sent::<SaveAction>().draft.reward_amount, "3");
+		assert_eq!(screen.shows(OFF_WITH_A_REWARD), 2);
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+		assert_eq!(screen.shows("Publish now"), 0);
 	}
 
 	#[test]
