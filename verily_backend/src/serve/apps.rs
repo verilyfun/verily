@@ -1208,6 +1208,8 @@ async fn app_dto(
 		.unwrap_or_default();
 	let uris = VerilyAppRedirectUriRow::query()
 		.filter(|u| u.app_id.eq(row.id))
+		.order_by(|u| u.created_at.asc())
+		.order_by(|u| u.id.asc())
 		.all(connection)
 		.await
 		.map_err(db)?

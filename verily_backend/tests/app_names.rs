@@ -22,6 +22,7 @@ use verily_app::ops::DescribeAppLink;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::UpdateApp;
 use verily_backend::schema::NewVerilyAppRow;
+use verily_backend::schema::VerilyAppRedirectUriRow;
 use verily_backend::schema::VerilyAppRow;
 
 async fn create(world: &World, owner: &Person, name: &str, slug: &str) -> rpc::Result<App> {
@@ -143,6 +144,17 @@ async fn an_app_only_gets_return_addresses_that_phones_open() {
 		add(uri).await.unwrap();
 	}
 	assert_eq!(apps(&world, &owner).await[0].redirect_uris, taken);
+	// The oldest comes first, whatever order the database finds them in.
+	let sys = world.db.system("make an address older in a test");
+	let older = leptoskit_db::now() - chrono::Duration::hours(1);
+	VerilyAppRedirectUriRow::update()
+		.filter(|row| row.uri.eq(taken[1].to_owned()))
+		.set(|row| row.created_at, older)
+		.run(&sys)
+		.await
+		.unwrap();
+	let [second, first] = taken;
+	assert_eq!(apps(&world, &owner).await[0].redirect_uris, [first, second]);
 }
 
 #[tokio::test]
