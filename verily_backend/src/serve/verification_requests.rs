@@ -61,6 +61,7 @@ use super::backend;
 use super::db;
 use super::me;
 use super::moderation::held_attempts;
+use super::moderation::held_targets;
 use super::moderation::is_attempt_held;
 use super::parse_id;
 use super::receipts;
@@ -296,6 +297,11 @@ pub async fn list_app_proof_requests(
 		.db()
 		.connection()
 		.system("tell an App's owner what its receipts say");
+	// An App that staff hold gets no receipts, so its owner learns no results here.
+	let app_held = !held_targets(&system, "app", [app.id.to_string()])
+		.await
+		.map_err(db)?
+		.is_empty();
 	let attempts = Attempt::query()
 		.filter(|row| {
 			row.id
@@ -314,7 +320,7 @@ pub async fn list_app_proof_requests(
 		.map(|request| {
 			let attempt = request.attempt_id.and_then(|id| attempts.get(&id));
 			let held = attempt.is_some_and(|attempt| held.contains(&attempt.id));
-			let waiting = receipts::is_waiting(&request, attempt, held);
+			let waiting = app_held || receipts::is_waiting(&request, attempt, held);
 			VerilyAppProofRequest {
 				id: request.id.to_string(),
 				kind: kind_of(&request),

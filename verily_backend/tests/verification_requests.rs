@@ -602,6 +602,7 @@ async fn an_app_loses_its_access_with_its_owner_or_when_staff_hold_it() {
 		let capture = scene.accept(&scene.ada, &id).await;
 		scene.film(&scene.ada, &capture, "image/jpeg").await;
 		let code = code(&scene.finish(&scene.ada, &id).await.unwrap());
+		scene.says(&id, Some("pendingReview")).await;
 		let waiting = scene.open(|_| {}).await;
 		match ending {
 			"closed" => {
@@ -639,6 +640,12 @@ async fn an_app_loses_its_access_with_its_owner_or_when_staff_hold_it() {
 		refused(create, StatusCode::UNAUTHORIZED, "invalid_credentials").await;
 		let receipt = scene.receipt(&id, &json!({ "code": code })).await;
 		refused(receipt, StatusCode::UNAUTHORIZED, "invalid_credentials").await;
+		// Nor does the owner read the result that the App can't get any more.
+		if ending == "held" {
+			assert_eq!(scene.status(&id).await, None);
+		} else {
+			assert!(scene.list(&scene.owner.identity).await.is_err(), "{ending}");
+		}
 		// Nobody can answer what the App already asked either.
 		assert!(scene.try_accept(&scene.ada, &waiting).await.is_err());
 		assert_eq!(scene.row(&waiting).await.status, "open");
