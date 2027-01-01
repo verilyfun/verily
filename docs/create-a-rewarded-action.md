@@ -299,9 +299,13 @@ Do these in order. Each step needs the one before it.
    form says how many things to fix and explains each one beside its field. Once
    it's saved, the draft is in **Create**, and **Post an action** starts another
    one.
-2. **Read the whole draft again.** Once it's funded, every field is fixed, not
-   only the reward. People are owed what the action said when you locked the
-   money, so to change anything after that you need a new action.
+2. **Read the whole draft again, then select Preview.** That opens the action's
+   page as people will see it once it's live, and saves first if you changed
+   anything. For now, only you can see it. The reward is there too, with a note
+   that it still needs funding. **Edit** leads back to the form. Once the draft
+   is funded, every field is fixed, not only the reward. People are owed what the
+   action said when you locked the money, so to change anything after that you
+   need a new action.
 3. **Select Fund reward** in the Android app and approve the transaction in
    your wallet. If you wrote the draft on a computer, scan the code under
    **Reward** with that phone. If its browser opens, select **Open the Verily
@@ -344,9 +348,9 @@ them too, the first one for as long as money can still be in escrow:
 **If the draft changed somewhere else**, the app tells you. That happens when
 you edit it on another device, or when your App or an agent changes it. If you
 had nothing unsaved, you see the newer version. If you did, the form keeps what
-you typed and shows **Load the newer version** in place of **Save draft** and
-**Publish**. Loading replaces what you typed, so copy anything you want to keep
-first.
+you typed and shows **Load the newer version** in place of **Save draft**,
+**Preview**, and **Publish**. Loading replaces what you typed, so copy anything
+you want to keep first.
 
 An action with a reward can't go live until its escrow is funded. The money
 goes into an escrow program, not to Verily. [Reward escrow](reward-escrow.md)

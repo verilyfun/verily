@@ -614,7 +614,7 @@ async fn confirm(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use std::cell::RefCell;
 	use std::collections::VecDeque;
 	use std::sync::Arc;
@@ -1659,7 +1659,7 @@ mod tests {
 
 	/// A `page` of the editor whose `draft` is read from `server` when it's
 	/// asked again. `before` is what happens until the page opens.
-	fn browser_of(
+	pub(in crate::editor) fn browser_of(
 		page: Route,
 		server: &QueryScope<Args<GetDraft>, DraftInput, FnError>,
 		draft: DraftInput,

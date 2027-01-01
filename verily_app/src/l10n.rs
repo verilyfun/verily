@@ -155,10 +155,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Copy link`
 	fn action_creator_copy_link(&self) -> &'static str;
-	/// Creator panel: draft status.
+	/// Creator panel on a draft, which the button editorPreview opens.
 	///
-	/// `It's a draft, so nobody can see it yet.`
+	/// `This is what people will see once it's live. For now, only you can see it.`
 	fn action_creator_draft(&self) -> &'static str;
+	/// Creator panel on a draft whose closing date has passed, so it can't go live as it is. The page gives that date further down.
+	///
+	/// `Only you can see this draft.`
+	fn action_creator_draft_closed(&self) -> &'static str;
 	/// Tells the creator beside Start that their action is hidden for safety, during a review or for good. safetyState on the same page says which.
 	///
 	/// `We've hidden this action for safety, so nobody can start it.`
@@ -3563,7 +3567,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `One careful check`
 	fn editor_policy_single(&self) -> &'static str;
-	/// Button that saves the draft and opens it as participants see it.
+	/// Button on a draft that opens its page as people will see it once it's live, in the form and under Create. In the form it saves the draft first when something isn't saved yet.
 	///
 	/// `Preview`
 	fn editor_preview(&self) -> &'static str;
@@ -4587,7 +4591,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{count, plural, =0{No verified completions yet} =1{1 verified completion} other{{count} verified completions}}`
 	fn hub_verified_count(&self, count: i64) -> String;
-	/// Button that opens the action's own page, where its creator also sees how it's going.
+	/// Button that opens a published action's own page, where its creator also sees how it's going. A draft has editorPreview instead.
 	///
 	/// `View action`
 	fn hub_view(&self) -> &'static str;
@@ -7241,7 +7245,10 @@ impl Messages for En {
 		"Copy link"
 	}
 	fn action_creator_draft(&self) -> &'static str {
-		"It's a draft, so nobody can see it yet."
+		"This is what people will see once it's live. For now, only you can see it."
+	}
+	fn action_creator_draft_closed(&self) -> &'static str {
+		"Only you can see this draft."
 	}
 	fn action_creator_held(&self) -> &'static str {
 		"We've hidden this action for safety, so nobody can start it."

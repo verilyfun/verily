@@ -149,9 +149,7 @@ pub(crate) fn blocked(item: &ActionDetail, now: Timestamp, l10n: &L10n) -> Optio
 		ActionAvailability::Completed => l10n.action_creator_completed(),
 		ActionAvailability::Held => l10n.action_creator_held(),
 		// Publishing it wouldn't open it any more.
-		ActionAvailability::Draft if passed(item.closes_at.as_deref(), now) => {
-			l10n.action_start_unavailable()
-		}
+		ActionAvailability::Draft if has_closed(item, now) => l10n.action_start_unavailable(),
 		ActionAvailability::Draft => l10n.action_start_draft(),
 		ActionAvailability::AppUnavailable => l10n.action_start_unavailable(),
 	};
@@ -182,7 +180,7 @@ pub(crate) fn schedule(item: &ActionDetail, now: Timestamp, l10n: &L10n) -> Vec<
 		.map(|date| {
 			if state == ActionAvailability::Open {
 				l10n.action_open_until(&date)
-			} else if passed(item.closes_at.as_deref(), now) {
+			} else if has_closed(item, now) {
 				l10n.action_closing_date_passed(&date)
 			} else {
 				l10n.action_closes_at(&date)
@@ -193,8 +191,10 @@ pub(crate) fn schedule(item: &ActionDetail, now: Timestamp, l10n: &L10n) -> Vec<
 	opens.into_iter().chain(closes).chain(daily).collect()
 }
 
-fn passed(instant: Option<&str>, now: Timestamp) -> bool {
-	instant
+/// Whether its closing date has passed, wherever else it stands.
+pub(crate) fn has_closed(item: &ActionDetail, now: Timestamp) -> bool {
+	let closes = item.closes_at.as_deref();
+	closes
 		.and_then(|at| at.parse::<Timestamp>().ok())
 		.is_some_and(|at| at <= now)
 }
@@ -245,6 +245,7 @@ mod tests {
 			payouts_remaining: None,
 			viewer_is_creator: false,
 			availability: Some(availability),
+			blocked_by: None,
 			opens_at: None,
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),

@@ -43,6 +43,7 @@ use crate::model::ActionDetail;
 use crate::model::ActionUptake;
 use crate::model::AttemptOpened;
 use crate::model::AttemptStatus;
+use crate::model::DraftBlock;
 use crate::model::DraftRecurrence;
 use crate::model::ProofNeed;
 use crate::model::WinLimit;
@@ -309,6 +310,14 @@ fn details(
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
+	// The date can pass while the page is open.
+	let state = availability::state(&item);
+	let closed = state == ActionAvailability::Draft && availability::has_closed(&item, now);
+	let blocked_by = if closed {
+		Some(DraftBlock::Closed)
+	} else {
+		item.blocked_by
+	};
 	let finished = item
 		.mine
 		.clone()
@@ -317,7 +326,8 @@ fn details(
 	let creator_panel = item.viewer_is_creator.then(|| {
 		CreatorPanel(
 			item.id.clone(),
-			availability::state(&item),
+			state,
+			closed,
 			item.uptake,
 			navigation.clone(),
 			seed + 19,
@@ -434,6 +444,7 @@ fn details(
 					Reward(
 						item.reward_label,
 						item.funded,
+						blocked_by,
 						item.payouts_remaining,
 						item.win_limit,
 						seed + 13,
@@ -466,6 +477,7 @@ fn Start(status: Option<String>, button: Option<Element>) -> Element {
 fn CreatorPanel(
 	id: String,
 	state: ActionAvailability,
+	closed: bool,
 	uptake: Option<ActionUptake>,
 	navigation: Navigation,
 	seed: i64,
@@ -473,6 +485,8 @@ fn CreatorPanel(
 	let l10n = use_l10n();
 	// Beside Start is the reason for every other state.
 	let status = match state {
+		// It may never go live. The date is with the schedule.
+		ActionAvailability::Draft if closed => Some(l10n.action_creator_draft_closed()),
 		ActionAvailability::Draft => Some(l10n.action_creator_draft()),
 		ActionAvailability::Open => Some(l10n.action_creator_live()),
 		_ => None,
@@ -524,9 +538,7 @@ fn CreatorPanel(
 					.child(
 						chrome::Quiet::builder()
 							.label(details)
-							.on_press(move || {
-								navigation.navigate(EditAction { action: id.clone() })
-							})
+							.on_press(move || to_form(&navigation, id.clone()))
 							.seed(seed + 1)
 							.build(),
 					),
@@ -538,6 +550,18 @@ fn CreatorPanel(
 			),
 	)
 	.class("max-sm:p-3")
+}
+
+/// Opens the form of `action`. When the page was opened from there, this goes back
+/// to it and puts no second one on top. A browser doesn't tell where back leads, so
+/// there it's always a new one.
+fn to_form(navigation: &Navigation, action: String) {
+	let form = crate::Route::from(EditAction { action });
+	if navigation.previous().as_ref() == Some(&form) {
+		navigation.back();
+	} else {
+		navigation.navigate(form);
+	}
 }
 
 /// Where anyone can open this action. A phone build without a server has no
@@ -692,22 +716,31 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 		)
 }
 
-/// Only show an amount in escrow when the action has a funded reward.
+/// What the reward pays, how many are left, and how often one person can win it.
+/// Only a funded one is in escrow. The creator of a draft reads before that what
+/// people will, and what's still to do. As long as something else keeps it from
+/// going live, funding isn't next, and nobody can earn it.
 #[component]
 fn Reward(
 	label: String,
 	funded: bool,
+	blocked_by: Option<DraftBlock>,
 	remaining: Option<i64>,
 	limit: Option<WinLimit>,
 	seed: i64,
 ) -> Element {
 	let l10n = use_l10n();
-	if !funded || label.trim().is_empty() {
+	let to_do = match blocked_by {
+		None => Some(l10n.hub_reward_needs_funding()),
+		Some(DraftBlock::RewardEnded) => Some(l10n.hub_draft_reward_ended()),
+		Some(_) => None,
+	};
+	if label.trim().is_empty() {
 		return chrome::Card(
 			seed,
 			Fragment::new()
 				.with(chrome::Label(l10n.editor_reward_heading()))
-				.with(chrome::Body(l10n.hub_reward_needs_funding())),
+				.with(to_do.map(chrome::Body)),
 		);
 	}
 	let availability = match remaining {
@@ -723,7 +756,7 @@ fn Reward(
 			l10n.action_reward_per_person(limit.most)
 		}
 	});
-	let amount = if exhausted {
+	let amount = if exhausted || !funded {
 		label
 	} else {
 		l10n.reward_in_escrow(&label)
@@ -750,7 +783,12 @@ fn Reward(
 			)
 			// More proof earns this person nothing. A win that waits for a wallet says
 			// so itself, on their attempt and under Me.
-			.with((!exhausted && !capped).then(|| chrome::Label(l10n.action_funded_proof_check()))),
+			.with(if funded {
+				(blocked_by.is_none() && !exhausted && !capped)
+					.then(|| chrome::Label(l10n.action_funded_proof_check()))
+			} else {
+				to_do.map(chrome::Label)
+			}),
 	)
 	.class("gap-1 max-sm:px-3 max-sm:py-2")
 }
@@ -829,6 +867,7 @@ mod tests {
 			payouts_remaining: Some(20),
 			viewer_is_creator: false,
 			availability: Some(ActionAvailability::Open),
+			blocked_by: None,
 			opens_at: None,
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
@@ -1098,11 +1137,98 @@ mod tests {
 		}
 	}
 
+	/// It's the same card as people will see, but nothing is in escrow yet.
+	#[test]
+	fn the_creator_of_a_draft_sees_its_reward_before_it_is_funded() {
+		let draft = ActionDetail {
+			funded: false,
+			win_limit: Some(WinLimit { won: 0, most: 1 }),
+			..creators(ActionAvailability::Draft, None)
+		};
+		let (ui, _) = screen(draft.clone());
+		for line in [
+			"2 USDC",
+			"20 rewards left",
+			"One reward per person",
+			"The reward needs funding before this action can go live.",
+		] {
+			assert_eq!(ui.find_all(&Finder::text(line)).len(), 1, "{line}");
+		}
+		let (tree, start) = (ui.tree(), ui.find(&button("Start")).unwrap().frame);
+		assert!(!tree.contains("in escrow") && !tree.contains(REWARD_RULE));
+		// On a small phone, too.
+		assert!(start.y + start.height <= 700.0);
+
+		// Once it's funded, that's all that changes.
+		let (ui, _) = screen(ActionDetail {
+			funded: true,
+			..draft
+		});
+		for line in ["2 USDC · in escrow", "20 rewards left", REWARD_RULE] {
+			assert_eq!(ui.find_all(&Finder::text(line)).len(), 1, "{line}");
+		}
+		assert!(!ui.tree().contains("needs funding"));
+	}
+
+	/// Neither funding it nor sending proof leads anywhere then.
+	#[test]
+	fn the_reward_of_a_draft_that_cannot_go_live_promises_nothing() {
+		const ENDED: &str =
+			"Its reward's end date has passed. Choose a later one before you fund it.";
+		let past = Some("2020-01-31T23:59:00Z");
+		let ended = Some(DraftBlock::RewardEnded);
+		for (state, funded, blocked_by, closes_at, says) in [
+			// The server may not have said so yet.
+			(ActionAvailability::Draft, false, None, past, None),
+			(ActionAvailability::Draft, true, None, past, None),
+			(ActionAvailability::Draft, false, ended, None, Some(ENDED)),
+			(ActionAvailability::Draft, false, ended, past, None),
+			(ActionAvailability::Held, false, ended, None, Some(ENDED)),
+			(
+				ActionAvailability::Held,
+				true,
+				Some(DraftBlock::Closed),
+				past,
+				None,
+			),
+			(
+				ActionAvailability::Draft,
+				false,
+				Some(DraftBlock::FundingUnsettled),
+				None,
+				None,
+			),
+			(
+				ActionAvailability::Draft,
+				true,
+				Some(DraftBlock::AppUnavailableLocked),
+				None,
+				None,
+			),
+		] {
+			let (ui, _) = screen(ActionDetail {
+				funded,
+				blocked_by,
+				closes_at: closes_at.map(str::to_owned),
+				..creators(state, None)
+			});
+			let case = format!("{state:?} {funded} {blocked_by:?} {closes_at:?}");
+			let tree = ui.tree();
+			assert!(tree.contains("2 USDC") && tree.contains("20 rewards left"));
+			assert!(!tree.contains("needs funding"), "{case}");
+			assert!(!tree.contains(REWARD_RULE), "{case}");
+			assert_eq!(tree.contains(ENDED), says.is_some(), "{case}");
+			let start = ui.find(&button("Start")).unwrap().frame;
+			assert!(start.y + start.height <= 700.0, "{case}");
+		}
+	}
+
 	#[test]
 	fn only_a_funded_amount_gets_escrow_and_wallet_copy() {
+		// An older server doesn't say what a reward pays before it's funded.
 		for (rewarded, funded, label) in [
 			(false, false, "2 USDC"),
-			(true, false, "2 USDC"),
+			(true, false, ""),
 			(true, true, " "),
 		] {
 			let (ui, _) = screen(ActionDetail {
@@ -1522,22 +1648,28 @@ mod tests {
 
 	#[test]
 	fn the_creator_sees_whose_it_is_and_can_edit_a_draft_or_read_its_details() {
-		for (availability, status, opens) in [
+		let [over, ahead] = ["2020-01-31T23:59:00Z", "2999-01-31T23:59:00Z"].map(Some);
+		let seen = "This is what people will see once it's live. For now, only you can see it.";
+		for (availability, closes, status, opens) in [
+			(ActionAvailability::Draft, None, seen, "Edit"),
+			(ActionAvailability::Draft, ahead, seen, "Edit"),
+			// It can't go live like this, and once it's funded it never can.
 			(
 				ActionAvailability::Draft,
-				"It's a draft, so nobody can see it yet.",
+				over,
+				"Only you can see this draft.",
 				"Edit",
 			),
 			(
 				ActionAvailability::Open,
+				ahead,
 				"It's live. This is what people see.",
 				"Details",
 			),
 		] {
 			let (mut ui, navigation) = screen(ActionDetail {
-				viewer_is_creator: true,
-				availability: Some(availability),
-				..action()
+				closes_at: closes.map(str::to_owned),
+				..creators(availability, None)
 			});
 			ui.find(&Finder::text("This is your action")).unwrap();
 			ui.find(&Finder::text(status)).unwrap();
@@ -1554,6 +1686,34 @@ mod tests {
 		let (ui, _) = screen(action());
 		assert!(!ui.tree().contains("This is your action"));
 		assert_eq!(edits_or_details(&ui), [0, 0]);
+	}
+
+	/// Whoever came from the form is back in it, and whoever came from somewhere else
+	/// can go back there from the form.
+	#[test]
+	fn edit_leads_back_to_the_form_that_led_here() {
+		let form = |action: &str| EditAction {
+			action: action.into(),
+		};
+		let page = Action {
+			action: "river".into(),
+		};
+		for (from, before) in [
+			(form("river").into(), crate::Route::Create),
+			(form("bridge").into(), page.clone().into()),
+			(crate::Route::NewAction, page.clone().into()),
+		] {
+			let navigation = Navigation::new(crate::Route::Create);
+			navigation.navigate(from);
+			navigation.navigate(page.clone());
+			let (mut ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+				answer(creators(ActionAvailability::Draft, None));
+			});
+			ui.tap(&button("Edit")).unwrap();
+			assert_eq!(navigation.current(), form("river").into());
+			assert!(navigation.back());
+			assert_eq!(navigation.current(), before);
+		}
 	}
 
 	/// How often the page has "Edit" and "Details".

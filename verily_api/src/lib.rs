@@ -117,6 +117,8 @@ pub struct ActionDetail {
 	pub place_name: String,
 	pub radius_meters: i64,
 	pub proofs: Vec<ProofNeed>,
+	/// What the reward pays each time, or empty without one. The creator of a draft
+	/// reads this, how many there are, and the limit before it's funded, too.
 	pub reward_label: String,
 	/// The action pays a reward. Without one there is nothing to fund.
 	pub rewarded: bool,
@@ -133,6 +135,10 @@ pub struct ActionDetail {
 	/// the page; starting still asks the server. Older answers don't have it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub availability: Option<ActionAvailability>,
+	/// What keeps a draft from going live, also while it's held for safety. Older
+	/// answers don't have it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub blocked_by: Option<DraftBlock>,
 	/// RFC 3339 instant. Without one the action opens as soon as it is live.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub opens_at: Option<String>,
