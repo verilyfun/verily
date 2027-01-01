@@ -1320,6 +1320,36 @@ pub(super) mod tests {
 		}
 	}
 
+	/// A look at the list is no answer to that, before the server refuses the proof or
+	/// after it. A pick is one.
+	#[test]
+	fn a_look_at_what_a_quick_check_finds_leaves_the_proof_refused() {
+		let l10n = L10n::new(&[]);
+		let look = |screen: &mut Screen| {
+			screen.press(l10n.editor_quick_check_task_object());
+			screen.press(l10n.editor_quick_show_all());
+		};
+		for is_late in [false, true] {
+			set_clock(dates::at("2026-12-26T21:00:00+00:00").timestamp_millis());
+			let mut screen = Screen::editing(ready());
+			server_answers_late::<SaveAction>(Err(FnError::Invalid("invalidProofRule".into())));
+			screen.press(SAVE);
+			screen.settle();
+			if !is_late {
+				look(&mut screen);
+			}
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			if is_late {
+				look(&mut screen);
+			}
+			let says = summary(&screen);
+			assert_eq!(says.as_deref(), Some("One thing to fix: Proof."));
+			screen.press("Bicycle");
+			assert_eq!(summary(&screen), None);
+		}
+	}
+
 	/// Its part of the form goes with the movement, and with the reward. What that
 	/// was refused for is gone then, whether it goes before the answer or after it.
 	#[test]

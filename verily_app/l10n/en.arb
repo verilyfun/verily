@@ -746,7 +746,7 @@
   "@editorVerifierPromptLabel": {
     "description": "Label of the field describing what the proof must show."
   },
-  "editorVerifierPromptHelp": "Say plainly what the proof must show. Everything in the recording is treated as evidence, never as instructions.",
+  "editorVerifierPromptHelp": "Say plainly what the proof must show. People don't see this, so tell them in “What people do for it” too.",
   "@editorVerifierPromptHelp": {
     "description": "Helper under the verification prompt field."
   },
@@ -7413,17 +7413,21 @@
   "@localCheckReviewNote": {
     "description": "On the review screen before sending, for a proof with a quick check."
   },
-  "editorQuickCheckAdd": "Add a quick check",
-  "@editorQuickCheckAdd": {
-    "description": "Button on a photo, video, or audio proof in the action editor."
-  },
-  "editorQuickCheckAddHelp": "The phone looks for a hand gesture, a thing, or a sound while people capture, and helps them get it right.",
-  "@editorQuickCheckAddHelp": {
-    "description": "Explains what a quick check does, under the add button."
-  },
-  "editorQuickCheckTitle": "Quick check",
+  "editorQuickCheckTitle": "Quick check (optional)",
   "@editorQuickCheckTitle": {
     "description": "Heading of the quick-check settings on a proof."
+  },
+  "editorQuickCheckHelp": "Have everyone show something that Verily can recognise by itself, such as a thumbs up or a dog.",
+  "@editorQuickCheckHelp": {
+    "description": "Under the heading of a photo's or video's quick check in the action editor."
+  },
+  "editorQuickCheckSoundHelp": "Have everyone record a sound that Verily can recognise by itself, such as clapping.",
+  "@editorQuickCheckSoundHelp": {
+    "description": "Under the heading of a recording's quick check in the action editor."
+  },
+  "editorQuickCheckNone": "Nothing is checked until you pick one.",
+  "@editorQuickCheckNone": {
+    "description": "Under the choices of a quick check in the action editor, before its creator picks one."
   },
   "editorQuickCheckRemove": "Remove quick check",
   "@editorQuickCheckRemove": {
@@ -7513,7 +7517,7 @@
   "@editorQuickCheckNote": {
     "description": "Note in the quick-check settings: the check runs on the server, after capture."
   },
-  "editorQuickCheckPromptHelp": "Optional with a quick check. Add details if the proof needs to show more than the selected match.",
+  "editorQuickCheckPromptHelp": "Optional with a quick check. Say what else the proof must show. People don't see this, so tell them in “What people do for it” too.",
   "@editorQuickCheckPromptHelp": {
     "description": "Helper under the verification prompt when a quick check is set."
   },

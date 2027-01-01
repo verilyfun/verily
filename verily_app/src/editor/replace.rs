@@ -429,12 +429,21 @@ pub(super) mod tests {
 		enter(&mut screen, check, "");
 		choose(&mut screen, LAKE);
 		assert_eq!((screen.title().as_str(), asks(&screen)), (LAKE, [0; 3]));
+
+		// Nor is a look at what a quick check can find.
+		let l10n = L10n::new(&[]);
+		let mut screen = blank();
+		screen.press(l10n.editor_quick_check_task_object());
+		screen.press(l10n.editor_quick_show_all());
+		enter(&mut screen, l10n.editor_quick_check_search(), "boat");
+		choose(&mut screen, LAKE);
+		assert_eq!((screen.title().as_str(), asks(&screen)), (LAKE, [0; 3]));
 	}
 
 	#[test]
 	fn anything_the_creator_wrote_is_asked_about_before_it_is_replaced() {
 		type Write = fn(&mut Screen, &L10n);
-		let writes: [(&str, Write); 9] = [
+		let writes: [(&str, Write); 10] = [
 			("title", |screen, _| screen.type_title("Mine")),
 			("description", |screen, l10n| {
 				enter(screen, l10n.editor_description_label(), "Mine");
@@ -461,6 +470,10 @@ pub(super) mod tests {
 			("proof", |screen, l10n| tick(screen, l10n.do_proof_audio())),
 			("rule", |screen, l10n| {
 				enter(screen, l10n.editor_verifier_prompt_label(), "Mine");
+			}),
+			("quick check", |screen, l10n| {
+				screen.press(l10n.editor_quick_check_task_gesture());
+				screen.press("Thumbs up");
 			}),
 			("rule of a proof that's off", |screen, l10n| {
 				tick(screen, l10n.do_proof_photo());

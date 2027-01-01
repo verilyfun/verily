@@ -53,6 +53,8 @@ pub(super) struct Schedule {
 	closes: Date,
 	capacity: RwSignal<String>,
 	payouts: RwSignal<String>,
+	/// From the first amount on, the number of payouts is the creator's own.
+	had_amount: RwSignal<bool>,
 	wins: RwSignal<String>,
 	expiry: Date,
 	delay: RwSignal<String>,
@@ -96,6 +98,7 @@ impl Schedule {
 			payouts: remember(&format!("{key}.payouts"), || {
 				defaults.max_payouts.to_string()
 			}),
+			had_amount: remember(&format!("{key}.had_amount"), || false),
 			wins: remember(&format!("{key}.wins"), || {
 				defaults.max_wins_per_account.to_string()
 			}),
@@ -111,7 +114,12 @@ impl Schedule {
 		self.copy(&amount, &schedule);
 		self.opens.load(schedule.opens_at.as_deref());
 		self.closes.load(schedule.closes_at.as_deref());
-		if !amount.is_empty() {
+		if amount.is_empty() {
+			// The next amount is for a new reward.
+			self.had_amount.set(false);
+			self.payouts.set(schedule.max_payouts.to_string());
+			self.wins.set(schedule.max_wins_per_account.to_string());
+		} else {
 			self.expiry.load(schedule.expires_at.as_deref());
 			if self.ends().is_ok_and(|end| end == self.closing()) {
 				self.expiry.follow_close();
@@ -143,6 +151,7 @@ impl Schedule {
 				.unwrap_or_default(),
 		);
 		if !amount.is_empty() {
+			self.had_amount.set(true);
 			self.payouts.set(other.max_payouts.to_string());
 			self.wins.set(other.max_wins_per_account.to_string());
 			self.delay.set(other.refund_delay_days.to_string());
@@ -403,6 +412,18 @@ impl Schedule {
 		)
 	}
 
+	/// Takes in what is paid each time. A new reward starts with a payout for each
+	/// completion, if its creator has said how many there can be.
+	pub fn pay(self, amount: &str) {
+		if amount.trim().is_empty() || self.had_amount.get_untracked() {
+			return;
+		}
+		self.had_amount.set(true);
+		if let Some(most) = positive(&self.capacity.get_untracked(), MAX_PAYOUTS) {
+			self.payouts.set(most.to_string());
+		}
+	}
+
 	/// The terms of a reward of `amount`, and what it costs in total. The
 	/// `notice` by the form's buttons says what a tap here changed elsewhere.
 	pub fn reward(self, amount: &str, notice: Notice, problems: Problems) -> Element {
@@ -539,6 +560,7 @@ mod tests {
 	use crate::test_runtime::set_clock;
 
 	const COMPLETIONS: &str = "Most completions (optional)";
+	const WINS: &str = "Most payouts one person can earn";
 	const PAYOUTS: &str = "Number of payouts";
 	const AMOUNT: &str = "Per completion (USDC)";
 	const STOP: &str = "Stop the action then";
@@ -595,6 +617,68 @@ mod tests {
 			// The label leaves it to these words to say when.
 			let stop = screen.ui.find(&button(STOP)).unwrap();
 			assert_eq!(stop.props.aria().description.as_deref(), Some(says));
+		}
+	}
+
+	/// After that the number is the creator's, also when they write another amount
+	/// over the first.
+	#[test]
+	fn a_reward_starts_with_a_payout_for_everybody_who_can_do_it() {
+		let said = |screen: &Screen, name| {
+			let field = screen.ui.find(&input(name)).unwrap();
+			field.props.value.clone().unwrap_or_default()
+		};
+		let payouts = |screen: &Screen| said(screen, PAYOUTS);
+		for (most, starts) in [
+			("25", "25"),
+			(" 2048 ", "2048"),
+			("2049", "10"),
+			("", "10"),
+			("some", "10"),
+		] {
+			let mut screen = Screen::open(Route::NewAction);
+			enter(&mut screen, COMPLETIONS, most);
+			enter(&mut screen, AMOUNT, "2");
+			assert_eq!(payouts(&screen), starts, "{most:?}");
+		}
+		let mut screen = Screen::open(Route::NewAction);
+		enter(&mut screen, COMPLETIONS, "25");
+		enter(&mut screen, AMOUNT, "2");
+		assert_eq!(screen.shows(EITHER) + screen.shows(LAST_PAYOUT), 0);
+		enter(&mut screen, PAYOUTS, "10");
+		for amount in ["", "3"] {
+			enter(&mut screen, AMOUNT, amount);
+		}
+		assert_eq!(payouts(&screen), "10");
+		enter(&mut screen, COMPLETIONS, "30");
+		enter(&mut screen, AMOUNT, "35");
+		assert_eq!(payouts(&screen), "10");
+		// A stored reward has its own number from the start.
+		let mut screen = Screen::editing(paying(None, SOON));
+		enter(&mut screen, COMPLETIONS, "25");
+		for amount in ["", "3"] {
+			enter(&mut screen, AMOUNT, amount);
+		}
+		assert_eq!(payouts(&screen), "20");
+		// Without that one, as when it was taken away elsewhere, the next is new.
+		for (most, starts) in [("25", "25"), ("", "10")] {
+			let mut draft = paying(None, SOON);
+			draft.schedule.as_mut().unwrap().max_wins_per_account = 15;
+			let mut screen = Screen::editing(draft);
+			assert_eq!(
+				[PAYOUTS, WINS].map(|name| said(&screen, name)),
+				["20", "15"]
+			);
+			screen.later(DraftInput {
+				revision: Some(2),
+				..ready()
+			});
+			enter(&mut screen, COMPLETIONS, most);
+			enter(&mut screen, AMOUNT, "3");
+			assert_eq!(
+				[PAYOUTS, WINS].map(|name| said(&screen, name)),
+				[starts, "1"]
+			);
 		}
 	}
 

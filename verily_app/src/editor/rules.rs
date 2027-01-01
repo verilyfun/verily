@@ -5,6 +5,7 @@ mod labels;
 pub(crate) use labels::movement_name;
 pub(crate) use labels::quick_name;
 
+use leptoskit::native::FocusRequest;
 use leptoskit::native::Role;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Get;
@@ -27,6 +28,7 @@ use crate::model::VerilyAppRow;
 use crate::ops::ListMyApps;
 use crate::routes::Navigation;
 use crate::routes::Route;
+use crate::state::remember;
 use crate::state::use_visit_query;
 use crate::theme;
 
@@ -34,6 +36,9 @@ use crate::theme;
 pub(super) struct Forms {
 	state: RwSignal<Vec<Form>>,
 	l10n: L10n,
+	/// Each moves the focus within one proof's quick check: the photo's, the
+	/// video's and the audio's.
+	led: [FocusRequest; 3],
 }
 
 #[derive(Clone, PartialEq)]
@@ -43,8 +48,13 @@ pub(super) struct Form {
 	shortest: String,
 	longest: String,
 	count: String,
+	/// What kind of thing a quick check is to look for, until one is picked.
+	looking_for: Option<QuickTask>,
 	search: String,
 	show_all: bool,
+	/// Whether the last change to this proof leads the focus to what took the place
+	/// of the button that made it.
+	leads: bool,
 	legacy_manual: bool,
 }
 
@@ -63,8 +73,10 @@ impl Form {
 			shortest: recording.min_seconds.to_string(),
 			longest: recording.max_seconds.to_string(),
 			count: count.to_string(),
+			looking_for: None,
 			search: String::new(),
 			show_all: false,
+			leads: false,
 			legacy_manual,
 		}
 	}
@@ -137,8 +149,16 @@ impl Form {
 impl Forms {
 	pub(super) fn remember(key: &str) -> Self {
 		Self {
-			state: crate::state::remember(&format!("{key}.proof_rules"), Vec::new),
+			state: remember(&format!("{key}.proof_rules"), Vec::new),
 			l10n: use_l10n(),
+			led: remember(&format!("{key}.proof_rules.led"), || {
+				[
+					FocusRequest::new(),
+					FocusRequest::new(),
+					FocusRequest::new(),
+				]
+			})
+			.get(),
 		}
 	}
 
@@ -151,9 +171,14 @@ impl Forms {
 		);
 	}
 
-	/// What isn't as a new action has it, in any proof, selected or not.
+	/// What isn't as a new action has it, in any proof, selected or not. Looking
+	/// through what a quick check can find writes nothing.
 	pub(super) fn written(self) -> Vec<Form> {
 		let mut forms = self.state.get();
+		for form in &mut forms {
+			form.stop_looking();
+			form.leads = false;
+		}
 		forms.retain(|form| *form != Form::new(blank(form.rule.kind, self.l10n), false));
 		forms
 	}
@@ -231,12 +256,11 @@ impl Forms {
 				// A rep target takes the place of creator criteria. Never erase a
 				// written check when switching modes.
 				if kind == ProofKind::Video && prompt.is_empty() && local_check.is_none() {
-					panel = panel.child(edit.choice(l.editor_kind_movement_reps(), false, |f| {
-						f.rule.check = ProofCheck::Repetitions {
-							movement: CameraMovement::Squats,
-							repetitions: 10,
-						};
-					}));
+					panel = panel.child(edit.choice(
+						l.editor_kind_movement_reps(),
+						false,
+						Form::count_reps,
+					));
 				}
 				panel
 					.child(edit.field(Part::Check, prompt, |f| {
@@ -352,17 +376,33 @@ struct Edit {
 
 impl Edit {
 	fn update(self, change: impl FnOnce(&mut Form)) {
+		self.change(false, change);
+	}
+
+	/// Makes this change, which `leads` the focus or leaves it where it is. Returns
+	/// whether it changed anything: a press can come after one that took its button
+	/// away, and before that is drawn.
+	fn change(self, leads: bool, change: impl FnOnce(&mut Form)) -> bool {
+		let before = self.forms.written();
 		let mut forms = self.forms.state.get();
-		if let Some(form) = forms.iter_mut().find(|form| form.rule.kind == self.kind) {
-			change(form);
-		} else {
-			let mut form = Form::new(blank(self.kind, self.forms.l10n), false);
-			change(&mut form);
-			forms.push(form);
+		let at = forms.iter().position(|form| form.rule.kind == self.kind);
+		let at = at.unwrap_or_else(|| {
+			forms.push(Form::new(blank(self.kind, self.forms.l10n), false));
+			forms.len() - 1
+		});
+		let form = &mut forms[at];
+		let was = form.clone();
+		change(form);
+		let changed = *form != was;
+		if changed {
+			form.leads = leads;
 		}
 		self.forms.state.set(forms);
-		// The server doesn't say which part of a proof it refused.
-		self.problems.clear(Spot::Proofs);
+		if self.forms.written() != before {
+			// The server doesn't say which part of a proof it refused.
+			self.problems.clear(Spot::Proofs);
+		}
+		changed
 	}
 
 	fn field(self, part: Part, text: &str, value: fn(&mut Form) -> Option<&mut String>) -> Element {
@@ -393,6 +433,27 @@ impl Edit {
 			.selected(selected)
 			.seed(chrome::seed_for(label))
 			.on_press(move || self.update(&change))
+			.build()
+	}
+
+	/// A [`choice`](Self::choice) that isn't there any more once it's pressed, or
+	/// somewhere else. The focus goes to what has `led` by then.
+	fn leading(
+		self,
+		led: FocusRequest,
+		label: &'static str,
+		selected: bool,
+		change: impl Fn(&mut Form) + Send + Sync + 'static,
+	) -> Element {
+		chrome::Choice::builder()
+			.label(label)
+			.selected(selected)
+			.seed(chrome::seed_for(label))
+			.on_press(move || {
+				if self.change(true, &change) {
+					led.request();
+				}
+			})
 			.build()
 	}
 
@@ -528,57 +589,50 @@ impl Edit {
 
 	fn quick(self, current: Option<&QuickCheck>, form: &Form) -> Element {
 		let l = use_l10n();
+		let hears = self.kind == ProofKind::Audio;
+		let open = form.looks_for();
+		let [photo, video, audio] = self.forms.led;
+		let led = match self.kind {
+			ProofKind::Photo => photo,
+			ProofKind::Video => video,
+			_ => audio,
+		};
 		let tasks = [
-			(
-				QuickTask::Gesture,
-				l.editor_quick_check_task_gesture(),
-				"Thumb_Up",
-			),
-			(
-				QuickTask::Object,
-				l.editor_quick_check_task_object(),
-				"bicycle",
-			),
-			(
-				QuickTask::Sound,
-				l.editor_quick_check_task_sound(),
-				"Clapping",
-			),
+			(QuickTask::Gesture, l.editor_quick_check_task_gesture()),
+			(QuickTask::Object, l.editor_quick_check_task_object()),
+			(QuickTask::Sound, l.editor_quick_check_task_sound()),
 		]
 		.into_iter()
-		.filter(|(task, ..)| (*task == QuickTask::Sound) == (self.kind == ProofKind::Audio))
-		.map(|(task, label, default)| {
-			self.choice(label, current.is_some_and(|c| c.task == task), move |f| {
-				let ProofCheck::Media { local_check, .. } = &mut f.rule.check else {
-					return;
-				};
-				if local_check.as_ref().is_some_and(|c| c.task == task) {
-					return;
+		.filter(|(task, _)| (*task == QuickTask::Sound) == hears)
+		.enumerate()
+		.map(|(place, (task, label))| {
+			// Nobody has to show anything until its creator picks what.
+			let choice = self.choice(label, open == Some(task), move |f| {
+				if f.looks_for() != Some(task) {
+					f.look_for(Some(task));
 				}
-				f.search.clear();
-				f.show_all = false;
-				let previous = local_check.as_ref();
-				*local_check = Some(QuickCheck {
-					task,
-					label: default.to_owned(),
-					min_score: previous.map_or(0.6, |c| c.min_score),
-					min_frames: previous
-						.map_or(if self.kind == ProofKind::Photo { 1 } else { 3 }, |c| {
-							c.min_frames
-						}),
-				});
-			})
+			});
+			if form.leads && open.is_none() && place == 0 {
+				choice.focus_on(led)
+			} else {
+				choice
+			}
 		})
 		.collect::<Vec<_>>();
 		let panel = View()
 			.class(theme::STACK)
 			.child(chrome::Body(l.editor_quick_check_title()))
+			.child(chrome::Muted(if hears {
+				l.editor_quick_check_sound_help()
+			} else {
+				l.editor_quick_check_help()
+			}))
 			.child(View().class(theme::ROW).children(tasks));
-		let Some(check) = current else {
+		let Some(task) = open else {
 			return panel;
 		};
 		let search_text = form.search.trim().to_lowercase();
-		let mut labels = labels::options(check.task);
+		let mut labels = labels::options(task);
 		let mut panel = panel.child(chrome::Muted(l.editor_quick_check_seen()));
 		if form.rule.recording.is_some_and(|rule| rule.spoken_word) {
 			panel = panel.child(chrome::Muted(l.editor_quick_check_spoken_help()));
@@ -593,31 +647,55 @@ impl Edit {
 			);
 		}
 		labels.retain(|(_, label)| label.to_lowercase().contains(&search_text));
+		let picked = current.map(|check| check.label.as_str());
 		let truncated = !form.show_all && labels.len() > 8;
+		let place = labels.iter().position(|(id, _)| Some(*id) == picked);
+		// Where the one picked comes when it's too far down to be in the short list.
+		let moved = place.filter(|place| *place >= 8);
 		if truncated {
-			labels.sort_by_key(|(id, _)| *id != check.label);
+			// The others keep their places.
+			if let Some(place) = moved {
+				labels[..=place].rotate_right(1);
+			}
 			labels.truncate(8);
 		}
+		// The first that "Show all matches" adds: the short list had one less of these
+		// when it began with the one picked.
+		let added = if moved.is_some() { 7 } else { 8 };
 		if labels.is_empty() {
 			panel = panel.child(chrome::Muted(l.editor_quick_check_no_matches()));
 		}
-		let choices = labels
-			.into_iter()
-			.map(|(id, label)| {
-				self.choice(label, check.label == id, move |f| {
-					if let Some(quick) = f.quick_mut() {
-						id.clone_into(&mut quick.label);
-					}
-					f.search.clear();
-					f.show_all = false;
-				})
-			})
-			.collect::<Vec<_>>();
+		let choices = (0..).zip(labels).map(|(place, (id, label))| {
+			let picked = picked == Some(id);
+			let choice = self.leading(led, label, picked, move |f| f.pick(task, id));
+			let leads = if form.show_all {
+				place == added
+			} else {
+				picked
+			};
+			if form.leads && leads {
+				choice.focus_on(led)
+			} else {
+				choice
+			}
+		});
+		let choices = choices.collect::<Vec<_>>();
 		panel = panel.child(View().class(theme::ROW).children(choices));
 		if truncated {
-			panel =
-				panel.child(self.choice(l.editor_quick_show_all(), false, |f| f.show_all = true));
+			let all = self.leading(led, l.editor_quick_show_all(), false, move |f| {
+				// By then the list can be one of something else.
+				f.show_all |= f.looks_for() == Some(task);
+			});
+			panel = panel.child(all);
 		}
+		let remove = self.leading(led, l.editor_quick_check_remove(), false, |f| {
+			f.look_for(None)
+		});
+		let Some(check) = current else {
+			return panel
+				.child(chrome::Muted(l.editor_quick_check_none()))
+				.child(remove);
+		};
 		if self.kind != ProofKind::Photo {
 			let adjust = |step: i64, label: &'static str| {
 				let next = check.min_frames.saturating_add(step);
@@ -627,7 +705,8 @@ impl Edit {
 					.on_press(move || {
 						self.update(|f| {
 							if let Some(quick) = f.quick_mut() {
-								quick.min_frames = next;
+								let next = quick.min_frames.saturating_add(step);
+								quick.min_frames = next.clamp(1, 30);
 							}
 						})
 					})
@@ -663,15 +742,75 @@ impl Edit {
 		.collect::<Vec<_>>();
 		panel
 			.child(View().class(theme::ROW).children(levels))
-			.child(self.choice(l.editor_quick_check_remove(), false, |f| {
-				if let ProofCheck::Media { local_check, .. } = &mut f.rule.check {
-					*local_check = None;
-				}
-			}))
+			.child(remove)
 	}
 }
 
 impl Form {
+	/// What kind of thing the quick check looks for, picked or not.
+	fn looks_for(&self) -> Option<QuickTask> {
+		match &self.rule.check {
+			ProofCheck::Media {
+				local_check: Some(check),
+				..
+			} => Some(check.task),
+			_ => self.looking_for,
+		}
+	}
+
+	/// Counts reps instead, as long as nothing else says what the video must show.
+	fn count_reps(&mut self) {
+		let is_free = matches!(&self.rule.check,
+			ProofCheck::Media { prompt, local_check: None } if prompt.is_empty());
+		if is_free {
+			self.look_for(None);
+			self.rule.check = ProofCheck::Repetitions {
+				movement: CameraMovement::Squats,
+				repetitions: 10,
+			};
+		}
+	}
+
+	/// Starts over with what a quick check is to look for, or takes it away. A video
+	/// that counts reps has none.
+	fn look_for(&mut self, task: Option<QuickTask>) {
+		let ProofCheck::Media { local_check, .. } = &mut self.rule.check else {
+			return;
+		};
+		*local_check = None;
+		self.stop_looking();
+		self.looking_for = task;
+	}
+
+	fn stop_looking(&mut self) {
+		self.looking_for = None;
+		self.search.clear();
+		self.show_all = false;
+	}
+
+	/// Checks for `label`, and as strictly as for the one before it. A press can come
+	/// after one that took the list away, and before that is drawn.
+	fn pick(&mut self, task: QuickTask, label: &str) {
+		if self.looks_for() != Some(task) {
+			return;
+		}
+		let min_frames = if self.rule.kind == ProofKind::Photo {
+			1
+		} else {
+			3
+		};
+		if let ProofCheck::Media { local_check, .. } = &mut self.rule.check {
+			let before = local_check.take();
+			*local_check = Some(QuickCheck {
+				task,
+				label: label.to_owned(),
+				min_score: before.as_ref().map_or(0.6, |check| check.min_score),
+				min_frames: before.map_or(min_frames, |check| check.min_frames),
+			});
+		}
+		self.stop_looking();
+	}
+
 	fn quick_mut(&mut self) -> Option<&mut QuickCheck> {
 		match &mut self.rule.check {
 			ProofCheck::Media { local_check, .. } => local_check.as_mut(),
@@ -694,16 +833,19 @@ fn is_ready_made(rule: &ProofRule, l10n: &L10n) -> bool {
 
 #[cfg(test)]
 mod tests {
+	use leptoskit::native::Tristate;
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::Finder;
 
 	use super::*;
 	use crate::Route;
-	use crate::editor::problems::tests::river_club;
+	use crate::editor::problems::tests::{ready, river_club};
 	use crate::editor::replace::tests::{enter, tick};
-	use crate::editor::status::tests::{Screen, action};
+	use crate::editor::status::tests::{Screen, action, sent};
+	use crate::follow::tests::Led;
 	use crate::model::{DraftInput, DraftStatus};
+	use crate::ops::SaveAction;
 	use crate::partner_test::button;
 	use crate::partner_test::tester_with_height;
 	use crate::state::query_scope;
@@ -1019,6 +1161,318 @@ mod tests {
 		ui.tap(&button(l.editor_quick_check_task_gesture()))
 			.unwrap();
 		assert_eq!(ui.find_all(&seen).len(), 1, "{}", ui.tree());
+	}
+
+	/// Otherwise everybody would have to show whatever comes first in a list that
+	/// its creator only looked at.
+	#[test]
+	fn a_quick_check_looks_for_nothing_until_its_creator_picks_something() {
+		let l = L10n::new(&[]);
+		let none = l.editor_quick_check_none();
+		let remove = l.editor_quick_check_remove();
+		let (gesture, thing) = (
+			l.editor_quick_check_task_gesture(),
+			l.editor_quick_check_task_object(),
+		);
+		let quick = |task, label: &str, min_frames| {
+			Some(QuickCheck {
+				task,
+				label: label.into(),
+				min_score: 0.6,
+				min_frames,
+			})
+		};
+		let thumb = || quick(QuickTask::Gesture, "Thumb_Up", 1);
+		let clapping = || quick(QuickTask::Sound, "Clapping", 3);
+		for (kind, presses, on, check) in [
+			(ProofKind::Photo, vec![], vec![], None),
+			(ProofKind::Photo, vec![gesture], vec![gesture], None),
+			(ProofKind::Photo, vec![thing], vec![thing], None),
+			(
+				ProofKind::Photo,
+				vec![gesture, "Thumbs up", gesture],
+				vec![gesture, "Thumbs up", l.editor_quick_standard()],
+				thumb(),
+			),
+			// Another kind of thing leaves nothing behind of the one before.
+			(
+				ProofKind::Photo,
+				vec![gesture, "Thumbs up", thing],
+				vec![thing],
+				None,
+			),
+			(ProofKind::Photo, vec![thing, remove], vec![], None),
+			(
+				ProofKind::Photo,
+				vec![gesture, "Thumbs up", remove],
+				vec![],
+				None,
+			),
+			(
+				ProofKind::Audio,
+				vec![l.editor_quick_check_task_sound()],
+				vec![l.editor_quick_check_task_sound()],
+				None,
+			),
+			(
+				ProofKind::Audio,
+				vec![l.editor_quick_check_task_sound(), "Clapping"],
+				vec![
+					l.editor_quick_check_task_sound(),
+					"Clapping",
+					l.editor_quick_standard(),
+				],
+				clapping(),
+			),
+		] {
+			let case = format!("{kind:?} {presses:?}");
+			let mut draft = ready();
+			let mut rule = ProofRule::new(kind, "Show it", "Show it, close to the camera.");
+			rule.check = draft.proof_rules[0].check.clone();
+			draft.proofs = vec![kind];
+			draft.proof_rules = vec![rule];
+			let mut screen = Screen::editing(draft);
+			let helps = [
+				l.editor_quick_check_help(),
+				l.editor_quick_check_sound_help(),
+			];
+			let hears = kind == ProofKind::Audio;
+			for press in &presses {
+				screen.press(press);
+			}
+			let says = helps.map(|help| screen.shows(help));
+			assert_eq!(says, [usize::from(!hears), usize::from(hears)], "{case}");
+			let pressed = |name: &&str| {
+				let choice = screen.ui.find(&button(name)).unwrap();
+				choice.props.aria().pressed == Some(Tristate::True)
+			};
+			let offered = [
+				gesture,
+				thing,
+				l.editor_quick_check_task_sound(),
+				"Thumbs up",
+				"Bicycle",
+				"Clapping",
+				l.editor_quick_standard(),
+			];
+			let shown = offered
+				.into_iter()
+				.filter(|name| screen.buttons(&[name]) == [1])
+				.filter(pressed)
+				.collect::<Vec<_>>();
+			assert_eq!(shown, on, "{case}");
+			let waits = !on.is_empty() && check.is_none();
+			assert_eq!(screen.shows(none), usize::from(waits), "{case}");
+			screen.press("Save draft");
+			screen.settle();
+			let rule = &sent::<SaveAction>().draft.proof_rules[0];
+			let ProofCheck::Media { local_check, .. } = &rule.check else {
+				panic!("{case}: {:?}", rule.check);
+			};
+			assert_eq!(local_check, &check, "{case}");
+		}
+	}
+
+	/// What was pressed is gone after some of these, or has another place.
+	#[test]
+	fn the_focus_stays_with_what_a_press_in_a_quick_check_did() {
+		let l = L10n::new(&[]);
+		let mut draft = ready();
+		let check = draft.proof_rules[0].check.clone();
+		let mut sound = ProofRule::new(ProofKind::Audio, "Call out", "Call out at the top.");
+		sound.check = check;
+		draft.proofs.push(ProofKind::Audio);
+		draft.proof_rules.push(sound);
+		let mut screen = Screen::editing(draft);
+		let mut led = Led::default();
+		let first = |screen: &Screen, names: [&str; 2]| {
+			let [one, other] = names.map(|name| screen.ui.find(&button(name)).unwrap().frame);
+			(one.y, one.x) < (other.y, other.x)
+		};
+		screen.press(l.editor_quick_check_task_object());
+		for (press, to) in [
+			("Bicycle", "Bicycle"),
+			(l.editor_quick_show_all(), "Boat"),
+			("Dog", "Dog"),
+			// It came first, in the place of the last one of the others.
+			(l.editor_quick_show_all(), "Truck"),
+			("Car", "Car"),
+			(
+				l.editor_quick_check_remove(),
+				l.editor_quick_check_task_gesture(),
+			),
+		] {
+			screen.press(press);
+			assert_eq!(led.to(&screen.ui), to, "{press}");
+			match press {
+				"Bicycle" | "Car" => assert!(first(&screen, ["Person", press]), "{press}"),
+				"Dog" => assert!(first(&screen, [press, "Person"])),
+				_ => {}
+			}
+		}
+		// Each proof has its own, also when the one above it goes.
+		for (task, pick) in [
+			(l.editor_quick_check_task_sound(), "Clapping"),
+			(l.editor_quick_check_task_object(), "Person"),
+		] {
+			screen.press(task);
+			screen.press(pick);
+			assert_eq!(led.to(&screen.ui), pick);
+		}
+		let asked = |screen: &Screen| {
+			let clapping = screen.ui.find(&button("Clapping")).unwrap();
+			clapping.props.focus_request
+		};
+		let before = asked(&screen);
+		tick(&mut screen, "Photo");
+		assert_eq!(screen.buttons(&["Person", "Clapping"]), [0, 1]);
+		assert_eq!(asked(&screen), before);
+	}
+
+	/// A phone can take two presses before it draws the form again. The second goes
+	/// by what the first one did, and only what's there by then takes the focus.
+	#[test]
+	fn two_presses_at_once_in_a_quick_check_both_count() {
+		let l = L10n::new(&[]);
+		let (gesture, thing) = (
+			l.editor_quick_check_task_gesture(),
+			l.editor_quick_check_task_object(),
+		);
+		let (remove, count) = (l.editor_quick_check_remove(), l.editor_kind_movement_reps());
+		let (more, all) = (l.editor_motion_more(), l.editor_quick_show_all());
+		let gestures = Some(QuickTask::Gesture);
+		let things = Some(QuickTask::Object);
+		for (before, presses, looks_for, check, leads_to) in [
+			(vec![gesture], [thing, gesture], gestures, None, None),
+			(vec![thing], [remove, "Bicycle"], None, None, Some(gesture)),
+			(vec![thing], [remove, thing], things, None, None),
+			(vec![thing], [gesture, "Bicycle"], gestures, None, None),
+			(vec![thing], [gesture, all], gestures, None, None),
+			(vec![thing], ["Bicycle", gesture], gestures, None, None),
+			(
+				vec![thing],
+				["Bicycle", count],
+				things,
+				Some(("bicycle", 3)),
+				Some("Bicycle"),
+			),
+			(
+				vec![thing, "Bicycle"],
+				[more, more],
+				things,
+				Some(("bicycle", 5)),
+				None,
+			),
+			(
+				vec![thing, "Bicycle"],
+				["Bicycle", "Bicycle"],
+				things,
+				Some(("bicycle", 3)),
+				None,
+			),
+			(vec![thing], [all, all], things, None, Some("Boat")),
+		] {
+			let case = format!("{before:?} {presses:?}");
+			let mut screen = a_video(&before);
+			let mut led = Led(screen.focus().unwrap_or_default());
+			screen.press_at_once(&presses);
+			if let Some(to) = leads_to {
+				assert_eq!(led.to(&screen.ui), to, "{case}");
+			}
+			assert!(led.stays(&screen.ui), "{case}");
+			for (task, name) in [(QuickTask::Gesture, gesture), (QuickTask::Object, thing)] {
+				let choice = screen.ui.find(&button(name)).unwrap();
+				let on = choice.props.aria().pressed == Some(Tristate::True);
+				assert_eq!(on, looks_for == Some(task), "{case}: {name}");
+			}
+			screen.press("Save draft");
+			screen.settle();
+			let rule = &sent::<SaveAction>().draft.proof_rules[0];
+			let ProofCheck::Media { local_check, .. } = &rule.check else {
+				panic!("{case}: {:?}", rule.check);
+			};
+			let sent = local_check.as_ref();
+			let sent = sent.map(|check| (check.label.as_str(), check.min_frames));
+			assert_eq!(sent, check, "{case}");
+			if check.is_none() {
+				screen.press(count);
+				leaves_nothing_behind(&mut screen, &led, &case);
+			}
+		}
+	}
+
+	/// The form of a video, after these `presses` in its quick check.
+	fn a_video(presses: &[&str]) -> Screen {
+		let mut draft = ready();
+		draft.proofs = vec![ProofKind::Video];
+		draft.proof_rules = vec![blank(ProofKind::Video, L10n::new(&[]))];
+		let mut screen = Screen::editing(draft);
+		for press in presses {
+			screen.press(press);
+		}
+		screen
+	}
+
+	/// A video that counts reps stops counting. No list is open then, and nothing that
+	/// was pressed before moves the focus.
+	fn leaves_nothing_behind(screen: &mut Screen, led: &Led, case: &str) {
+		let l = L10n::new(&[]);
+		assert_eq!(screen.buttons(&["Squats", "Bicycle"]), [1, 0], "{case}");
+		screen.press(l.editor_remove_target());
+		let task = l.editor_quick_check_task_object();
+		assert_eq!(screen.buttons(&[task, "Bicycle"]), [1, 0], "{case}");
+		assert_eq!(screen.shows(l.editor_quick_check_none()), 0, "{case}");
+		assert!(led.stays(&screen.ui), "{case}");
+	}
+
+	/// Counting takes the place of the quick check, so none waits behind it, also when
+	/// its old buttons are pressed once more before they go.
+	#[test]
+	fn a_video_that_counted_reps_starts_a_quick_check_anew() {
+		let l = L10n::new(&[]);
+		let (count, thing) = (
+			l.editor_kind_movement_reps(),
+			l.editor_quick_check_task_object(),
+		);
+		let (remove, all) = (l.editor_quick_check_remove(), l.editor_quick_show_all());
+		for (before, presses) in [
+			(vec![thing], vec![count]),
+			(vec![], vec![count, thing]),
+			(vec![thing], vec![count, thing]),
+			(vec![thing], vec![count, "Bicycle"]),
+			(vec![thing], vec![count, all]),
+			(vec![thing], vec![count, remove]),
+			(vec![thing], vec![remove, count]),
+		] {
+			let case = format!("{before:?} {presses:?}");
+			let mut screen = a_video(&before);
+			let led = Led(screen.focus().unwrap_or_default());
+			screen.press_at_once(&presses);
+			leaves_nothing_behind(&mut screen, &led, &case);
+		}
+	}
+
+	/// A creator who made the check stricter means that for whatever it looks for.
+	#[test]
+	fn another_thing_is_checked_as_strictly_as_the_one_before() {
+		let l = L10n::new(&[]);
+		let mut screen = Screen::editing(ready());
+		for press in [
+			l.editor_quick_check_task_object(),
+			"Bicycle",
+			l.editor_quick_strict(),
+			"Person",
+			"Save draft",
+		] {
+			screen.press(press);
+		}
+		screen.settle();
+		let rule = &sent::<SaveAction>().draft.proof_rules[0];
+		let ProofCheck::Media { local_check, .. } = &rule.check else {
+			panic!("{:?}", rule.check);
+		};
+		let check = local_check.as_ref().unwrap();
+		assert_eq!((check.label.as_str(), check.min_score), ("person", 0.8));
 	}
 
 	#[test]
