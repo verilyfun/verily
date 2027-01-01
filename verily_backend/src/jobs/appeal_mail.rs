@@ -13,6 +13,7 @@ use leptoskit_db::Id;
 use leptoskit_db::Timestamp;
 use leptoskit_rpc as rpc;
 use verily_rewards::schema::ActionRow;
+use verily_shared::ActionDefinitionStatus;
 
 use crate::schema::Account;
 use crate::schema::AccountClosureRow;
@@ -23,6 +24,7 @@ use crate::serve::BackendHandle;
 use crate::serve::appeal_emails::address;
 use crate::serve::appeal_emails::sender;
 use crate::serve::moderation::count_for_creator;
+use crate::serve::name;
 
 /// How long an appeal waits for others, so that several become one email.
 const GATHER: Duration = Duration::minutes(10);
@@ -42,6 +44,11 @@ pub(crate) async fn queue_email(
 ) -> rpc::Result<()> {
 	let tx = &cx.tx().system("queue an email to a creator")?;
 	let action = ActionRow::get(tx, action).await?;
+	// What an App asked for belongs to the App's owner, but only Verily's
+	// reviewers hear that somebody appealed there.
+	if action.status == name(&ActionDefinitionStatus::Private) {
+		return Ok(());
+	}
 	let creator = Id::<AuthAccount>::from_uuid(action.creator_id);
 	let Some(profile) = Account::query()
 		.filter(|row| row.id.eq(creator))

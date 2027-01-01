@@ -3788,6 +3788,28 @@ async fn an_appeal_queues_an_email_only_when_none_will_count_it() {
 	}
 }
 
+/// What an App asks somebody for is a private action of the App's owner. They
+/// can't see an appeal there, so no email may tell them of one, not even while
+/// others wait.
+#[tokio::test]
+async fn an_appeal_about_an_apps_request_queues_no_email_to_its_owner() {
+	let world = world().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let last = leptoskit_db::now() - chrono::Duration::days(2);
+	last_email(&world, &case.creator, last).await;
+	let queued = mail_jobs(&world).await.len();
+	let sys = world.db.system("make it an App's request in a test");
+	for (status, more) in [("private", 0), ("published", 1)] {
+		let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+		status.clone_into(&mut action.status);
+		action.save(&sys).await.unwrap();
+		appeal_from(&world, &case, status).await;
+		assert_eq!(mail_jobs(&world).await.len(), queued + more, "{status}");
+		let untouched = email_at(&world, &case.creator).await == Some(last);
+		assert_eq!(untouched, more == 0, "{status}");
+	}
+}
+
 /// Two people whose appeals to one creator arrive together.
 async fn two_appeals_at_once_queue_one_email(world: World) {
 	let case = OpenAppeal::new(&world, "book market").await;
