@@ -15,6 +15,7 @@ use sha2::Digest;
 use sha2::Sha256;
 use verily_backend::MIGRATIONS;
 use verily_backend::POSTGRES_MIGRATIONS;
+use verily_backend::schema::Account;
 
 const UPGRADE: &str = "20261212T120000_leptoskit_auth";
 
@@ -199,6 +200,10 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 			Value::Bytes(vec![2]),
 		]]
 	);
+	// Whoever was there before gets these emails until they turn them off.
+	let emailed = Account::query()
+		.filter(|row| row.emails_about_appeals.eq(true) & row.appeals_email_at.is_null());
+	assert_eq!(emailed.count(&db.system("count them")).await.unwrap(), 1);
 	check_new_values(db, auth, idp).await;
 	assert!(matches!(
 		db.run_script(&format!(
@@ -353,8 +358,8 @@ async fn sqlite_gives_existing_moderation_cases_their_owner() {
 	}
 }
 
-/// The usual test database comes from today's table definitions, so a column
-/// or index a migration forgot would only be missed in production.
+/// The usual test database comes from today's table definitions, so a column,
+/// index or trigger a migration forgot would only be missed in production.
 #[tokio::test]
 async fn sqlite_migrations_build_the_tables_the_code_expects() {
 	let shape = async |db: &Db| {
@@ -362,7 +367,7 @@ async fn sqlite_migrations_build_the_tables_the_code_expects() {
 			.fetch(Statement::new(
 				"SELECT m.name || '.' || c.name || ' ' || c.type || ' ' || c.\"notnull\"
 					FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table'
-				 UNION SELECT i.sql FROM sqlite_master i WHERE i.type = 'index' AND i.sql IS NOT NULL",
+				 UNION SELECT i.sql FROM sqlite_master i WHERE i.type IN ('index', 'trigger') AND i.sql IS NOT NULL",
 				Vec::<Value>::new(),
 			))
 			.await

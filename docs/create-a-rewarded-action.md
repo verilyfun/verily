@@ -503,8 +503,8 @@ settle goes to Verily's reviewers, and larger rewards wait for one of them too.
 
 **You decide appeals.** Someone whose proof was rejected can appeal once. While
 appeals wait for you, **Create** and **Me** say how many near the top. Verily
-sends no email or notification about them, so look there now and then. Open
-**Create**, then **Open appeals**:
+also emails you about new ones, at most once a day, until you turn that off at
+the bottom of the page with the appeals. Open **Create**, then **Open appeals**:
 
 1. Read what they wrote, and what the proof had to show.
 2. Look at every rejected photo, video, or recording. **Accept** and **Reject**

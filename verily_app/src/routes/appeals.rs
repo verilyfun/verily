@@ -31,17 +31,20 @@ use crate::follow;
 use crate::follow::Follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::model::AppealEmails;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
 use crate::moderation::Decided;
 use crate::moderation::DecidedNote;
 use crate::ops::CountWaitingAppeals;
 use crate::ops::GetAction;
+use crate::ops::GetAppealEmails;
 use crate::ops::GetRewardEscrow;
 use crate::ops::ListMyActions;
 use crate::ops::ListMyAppeals;
 use crate::ops::ListReviewAppeals;
 use crate::ops::ResolveAppeal;
+use crate::ops::SetAppealEmails;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::safety::SafetyDecisions;
@@ -215,9 +218,65 @@ pub fn Page() -> Element {
 								.class(theme::STACK),
 							)
 					},
-				)),
+				))
+				.with(emails(mutation_scope::<SetAppealEmails>())),
 		)
 		.build()
+}
+
+/// Whether Verily emails them about new appeals, and the way to change it. It's
+/// nothing while that isn't known, and where Verily can't email them.
+fn emails(save: MutationScope<SetAppealEmails, AppealEmails, FnError>) -> Option<Element> {
+	let l10n = use_l10n();
+	let query = use_visit_query(GetAppealEmails {});
+	let save = mutation(
+		"appeals.emails",
+		save.with_on_success(|args| {
+			let (emails, own) = (query_scope::<GetAppealEmails>(), GetAppealEmails {}.into());
+			// A read that began before the save can still bring the old answer.
+			args.client.cancel_queries(QueryFilter::key(&emails, &own));
+			args.client.set_query_data(&emails, own, args.data);
+		}),
+	);
+	// A failure is over with the visit.
+	remember_keyed("appeals.emails", || {
+		if save.is_error() {
+			save.reset();
+		}
+	});
+	let (says, label, on) = match query.data()? {
+		AppealEmails::On => (l10n.appeals_emails_on(), l10n.appeals_emails_stop(), true),
+		AppealEmails::Off => (
+			l10n.appeals_emails_off(),
+			l10n.appeals_emails_start(),
+			false,
+		),
+		AppealEmails::Unavailable => return None,
+	};
+	let button = if save.is_pending() {
+		chrome::Waiting(l10n.saving(), false)
+	} else {
+		chrome::Quiet::builder()
+			.label(label)
+			.on_press(move || {
+				if !save.is_pending() {
+					save.mutate(SetAppealEmails { on: !on });
+				}
+			})
+			.seed(613)
+			.build()
+	};
+	let failed = save
+		.is_error()
+		.then(|| chrome::Body(l10n.appeals_save_failed()).role(AriaRole::Alert));
+	Some(
+		View()
+			.class(theme::STACK)
+			.child(chrome::Muted(says))
+			// The button stays in its place, so it keeps the focus.
+			.child(button)
+			.children(failed),
+	)
 }
 
 /// One open appeal waiting for a reviewer or creator decision.
@@ -477,8 +536,11 @@ mod tests {
 	use std::sync::{Arc, Mutex};
 
 	use super::*;
-	use leptoskit::query::use_query_client;
+	use leptoskit::native::NativeEvent;
+	use leptoskit::query::{QueryScope, sleep, use_query_client};
 	use leptoskit::reactive::Owner;
+	use leptoskit::rpc::client::Args;
+	use leptoskit::yoga::NodeId;
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use crate::follow::tests::{go_to, leads_to};
@@ -489,7 +551,7 @@ mod tests {
 		ButtonState, Visit, any_action, any_escrow, assert_one_request_per_press, button, tester,
 	};
 	use crate::routes::Route;
-	use crate::test_runtime::{install, settle};
+	use crate::test_runtime::{advance, install, settle};
 
 	fn appeal(id: &str) -> AppealItem {
 		AppealItem {
@@ -1208,5 +1270,196 @@ mod tests {
 			"Saving…",
 			"We couldn't save that. Try again.",
 		);
+	}
+
+	const EMAILED: &str =
+		"Verily emails you about new appeals on your actions, at most once a day.";
+	const NOT_EMAILED: &str = "Verily doesn't email you about new appeals.";
+	const STOP: &str = "Don't email me";
+	const START: &str = "Email me";
+	const UNSAVED: &str = "We couldn't save that. Try again.";
+
+	fn emailed(client: &QueryClient, emails: AppealEmails) {
+		let scope = query_scope::<GetAppealEmails>();
+		client.set_query_data(&scope, GetAppealEmails {}.into(), emails);
+	}
+
+	/// The setting of somebody whom `knows` tells the page about. The server needs
+	/// a second for each change, and gives `answers` in turn.
+	fn emails_of(
+		knows: impl Fn(&QueryClient) + 'static,
+		answers: Vec<Result<AppealEmails, FnError>>,
+	) -> (WidgetTester, Arc<Mutex<Vec<bool>>>) {
+		let sent = Arc::new(Mutex::new(Vec::new()));
+		let (calls, answers) = (sent.clone(), Arc::new(Mutex::new(answers.into_iter())));
+		let scope = MutationScope::new(move |set: SetAppealEmails| {
+			calls.lock().unwrap().push(set.on);
+			let answer = answers.lock().unwrap().next().expect("an answer");
+			async move {
+				sleep(Duration::from_secs(1)).await;
+				answer
+			}
+		});
+		crate::test_runtime::set_clock(TODAY * 1000);
+		let mut knows = Some(knows);
+		let ui = tester(move || {
+			if let Some(knows) = knows.take() {
+				knows(&use_query_client());
+			}
+			View().children(emails(scope.clone()))
+		});
+		(ui, sent)
+	}
+
+	/// The node that a press on this button reaches. It keeps the focus for as
+	/// long as it's the same.
+	fn node(ui: &WidgetTester, name: &str) -> NodeId {
+		let frame = ui.find(&button(name)).unwrap().frame;
+		let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+		ui.surface().hit_test(x, y).unwrap()
+	}
+
+	fn ready(ui: &WidgetTester, name: &str) -> bool {
+		ButtonState::of(&ui.find(&button(name)).unwrap()) == ButtonState::Ready
+	}
+
+	fn alerts(ui: &WidgetTester) -> usize {
+		let alert = Finder::aria_role(AriaRole::Alert, UNSAVED);
+		ui.find_all(&alert).len()
+	}
+
+	#[test]
+	fn one_button_turns_the_emails_off_and_on_and_keeps_the_focus() {
+		let (mut ui, sent) = emails_of(
+			|client| emailed(client, AppealEmails::On),
+			vec![Ok(AppealEmails::Off), Ok(AppealEmails::On)],
+		);
+		let focus = node(&ui, STOP);
+		for (says, press, then, next, asked) in [
+			(EMAILED, STOP, NOT_EMAILED, START, &[false][..]),
+			(NOT_EMAILED, START, EMAILED, STOP, &[false, true]),
+		] {
+			ui.find(&Finder::text(says)).unwrap();
+			let pressed = node(&ui, press);
+			for _ in 0..2 {
+				ui.surface().dispatch_event(pressed, &NativeEvent::Press);
+			}
+			ui.pump();
+			let saving = ui.find(&button("Saving…")).unwrap();
+			assert_eq!(ButtonState::of(&saving), ButtonState::BUSY);
+			assert_eq!(node(&ui, "Saving…"), focus);
+			// Nothing has changed yet, and another press asks for nothing.
+			ui.find(&Finder::text(says)).unwrap();
+			let _ = ui.tap(&button("Saving…"));
+
+			advance(Duration::from_secs(1));
+			ui.pump();
+			ui.find(&Finder::text(then)).unwrap();
+			assert!(ui.find_all(&Finder::text(says)).is_empty());
+			assert!(ready(&ui, next));
+			assert_eq!(node(&ui, next), focus);
+			assert_eq!(*sent.lock().unwrap(), asked);
+			assert_eq!(alerts(&ui), 0);
+		}
+	}
+
+	#[test]
+	fn emails_that_could_not_be_turned_off_say_so_and_stay_on() {
+		let refused = Err(FnError::Network("private diagnostic".into()));
+		let (mut ui, sent) = emails_of(
+			|client| emailed(client, AppealEmails::On),
+			vec![refused, Ok(AppealEmails::Off)],
+		);
+		let focus = node(&ui, STOP);
+		ui.tap(&button(STOP)).unwrap();
+		advance(Duration::from_secs(1));
+		ui.pump();
+		assert_eq!(alerts(&ui), 1, "{}", ui.tree());
+		ui.find(&Finder::text(EMAILED)).unwrap();
+		assert!(ready(&ui, STOP));
+		assert_eq!(node(&ui, STOP), focus);
+
+		ui.tap(&button(STOP)).unwrap();
+		assert_eq!(alerts(&ui), 0, "nobody knows yet");
+		assert_eq!(node(&ui, "Saving…"), focus);
+		advance(Duration::from_secs(1));
+		ui.pump();
+		ui.find(&Finder::text(NOT_EMAILED)).unwrap();
+		assert_eq!(alerts(&ui), 0);
+		assert_eq!(*sent.lock().unwrap(), [false, false]);
+	}
+
+	#[test]
+	fn a_read_that_began_before_the_save_does_not_turn_the_emails_back_on() {
+		// It reads the setting before the change, and its answer takes longer.
+		let server = QueryScope::new(|_: Args<GetAppealEmails>| async {
+			sleep(Duration::from_secs(5)).await;
+			Ok::<_, FnError>(AppealEmails::On)
+		})
+		.with_name(query_scope::<GetAppealEmails>().name());
+		let knows = move |client: &QueryClient| {
+			client.set_query_data(&server, GetAppealEmails {}.into(), AppealEmails::On);
+			drop(client.invalidate_scope(&server));
+		};
+		let (mut ui, _) = emails_of(knows, vec![Ok(AppealEmails::Off)]);
+		ui.tap(&button(STOP)).unwrap();
+		for seconds in [1, 10] {
+			advance(Duration::from_secs(seconds));
+			ui.pump();
+			ui.find(&Finder::text(NOT_EMAILED)).unwrap();
+		}
+	}
+
+	#[test]
+	fn the_page_offers_to_change_the_emails_only_where_it_knows_about_them() {
+		for (emails, says, offers) in [
+			(Some(AppealEmails::On), Some(EMAILED), Some(STOP)),
+			(Some(AppealEmails::Off), Some(NOT_EMAILED), Some(START)),
+			(Some(AppealEmails::Unavailable), None, None),
+			// Before the server said so, and once it has refused to.
+			(None, None, None),
+		] {
+			for appeals in [vec![], vec![appeal("bridge")]] {
+				let case = format!("{emails:?} with {} appeals", appeals.len());
+				let empty = usize::from(appeals.is_empty());
+				let mut page = visit(appeals);
+				if let Some(emails) = emails {
+					emailed(&page.client, emails);
+				}
+				page.ui.pump();
+				for answered in [false, true] {
+					if answered {
+						page.answer();
+					}
+					for line in [EMAILED, NOT_EMAILED] {
+						let shown = usize::from(says == Some(line));
+						assert_eq!(page.shows(line), shown, "{case}: {line}");
+					}
+					for name in [STOP, START] {
+						let shown = usize::from(offers == Some(name));
+						assert_eq!(page.state(name).len(), shown, "{case}: {name}");
+					}
+					assert_eq!(page.shows("No appeals"), empty, "{case}");
+					assert_eq!(page.shows("Visit the bridge"), 1 - empty, "{case}");
+					assert_eq!(page.shows("We couldn't load appeals"), 0, "{case}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_failure_about_the_emails_is_over_with_the_visit() {
+		let mut page = visit(Vec::new());
+		emailed(&page.client, AppealEmails::On);
+		page.ui.pump();
+		page.press(STOP, 0);
+		assert_eq!(page.sent::<SetAppealEmails>(), 1);
+		page.answer();
+		assert_eq!(page.shows(UNSAVED), 1);
+		page.leave();
+		page.enter();
+		assert_eq!(page.shows(EMAILED), 1);
+		assert_eq!(page.shows(UNSAVED), 0);
+		assert_eq!(page.state(STOP), [ButtonState::Ready]);
 	}
 }
