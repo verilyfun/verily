@@ -285,11 +285,7 @@ fn window_view(
 	CaptureWindow {
 		movement_kind,
 		target_repetitions,
-		recording: matches!(
-			requirement.kind,
-			ActionRequirementKind::Video | ActionRequirementKind::Audio
-		)
-		.then(|| recording_limits(requirement)),
+		recording: recording_limits(requirement),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
 		motion_rule: rule,
@@ -302,10 +298,17 @@ fn window_view(
 	}
 }
 
-/// The lengths a recording for `requirement` may have. A rule without its own
-/// takes up to five minutes, the longest that any phone records.
-fn recording_limits(requirement: &ActionRequirementView) -> RecordingLimits {
+/// The lengths a recording for `requirement` may have, if it asks for one. A
+/// rule without its own takes up to five minutes, the longest that any phone
+/// records.
+pub(super) fn recording_limits(requirement: &ActionRequirementView) -> Option<RecordingLimits> {
 	const LONGEST: u32 = 300;
+	if !matches!(
+		requirement.kind,
+		ActionRequirementKind::Video | ActionRequirementKind::Audio
+	) {
+		return None;
+	}
 	let seconds = |value: Option<i64>, otherwise: u32| {
 		value
 			.and_then(|seconds| u32::try_from(seconds).ok())
@@ -313,10 +316,10 @@ fn recording_limits(requirement: &ActionRequirementView) -> RecordingLimits {
 			.unwrap_or(otherwise)
 	};
 	let min_seconds = seconds(requirement.min_duration_seconds, 1);
-	RecordingLimits {
+	Some(RecordingLimits {
 		min_seconds,
 		max_seconds: seconds(requirement.max_duration_seconds, LONGEST).max(min_seconds),
-	}
+	})
 }
 
 /// The window `evidence` was captured in, when its participant can still finish

@@ -673,6 +673,8 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 		.into_iter()
 		.chain(words.instructions.into_iter().map(chrome::Muted))
 		.chain(words.checked_for.map(chrome::Muted))
+		.chain(words.length.map(chrome::Muted))
+		.chain(words.word.map(chrome::Muted))
 		.chain(words.placement.map(chrome::Muted))
 		.collect();
 	View()
@@ -846,6 +848,8 @@ mod tests {
 					target_repetitions: None,
 					motion: None,
 					quick_check: None,
+					recording: None,
+					spoken_word: false,
 				},
 				ProofNeed {
 					id: "place".into(),
@@ -858,6 +862,8 @@ mod tests {
 					target_repetitions: None,
 					motion: None,
 					quick_check: None,
+					recording: None,
+					spoken_word: false,
 				},
 			],
 			rewarded: true,
@@ -1029,6 +1035,8 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			quick_check: None,
+			recording: None,
+			spoken_word: false,
 		});
 		let (mut ui, _) = screen(item);
 		ui.resize(390.0, 844.0).unwrap();
@@ -1068,12 +1076,61 @@ mod tests {
 		use crate::model::PhoneMotion;
 		let mut item = action();
 		item.proofs[1].kind = ProofKind::Movement;
-		item.proofs[1].motion = Some(PhoneMotion::Stillness { seconds: 5 });
-		let still = "Hold the phone steady for 5 seconds";
-		let (mut ui, _) = screen(item);
-		ui.resize(390.0, 844.0).unwrap();
-		ui.pump();
-		assert_eq!(ui.find_all(&Finder::text(still)).len(), 1, "{still}");
+		for (motion, says) in [
+			(
+				PhoneMotion::Stillness { seconds: 5 },
+				"Hold the phone steady for 5 seconds",
+			),
+			(
+				PhoneMotion::Rotation { repetitions: 3 },
+				"Turn the phone 3 full circles, like a steering wheel",
+			),
+			(
+				PhoneMotion::Rotation { repetitions: 1 },
+				"Turn the phone one full circle, like a steering wheel",
+			),
+		] {
+			item.proofs[1].motion = Some(motion);
+			let (mut ui, _) = screen(item.clone());
+			ui.resize(390.0, 844.0).unwrap();
+			ui.pump();
+			assert_eq!(ui.find_all(&Finder::text(says)).len(), 1, "{says}");
+		}
+	}
+
+	#[test]
+	fn a_step_says_how_long_to_record_and_that_there_is_a_word_to_say() {
+		use crate::model::RecordingLimits;
+		let word = "Verily gives you a word to say while you record";
+		for (min_seconds, max_seconds, line) in [
+			(20, 60, Some("Record 20 to 60 seconds")),
+			(20, 300, Some("Record at least 20 seconds")),
+			(3, 60, Some("Record at most 60 seconds")),
+			// It stops by itself at the longest.
+			(20, 20, Some("Record at least 20 seconds")),
+			(3, 3, Some("Record at least 3 seconds")),
+			(1, 1, Some("Record at least 1 second")),
+			// Every recording starts with these.
+			(3, 300, None),
+			(1, 300, None),
+		] {
+			for spoken_word in [true, false] {
+				let mut item = action();
+				item.proofs.truncate(1);
+				item.proofs[0].kind = ProofKind::Audio;
+				item.proofs[0].recording = Some(RecordingLimits {
+					min_seconds,
+					max_seconds,
+				});
+				item.proofs[0].spoken_word = spoken_word;
+				let (ui, _) = screen(item);
+				let tree = ui.tree();
+				let lines = tree.matches("\"Record ").count();
+				assert_eq!(lines, usize::from(line.is_some()), "{tree}");
+				assert!(line.is_none_or(|line| tree.contains(line)), "{tree}");
+				assert_eq!(tree.contains(word), spoken_word, "{tree}");
+			}
+		}
 	}
 
 	#[test]
@@ -1501,6 +1558,8 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			quick_check: None,
+			recording: None,
+			spoken_word: false,
 		};
 		for (availability, creator, proof, reason) in [
 			(

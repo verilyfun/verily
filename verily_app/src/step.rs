@@ -19,6 +19,8 @@ use crate::model::ProofKind;
 use crate::model::ProofNeed;
 use crate::model::QuickCheckFor;
 use crate::model::QuickTask;
+use crate::model::RecordingLimits;
+use crate::model::RecordingRule;
 use crate::ops::GetProofStep;
 use crate::state::use_rpc_query;
 
@@ -33,6 +35,10 @@ pub(crate) struct Words {
 	pub instructions: Vec<String>,
 	/// What Verily looks or listens for in it, such as a thumbs up.
 	pub checked_for: Option<String>,
+	/// How long to record, when the creator cares.
+	pub length: Option<String>,
+	/// That there's a word to say while recording.
+	pub word: Option<&'static str>,
 	/// Where to put the phone so that every repetition can be counted.
 	pub placement: Option<&'static str>,
 }
@@ -61,6 +67,8 @@ impl Words {
 				.map(ToOwned::to_owned)
 				.collect(),
 			checked_for: proof.quick_check.as_ref().map(checked_for),
+			length: proof.recording.and_then(length),
+			word: proof.spoken_word.then(|| use_l10n().step_spoken_word()),
 			placement: target.map(|target| placement(target.kind)),
 		}
 	}
@@ -112,6 +120,24 @@ fn checked_for(check: &QuickCheckFor) -> String {
 	}
 }
 
+/// Nothing for the lengths that every recording starts with. A recording stops
+/// by itself at the longest, so one that has to be exactly that long only has to
+/// go on until then, also when that's as short as they come.
+fn length(limits: RecordingLimits) -> Option<String> {
+	let l10n = use_l10n();
+	let usual = RecordingRule::default();
+	let (shortest, longest) = (limits.min_seconds, limits.max_seconds);
+	let at_least = shortest > usual.min_seconds || shortest == longest;
+	let at_most = longest < usual.max_seconds && longest > shortest;
+	let (shortest, longest) = (i64::from(shortest), i64::from(longest));
+	match (at_least, at_most) {
+		(true, true) => Some(l10n.step_record_between(shortest, longest)),
+		(true, false) => Some(l10n.capture_minimum_hint(shortest)),
+		(false, true) => Some(l10n.step_record_at_most(longest)),
+		(false, false) => None,
+	}
+}
+
 pub(crate) fn placement(kind: ActionMovementKind) -> &'static str {
 	use ActionMovementKind::*;
 	let l10n = use_l10n();
@@ -133,10 +159,12 @@ pub(crate) fn placement(kind: ActionMovementKind) -> &'static str {
 
 /// The step on the capture screen. Its heading already says that this is
 /// proof, and Start works without these lines, so a failed load says nothing.
+/// `word_shown` is when the screen already has the word to say itself.
 #[component]
 pub(crate) fn Step(
 	attempt_id: String,
 	requirement_id: String,
+	word_shown: bool,
 	camera: RwSignal<Option<Camera>>,
 ) -> Element {
 	let step = use_rpc_query(move || GetProofStep {
@@ -154,6 +182,8 @@ pub(crate) fn Step(
 		.children(words.goal.map(chrome::Body))
 		.children(words.instructions.into_iter().map(chrome::Body))
 		.children(words.checked_for.map(chrome::Body))
+		.children(words.length.map(chrome::Body))
+		.children(words.word.filter(|_| !word_shown).map(chrome::Body))
 		.children(Fragment::new().with(words.placement.map(chrome::Muted)))
 		.child(CameraChoice(proof, camera))
 }

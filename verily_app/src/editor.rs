@@ -66,6 +66,7 @@ use self::status::tests::mutation_scope as action_scope;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::live::motion_target;
 use crate::model::ActionDraftSuggestion;
 use crate::model::ActionTemplateItem;
 use crate::model::DraftFunding;
@@ -1559,21 +1560,12 @@ fn motion_picker(
 			.seed(if increase { 275 } else { 274 })
 			.build()
 	};
-	picker
-		.child(chrome::Body(match target {
-			Rotation { repetitions } => l10n.capture_motion_target_rotation(
-				i64::from(repetitions),
-				l10n.capture_motion_axis_yaw(),
-			),
-			Shake { repetitions } => l10n.capture_motion_target_shake(i64::from(repetitions)),
-			Stillness { seconds } => l10n.capture_motion_target_stillness(i64::from(seconds)),
-		}))
-		.child(
-			View()
-				.class(theme::ROW)
-				.child(step(false))
-				.child(step(true)),
-		)
+	picker.child(chrome::Body(motion_target(target))).child(
+		View()
+			.class(theme::ROW)
+			.child(step(false))
+			.child(step(true)),
+	)
 }
 
 #[cfg(test)]

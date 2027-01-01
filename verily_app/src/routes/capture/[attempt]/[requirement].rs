@@ -1058,11 +1058,14 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		.children(
 			Fragment::new()
 				.with(top)
-				.with(
-					phase.get().can_start().then(|| {
-						step::Step(route.attempt.clone(), route.requirement.clone(), camera)
-					}),
-				)
+				.with(phase.get().can_start().then(|| {
+					step::Step(
+						route.attempt.clone(),
+						route.requirement.clone(),
+						word.is_some(),
+						camera,
+					)
+				}))
 				.with(coaching)
 				// The step above says it before a try, and after one that failed.
 				.with(
@@ -2922,8 +2925,9 @@ mod tests {
 	/// App, or put the phone down in between.
 	#[test]
 	fn the_step_is_said_before_capturing_and_goes_once_it_starts() {
+		const A_WORD: &str = "Verily gives you a word to say while you record";
 		crate::test_runtime::install();
-		let step = |phase: Phase, movement: Option<&str>| {
+		let step = |phase: Phase, movement: Option<&str>, word: Option<&str>| {
 			let client = QueryClient::new();
 			client.set_query_data(
 				&query_scope::<GetProofStep>(),
@@ -2943,29 +2947,46 @@ mod tests {
 					target_repetitions: movement.map(|_| 10),
 					motion: None,
 					quick_check: None,
+					recording: Some(RecordingLimits {
+						min_seconds: 20,
+						max_seconds: 60,
+					}),
+					spoken_word: true,
 				},
 			);
 			let store = crate::state::Store::default();
-			render_capture(&store, &client, phase, "video", None, None).0
+			render_capture(&store, &client, phase, "video", None, word).0
 		};
-		let creator = ["Down by the river", "Wear a hat.", "Face the bridge."];
+		let always = [
+			"Down by the river",
+			"Wear a hat.",
+			"Face the bridge.",
+			"Record 20 to 60 seconds",
+			A_WORD,
+		];
 		let counted = [
 			"10 squats",
 			"Side view · keep your hips, knees and ankles in frame",
 		];
 		for phase in [Phase::Ready, Phase::Failed] {
-			let ui = step(phase.clone(), Some("squats"));
-			for text in creator.iter().chain(&counted) {
+			let ui = step(phase.clone(), Some("squats"), None);
+			for text in always.iter().chain(&counted) {
 				assert!(ui.find(&Finder::text(*text)).is_ok(), "{}", ui.tree());
 			}
 			// One that this build doesn't know is still a video to record.
-			let ui = step(phase, Some("cartwheels"));
-			for text in creator {
+			let ui = step(phase, Some("cartwheels"), None);
+			for text in always {
 				assert!(ui.find(&Finder::text(text)).is_ok(), "{}", ui.tree());
 			}
 			assert!(!ui.tree().contains("Side view"));
 		}
-		let ui = step(Phase::Working, Some("squats"));
+		// The word itself says it better, where it's shown.
+		for (phase, shown) in [(Phase::Ready, true), (Phase::Failed, false)] {
+			let ui = step(phase, None, Some("anchor"));
+			assert_eq!(ui.tree().contains("Say “anchor”"), shown, "{}", ui.tree());
+			assert_eq!(ui.tree().contains(A_WORD), !shown, "{}", ui.tree());
+		}
+		let ui = step(Phase::Working, Some("squats"), None);
 		assert!(ui.find_all(&Finder::test_id("proof-step")).is_empty());
 		// Without an answer, Start is still there.
 		let (ui, _) = capture_screen(Phase::Ready, "video", None, None);
@@ -3006,6 +3027,8 @@ mod tests {
 					target_repetitions: movement.map(|_| 10),
 					motion: None,
 					quick_check: None,
+					recording: None,
+					spoken_word: false,
 				},
 			);
 			let store = crate::state::Store::default();

@@ -2179,26 +2179,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Microphone access is off`
 	fn capture_microphone_permission_title(&self) -> &'static str;
-	/// Shown while a recording is shorter than the action allows.
+	/// Shown while a recording is shorter than the action allows, and before it as one line of a step.
 	///
 	/// `{seconds, plural, =1{Record at least 1 second} other{Record at least {seconds} seconds}}`
 	fn capture_minimum_hint(&self, seconds: i64) -> String;
-	/// Motion capture (phone sensors): axis any.
-	///
-	/// `any axis`
-	fn capture_motion_axis_any(&self) -> &'static str;
-	/// Motion capture (phone sensors): axis pitch.
-	///
-	/// `forward-flip`
-	fn capture_motion_axis_pitch(&self) -> &'static str;
-	/// Motion capture (phone sensors): axis roll.
-	///
-	/// `sideways`
-	fn capture_motion_axis_roll(&self) -> &'static str;
-	/// Motion capture (phone sensors): axis yaw.
-	///
-	/// `steering-wheel`
-	fn capture_motion_axis_yaw(&self) -> &'static str;
 	/// Motion capture (phone sensors): begin.
 	///
 	/// `Start countdown`
@@ -2315,10 +2299,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Motion target`
 	fn capture_motion_target_label(&self) -> &'static str;
-	/// Motion capture (phone sensors): target rotation.
+	/// Motion capture (phone sensors): target rotation, around the line out of the screen.
 	///
-	/// `{count, plural, =1{1 complete {axis} rotation} other{{count} complete {axis} rotations}}`
-	fn capture_motion_target_rotation(&self, count: i64, axis: &str) -> String;
+	/// `{count, plural, =1{Turn the phone one full circle, like a steering wheel} other{Turn the phone {count} full circles, like a steering wheel}}`
+	fn capture_motion_target_rotation(&self, count: i64) -> String;
 	/// Motion capture (phone sensors): target shake.
 	///
 	/// `{count, plural, =1{Shake the phone side to side once} other{Shake the phone side to side {count} times}}`
@@ -6775,6 +6759,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Title`
 	fn skribble_preview_type_title(&self) -> &'static str;
+	/// One line of a step: the longest recording the creator takes. The sibling for the shortest is captureMinimumHint.
+	///
+	/// `{seconds, plural, =1{Record at most 1 second} other{Record at most {seconds} seconds}}`
+	fn step_record_at_most(&self, seconds: i64) -> String;
+	/// One line of a step: the shortest and the longest recording the creator takes.
+	///
+	/// `Record {shortest} to {longest} seconds`
+	fn step_record_between(&self, shortest: i64, longest: i64) -> String;
+	/// One line of a step, on the action's page and right before recording: the spoken challenge, before the person knows the word.
+	///
+	/// `Verily gives you a word to say while you record`
+	fn step_spoken_word(&self) -> &'static str;
 	/// Bottom navigation: post actions and manage Apps.
 	///
 	/// `Create`
@@ -8890,18 +8886,6 @@ impl Messages for En {
 			format!("Record at least {seconds} seconds")
 		}
 	}
-	fn capture_motion_axis_any(&self) -> &'static str {
-		"any axis"
-	}
-	fn capture_motion_axis_pitch(&self) -> &'static str {
-		"forward-flip"
-	}
-	fn capture_motion_axis_roll(&self) -> &'static str {
-		"sideways"
-	}
-	fn capture_motion_axis_yaw(&self) -> &'static str {
-		"steering-wheel"
-	}
 	fn capture_motion_begin(&self) -> &'static str {
 		"Start countdown"
 	}
@@ -8996,11 +8980,11 @@ impl Messages for En {
 	fn capture_motion_target_label(&self) -> &'static str {
 		"Motion target"
 	}
-	fn capture_motion_target_rotation(&self, count: i64, axis: &str) -> String {
+	fn capture_motion_target_rotation(&self, count: i64) -> String {
 		if count == 1 {
-			format!("1 complete {axis} rotation")
+			"Turn the phone one full circle, like a steering wheel".to_owned()
 		} else {
-			format!("{count} complete {axis} rotations")
+			format!("Turn the phone {count} full circles, like a steering wheel")
 		}
 	}
 	fn capture_motion_target_shake(&self, count: i64) -> String {
@@ -12600,6 +12584,19 @@ impl Messages for En {
 	}
 	fn skribble_preview_type_title(&self) -> &'static str {
 		"Title"
+	}
+	fn step_record_at_most(&self, seconds: i64) -> String {
+		if seconds == 1 {
+			"Record at most 1 second".to_owned()
+		} else {
+			format!("Record at most {seconds} seconds")
+		}
+	}
+	fn step_record_between(&self, shortest: i64, longest: i64) -> String {
+		format!("Record {shortest} to {longest} seconds")
+	}
+	fn step_spoken_word(&self) -> &'static str {
+		"Verily gives you a word to say while you record"
 	}
 	fn tab_create(&self) -> &'static str {
 		"Create"
