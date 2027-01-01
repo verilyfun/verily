@@ -81,7 +81,7 @@ In the example:
 | Title          | Climb Arthur's Seat                                                                                           |
 | What people do | Walk to the top of Arthur's Seat and photograph the city from the summit. Go in daylight and wear good shoes. |
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/editor-action-and-place.png" alt="The form's first two sections. Under The action: the title Climb Arthur's Seat and its description. Under A place: the name Arthur's Seat, Edinburgh, a map with the pin in the middle of a hatched circle, both coordinates, and a radius of 150 m." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/editor-action-and-place.png" alt="The form's first two sections. Under The action: the title Climb Arthur's Seat and its description. Under A place: the name Arthur's Seat, Edinburgh, the buttons Use my location and Coordinates with both coordinates filled in, a map with the pin in the middle of a hatched circle, arrows that move the pin, and the radius, within 150 m of the pin, with buttons that make it smaller and larger." width="390">
 
 ## 3. Choose proof that can be checked
 
@@ -143,7 +143,7 @@ And under **Be at a place**:
 | What to call it       | Check in at the top                         |
 | What people do for it | Share your location when you reach the top. |
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/editor-proof.png" alt="The Proof section with Photo and Be there ticked. Below, Take a photo has a name, instructions, and what Verily should check, and Be at a place has a name and instructions." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/editor-proof.png" alt="The Proof section with Photo and Be there ticked. Below, Take a photo has a name, instructions, what Verily should check, and an optional quick check for a hand gesture or a thing with nothing picked. Be at a place has a name and instructions." width="390">
 
 ### Showing a venue code
 
@@ -217,7 +217,7 @@ you travel.
 - **Dates are in your own time zone**, which the form names under **When**.
   Everyone else sees them in theirs. Without a time, an action opens at midnight
   and closes at 23:59. Under each date, the form says what it understood, such as
-  "Sunday 31 January 2027, 23:59, in 36 days". If the app can't tell where you
+  "Sunday 31 January, 23:59, in 30 days". If the app can't tell where you
   are, the form says "Times are in UTC." and puts "UTC" after every time.
 - **Most completions (optional)** stops the action after that many approved
   completions.
@@ -290,7 +290,7 @@ In the example:
 
 The amounts only show the arithmetic. They aren't a suggestion of what to pay.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/editor-when-and-reward.png" alt="The When and Reward sections: Once and Straight away are selected, it closes on Sunday 31 January 2027 at 23:59 UTC or after 25 completions, 2 USDC for each of 25 payouts gives the line You lock 50 USDC in escrow, and the payouts end when it closes. Below are the notes that rewards use Solana's test network, so this USDC has no value, and that funding needs Verily on an Android phone with a Solana wallet app." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/editor-when-and-reward.png" alt="The When and Reward sections: Once and Straight away are selected, it closes on Sunday 31 January at 23:59, in 30 days, or after 25 completions, 2 USDC for each of 25 payouts gives the line You lock 50 USDC in escrow, and the payouts end when it closes. Below are the notes that rewards use Solana's test network, so this USDC has no value, and that funding needs Verily on an Android phone with a Solana wallet app." width="390">
 
 ## 7. Save, fund, and publish
 
@@ -307,6 +307,9 @@ Do these in order. Each step needs the one before it.
    is funded, every field is fixed, not only the reward. People are owed what the
    action said when you locked the money, so to change anything after that you
    need a new action.
+
+   <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/action-page-preview.png" alt="The preview of Climb Arthur's Seat: This is your action says that this is what people will see once it's live and that only you can see it for now, next to the button Edit. Below are the description, closes 31 January, be within 150 m of the pin, the two proofs, and 2 USDC with 25 rewards left and the note that the reward needs funding before the action can go live. Start is off, because you have to publish it first." width="390">
+
 3. **Select Fund reward** in the Android app and approve the transaction in
    your wallet. If you wrote the draft on a computer, scan the code under
    **Reward** with that phone. If its browser opens, select **Open the Verily
@@ -359,11 +362,11 @@ explains who can move it and when.
 
 This is the example once it's funded:
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the notes Funding has started, so these terms are fixed, and Your reward is in escrow, and Publish as the main button." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the notes Funding has started, so these terms are fixed, and Your reward is in escrow, and Preview next to Publish, the main button." width="390">
 
 And this is the question after you select **Publish**:
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/publish-question.png" alt="The question Publish Climb Arthur's Seat, which says that it goes live with its reward, that everyone will be able to see it, and that its details can't change after that, with the buttons Cancel and Publish now." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/publish-question.png" alt="The question Publish Climb Arthur's Seat, which says that it goes live with its reward, that everyone will be able to see it, and that its details can't change after that, with the buttons Cancel and Publish now." width="390">
 
 ### If funding doesn't finish
 
@@ -429,7 +432,7 @@ button that opens the action in the app. To be paid, they link a wallet under
 
 Look at the page as they will: in **Create**, select **View action**.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers and the Copy link button, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, 2 USDC in escrow with 22 rewards left, and the button Open the Verily app." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers and the Copy link button, the Your reward card, open until 31 January, be within 150 m of the pin, the two proofs, 2 USDC in escrow with 22 rewards left, and the button Open the Verily app." width="390">
 
 Then try it yourself, in the phone app. You can do your own action, unless your
 own App confirms it. It's a real completion, so it uses one of your payouts.
@@ -439,12 +442,12 @@ own App confirms it. It's a real completion, so it uses one of your payouts.
 Open **Create**. Under **Your actions**, each published action has one line that
 says how it's going, such as "5 people started, 3 verified completions".
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/create-list.png" alt="The Create page: a card that says 1 appeal is waiting for your answer, with Open appeals, and below it Climb Arthur's Seat, which is live and has its reward locked in escrow, with 5 people started and 3 verified completions." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/create-list.png" alt="The Create page: a card that says 1 appeal is waiting for your answer, with Open appeals, and below it Climb Arthur's Seat, which is live and has its reward locked in escrow, with 5 people started and 3 verified completions." width="390">
 
 For more, select **View action**. Only you see the numbers under
 **This is your action**:
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/action-page-uptake.png" alt="The creator's numbers for Climb Arthur's Seat: 5 people started, 1 attempt being checked, 3 verified completions, 1 attempt not accepted, and 3 of 25 rewards taken, with the buttons Details and Copy link." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/action-page-uptake.png" alt="The creator's numbers for Climb Arthur's Seat: 5 people started, 1 attempt being checked, 3 verified completions, 1 attempt not accepted, and 3 of 25 rewards taken, with the buttons Details and Copy link." width="390">
 
 | Line                    | What it means                                                                                                       |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -530,7 +533,7 @@ only while a payout is left and the refund date hasn't passed.
 After you accept, one of Verily's reviewers may still look at the proof before
 it counts and earns the reward.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you: when it was sent, the participant's words, what the photo had to show, the photo itself with low cloud above the rooftops of a city, a Reload proof button, a filled-in Your answer field, the note that accepting earns them 2 USDC, and the Accept and Reject buttons." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you: when it was sent, the participant's words, what the photo had to show, the photo itself with low cloud above the rooftops of a city, a Reload proof button, a filled-in Your answer field, the note that accepting earns them 2 USDC, and the Accept and Reject buttons." width="390">
 
 ## 10. Pause it, end it, and what happens to the money
 
@@ -552,7 +555,7 @@ reads the escrow on Solana and shows:
 - what's **left for you if nobody else earns it**
 - the date from which you can take back what's left
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/reward-card.png" alt="The Your reward card in a browser: the reward is still running, 50 USDC in escrow, 6 USDC owed to people who earned it, 44 USDC left, the date from which it can be taken back, and a note that only the wallet that funded it can do that, on an Android phone." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/reward-card.png" alt="The Your reward card in a browser: the reward is still running, 50 USDC in escrow, 6 USDC owed to people who earned it, 44 USDC left, the date from which it can be taken back, and a note that only the wallet that funded it can do that, on an Android phone." width="390">
 
 The picture shows the card in a browser, which can't open your wallet. In the
 Android app, the button **End this reward early** takes the place of the last
@@ -652,7 +655,7 @@ actions. If you post one with **App confirms** as its proof, open the App
 afterwards: **Actions this App confirms** has the key that your server sends as
 `action`, and **Send a confirmation** has an example to copy.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/app-key-copied.png" alt="The card for a new App named Walking Club: its key with the button Copy key and the word Copied beside it, its signing secret with the button Copy secret, and the button I've saved both." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/app-key-copied.png" alt="The card for a new App named Walking Club: its key with the button Copy key and the word Copied beside it, its signing secret with the button Copy secret, and the button I've saved both." width="390">
 
 If you lose the key, open the App and select **New key**, then revoke the old
 one. The page says when each key was last used, so you can see when your server
@@ -662,7 +665,7 @@ If you add a **Webhook address**, open the App and select **Send a test**. Veril
 calls the saved address at once, and the page says what your server answered or
 why the call failed.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-30/app-page.png" alt="The top of the page for the App named Walking Club: its name and webhook address with the buttons Save changes, Send a test and Rotate secret, its key with when it was made, No use recorded, and the buttons Revoke and New key, and the App ID with the button Copy App ID." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/app-page.png" alt="The top of the page for the App named Walking Club: its name and webhook address with the buttons Save changes, Send a test and Rotate secret, its key with when it was made, No use recorded, and the buttons Revoke and New key, and the App ID with the button Copy App ID." width="390">
 
 ### Run an action
 
