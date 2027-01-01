@@ -551,7 +551,7 @@ impl Funding {
 }
 
 /// Whether the reward has an `amount`, right or wrong.
-fn is_written(amount: &str) -> bool {
+pub(super) fn is_written(amount: &str) -> bool {
 	!amount.trim().is_empty()
 }
 

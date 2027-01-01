@@ -170,6 +170,15 @@ impl Schedule {
 		self.zone_open.set(false);
 	}
 
+	/// The server refused the time zone that was `sent`. Somebody who chose "Once"
+	/// since doesn't see that, and nothing would say so when they come back to it.
+	pub fn refuse_zone(self, sent: &Typed) {
+		let is_hidden = self.recurrence.get() == DraftRecurrence::Once;
+		if is_hidden && sent.recurrence == DraftRecurrence::Daily && self.zone.get() == sent.zone {
+			self.zone.set(None);
+		}
+	}
+
 	/// The time zone chosen for an action that happens daily, if any was. This is
 	/// all that [`suggest`](Self::suggest) replaces.
 	pub fn daily(self) -> Option<Option<String>> {

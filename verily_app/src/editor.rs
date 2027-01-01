@@ -56,6 +56,7 @@ use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use verily_ink::sketches;
 
+use self::funding::is_written;
 use self::notice::Way;
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
 use self::proofs::Proofs;
@@ -194,7 +195,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// went through after all. Once anything else is typed, the focus is there.
 	let at_button = remember(&format!("{key}.at_button"), || None);
 	// What was typed when the form was last sent.
-	let sent_form = remember(&format!("{key}.sent_form"), || None);
+	let sent_form = remember(&format!("{key}.sent_form"), || None::<(Written, Beside)>);
 	// How far a press on Preview is, while its save is on its way.
 	let previewing = remember(&format!("{key}.previewing"), || None);
 	let saved_form = status::Saved::new(&key);
@@ -705,10 +706,15 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		if can_change() && !found.is_empty() {
 			// What was refused can be gone from the form by now. What's there instead
 			// isn't known to be wrong, only not saved.
-			let now = typed();
+			let (then, now) = (sent_form.get(), typed());
+			if code == "invalidTimeZone"
+				&& let Some((_, then)) = &then
+			{
+				schedule.refuse_zone(&then.schedule);
+			}
 			let is_there = |problem: &Problem| {
-				let then = sent_form.get();
-				then.is_none_or(|then| replace::is_same_at(problem.spot, &then, &now))
+				let then = then.as_ref();
+				then.is_none_or(|then| replace::is_still_there(*problem, then, &now))
 			};
 			let left: Vec<_> = found.into_iter().filter(is_there).collect();
 			notice.set(if left.is_empty() {
@@ -1389,7 +1395,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													Spot::Amount,
 													reward.get(),
 													schedule.locked(),
-													move |next| reward.set(next.to_owned()),
+													move |next| {
+														reward.set(next.to_owned());
+														if !is_written(next) {
+															problems.clear_refused_reward();
+														}
+													},
 												)
 											}))
 											.with((!reward.get().trim().is_empty()).then(|| {

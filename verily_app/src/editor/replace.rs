@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use leptoskit::prelude::{Element, FocusRequest, Fragment, Get, Reveal, RwSignal, Set, View};
 
+use super::funding::is_written;
 use super::notice::answer;
-use super::problems::Spot;
+use super::problems::{Problem, Spot};
 use super::rules::Form;
 use super::schedule;
 use crate::chrome;
@@ -40,16 +41,23 @@ pub(super) struct Beside {
 	pub schedule: schedule::Typed,
 }
 
-/// Whether what the server refused at `spot`, when the form said `then`, is what's
-/// there `now`.
-pub(super) fn is_same_at(spot: Spot, then: &(Written, Beside), now: &(Written, Beside)) -> bool {
-	match spot {
-		Spot::MOTION => then.0.motion == now.0.motion,
-		Spot::Proofs | Spot::Proof(..) => {
-			then.0.proofs == now.0.proofs && then.0.rules == now.0.rules
-		}
-		Spot::Amount => then.1.reward == now.1.reward,
-		_ => then.1.schedule.is_same_at(spot, &now.1.schedule),
+/// Whether the form says the same `now` about a `problem` as it did `then`, when
+/// the server refused that.
+pub(super) fn is_still_there(
+	problem: Problem,
+	then: &(Written, Beside),
+	now: &(Written, Beside),
+) -> bool {
+	if problem.needs_reward() && !is_written(&now.1.reward) {
+		return false;
+	}
+	let same_proofs = then.0.proofs == now.0.proofs;
+	match problem.spot {
+		Spot::MOTION => same_proofs && then.0.motion == now.0.motion,
+		Spot::Proofs | Spot::Proof(..) => same_proofs && then.0.rules == now.0.rules,
+		// Every reward is refused there, whatever it pays.
+		Spot::Amount => true,
+		spot => then.1.schedule.is_same_at(spot, &now.1.schedule),
 	}
 }
 

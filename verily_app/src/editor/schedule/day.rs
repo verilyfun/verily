@@ -515,6 +515,30 @@ mod tests {
 		}
 	}
 
+	/// By then nobody sees the field, so nothing would say that the zone behind it
+	/// is wrong.
+	#[test]
+	fn a_zone_refused_after_a_look_at_the_other_choice_goes_too() {
+		let _here = set_zone(LAGOS);
+		for (meant, kept) in [("Mars/Olympus", LAGOS), (LONDON, LONDON)] {
+			set_clock(1_800_000_000_000);
+			let mut screen = new_action();
+			screen.press(DAILY);
+			screen.press(CHANGE);
+			enter(&mut screen, "Mars/Olympus");
+			server_answers_late::<SaveAction>(Err(FnError::Invalid("invalidTimeZone".into())));
+			screen.press(SAVE);
+			screen.settle();
+			enter(&mut screen, meant);
+			screen.press(ONCE);
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			screen.press(DAILY);
+			assert_day(&screen, kept);
+			assert_eq!(sends(&mut screen), daily(kept));
+		}
+	}
+
 	#[test]
 	fn a_funded_reward_fixes_the_day_too() {
 		let mut draft = rewarded(DraftFunding::Locked);

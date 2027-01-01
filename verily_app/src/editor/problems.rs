@@ -210,6 +210,11 @@ impl Problem {
 		Self { spot, issue }
 	}
 
+	/// Whether it's only wrong while there's a reward.
+	pub fn needs_reward(self) -> bool {
+		matches!(self.spot, Spot::Amount | Spot::Ends) || self.issue == Issue::ClosesPassed
+	}
+
 	/// Whether the pin isn't all there yet.
 	const fn lacks_pin(self) -> bool {
 		matches!(self.issue, Issue::NoPin | Issue::HalfAPin)
@@ -369,10 +374,17 @@ impl Problems {
 
 	/// Choosing other proofs answers whatever the server refused about them.
 	pub fn clear_refused_proofs(self) {
+		self.clear_refused(|problem| matches!(problem.spot, Spot::Proofs | Spot::Proof(..)));
+	}
+
+	/// Without a reward, nothing that the server refused about it is left.
+	pub fn clear_refused_reward(self) {
+		self.clear_refused(Problem::needs_reward);
+	}
+
+	fn clear_refused(self, is_settled: impl Fn(Problem) -> bool) {
 		if self.shown.get().refused {
-			self.keep(|problem| {
-				(!matches!(problem.spot, Spot::Proofs | Spot::Proof(..))).then_some(problem)
-			});
+			self.keep(|problem| (!is_settled(problem)).then_some(problem));
 		}
 	}
 
@@ -1282,7 +1294,6 @@ pub(super) mod tests {
 				CAPACITY,
 				&[(CAPACITY, "20"), (PAYOUTS, "20")],
 			),
-			("rewardsUnavailable", AMOUNT, &[(AMOUNT, "3")]),
 			(
 				"rewardEndsBeforeOpening",
 				ENDS,
@@ -1322,6 +1333,91 @@ pub(super) mod tests {
 				}
 			}
 		}
+	}
+
+	/// Its part of the form goes with the movement, and with the reward. What that
+	/// was refused for is gone then, whether it goes before the answer or after it.
+	#[test]
+	fn a_refusal_is_not_about_what_is_gone_from_the_form() {
+		type Change = fn(&mut Screen);
+		let unticks: Change = |screen| {
+			let movement = L10n::new(&[]).do_proof_motion();
+			let choice = Finder::aria_role(Role::Checkbox, movement);
+			screen.ui.tap(&choice).unwrap();
+			screen.ui.pump();
+		};
+		let empties: Change = |screen| enter(screen, AMOUNT, " ");
+		let both = "Two things to fix: Closes, Payouts end.";
+		let closes = "One thing to fix: Closes.";
+		for (code, change, says, left) in [
+			(
+				"invalidMotion",
+				unticks,
+				"One thing to fix: Movement under “Move the phone”.",
+				None,
+			),
+			(
+				"rewardEndsBeforeOpening",
+				empties,
+				"One thing to fix: Payouts end.",
+				None,
+			),
+			("rewardAfterClosing", empties, closes, None),
+			("invalidScheduleDate", empties, both, Some(closes)),
+			// Without a reward, it still closes before it opens.
+			("invalidActionWindow", empties, closes, Some(closes)),
+			(
+				"rewardsUnavailable",
+				empties,
+				"One thing to fix: Per completion (USDC).",
+				None,
+			),
+		] {
+			for is_late in [false, true] {
+				set_clock(dates::at("2026-12-26T21:00:00+00:00").timestamp_millis());
+				let mut draft = ready();
+				draft.proofs.push(ProofKind::Movement);
+				draft.motion = Some(crate::model::PhoneMotion::Shake { repetitions: 3 });
+				let mut screen = Screen::editing(DraftInput {
+					reward_amount: "2.5".into(),
+					schedule: Some(DraftSchedule {
+						closes_at: Some("2027-01-30T00:00:00Z".into()),
+						expires_at: Some("2027-01-26T00:00:00Z".into()),
+						..DraftSchedule::default()
+					}),
+					..draft
+				});
+				server_answers_late::<SaveAction>(Err(FnError::Invalid(code.into())));
+				screen.press(SAVE);
+				screen.settle();
+				if !is_late {
+					change(&mut screen);
+				}
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				if is_late {
+					assert_eq!(summary(&screen).as_deref(), Some(says), "{code}");
+					change(&mut screen);
+				}
+				assert_eq!(summary(&screen).as_deref(), left, "{code} {is_late}");
+			}
+		}
+	}
+
+	/// The server has no rewards at all, so it would refuse every other one too.
+	#[test]
+	fn a_reward_that_is_refused_stays_so_with_another_amount() {
+		set_clock(dates::at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut draft = ready();
+		draft.reward_amount = "2.5".into();
+		let mut screen = Screen::editing(draft);
+		server_answers_late::<SaveAction>(Err(FnError::Invalid("rewardsUnavailable".into())));
+		screen.press(SAVE);
+		screen.settle();
+		enter(&mut screen, AMOUNT, "3");
+		advance(Duration::from_secs(1));
+		screen.ui.pump();
+		assert!(wrong(&screen, AMOUNT).is_some());
 	}
 
 	pub(in crate::editor) fn river_club() -> VerilyAppRow {
