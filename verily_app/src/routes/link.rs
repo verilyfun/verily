@@ -6,8 +6,10 @@ use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
+use leptoskit::query::QueryHandle;
 use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::QueryScope;
 use leptoskit::query::use_query_in;
@@ -203,12 +205,12 @@ fn turned_down(error: &FnError) -> Element {
 	chrome::Card(
 		857,
 		Fragment::new()
-			.with(chrome::Title(l10n.app_link_unavailable_title()))
+			.with(title(l10n.app_link_unavailable_title()))
 			.with(chrome::Body(l10n.app_link_unavailable_body())),
 	)
 }
 
-fn decision() -> leptoskit::prelude::RwSignal<Decision> {
+fn decision() -> RwSignal<Decision> {
 	remember("link.decision", || Decision::Ready)
 }
 
@@ -252,8 +254,8 @@ fn consent(
 		if never_works(&error) {
 			return turned_down(&error);
 		}
-		return chrome::Failed(
-			l10n.app_link_load_failed_title(),
+		return chrome::failed(
+			title(l10n.app_link_load_failed_title()),
 			l10n.dialog_retry(),
 			move || {
 				details.refetch();
@@ -316,18 +318,10 @@ fn consent(
 						Decision::OpenFailed
 					}
 				}
-				Err(error) => {
-					let refused = Decision::refused(&error);
-					// Show the new name before asking again.
-					if refused == Decision::Changed {
-						details.refetch();
-					}
-					refused
-				}
+				Err(error) => Decision::refused(&error),
 			};
 			if active() {
-				status.set(next);
-				follow.answered(At::Answer);
+				show(next, status, details, follow).await;
 			}
 		});
 	};
@@ -342,6 +336,21 @@ fn consent(
 		.class(theme::STACK)
 		.children(notice.map(|message| chrome::Body(message).role(AriaRole::Alert)))
 		.child(choices)
+}
+
+/// Shows what an answer came to, and leads the focus there.
+async fn show(
+	next: Decision,
+	status: RwSignal<Decision>,
+	details: QueryHandle<AppLinkView, FnError>,
+	follow: Follow,
+) {
+	status.set(next);
+	// Only its new name tells them what they'd agree to now, so that comes first.
+	if next == Decision::Changed {
+		details.refetch().await;
+	}
+	follow.answered(At::Answer);
 }
 
 /// What an answer came to, once there is nothing left to choose. Nothing says whether
@@ -436,6 +445,7 @@ mod tests {
 
 	use super::*;
 	use crate::follow::tests::Led;
+	use crate::follow::tests::led_by_answer;
 	use crate::initial_route;
 	use crate::partner_test::{button, tester};
 	use leptoskit_testing::Finder;
@@ -537,17 +547,27 @@ mod tests {
 	#[test]
 	fn an_answer_says_what_it_came_to() {
 		let refused = |code: &str| Decision::refused(&FnError::Server(code.into()));
-		for (decision, words) in [
-			(Decision::Returned(true), "Returning you to Hiker"),
+		for (decision, title, words) in [
+			(
+				Decision::Returned(true),
+				"Returning you to Hiker",
+				"If Hiker doesn't open, switch back to it yourself.",
+			),
 			(
 				Decision::Returned(false),
+				"Not linked",
 				"Hiker wasn't linked. Nothing was shared.",
 			),
 			(
 				refused("tooManyLinks"),
+				"Too many tries for now",
 				"You've tried to link with Hiker many times. Try again later.",
 			),
-			(refused("appInactive"), "Hiker isn't available"),
+			(
+				refused("appInactive"),
+				"Hiker isn't available",
+				"It can't link accounts at the moment. Nothing was shared.",
+			),
 		] {
 			assert!(!decision.is_open(), "{words}");
 			let ui = tester(move || outcome(decision, "Hiker", |_| {}).unwrap());
@@ -555,6 +575,8 @@ mod tests {
 			let went = matches!(decision, Decision::Returned(_));
 			assert_eq!(ui.find(&button("Open Hiker")).is_ok(), went, "{words}");
 			assert!(!ui.tree().contains("is linked"));
+			let said = led_by_answer(follow, move || outcome(decision, "Hiker", |_| {}).unwrap());
+			assert_eq!(said, title);
 		}
 		let _ui = tester(move || {
 			for (decision, words) in [
@@ -595,12 +617,40 @@ mod tests {
 				let times = ui.find_all(&Finder::text(shown)).len();
 				assert_eq!(times, usize::from(shown == title), "{code}");
 			}
+			let error = FnError::Server(code.into());
+			assert_eq!(led_by_answer(follow, move || turned_down(&error)), title);
 		}
 	}
 
-	/// The page still shows the old name until the new one arrives.
+	/// The page still shows the old name until the new one arrives, and only then
+	/// leads anybody there.
 	#[test]
 	fn nobody_answers_for_a_name_that_has_changed() {
+		read_again_after_a_new_name(
+			Ok("Walker"),
+			"Walker wants to link with your Verily account",
+		);
+	}
+
+	#[test]
+	fn a_new_name_that_cannot_be_read_leads_to_what_is_wrong() {
+		for (error, title) in [
+			(
+				FnError::Network("offline".into()),
+				"We couldn't load this link",
+			),
+			(
+				FnError::Server("appInactive".into()),
+				"This app isn't available",
+			),
+		] {
+			read_again_after_a_new_name(Err(error), title);
+		}
+	}
+
+	/// Somebody answers for "Hiker" and hears that it has a new name. Then the
+	/// server says `next`, and the focus goes to `title`.
+	fn read_again_after_a_new_name(next: Result<&'static str, FnError>, title: &str) {
 		use crate::partner_test::ButtonState;
 		use leptoskit::prelude::GetUntracked;
 		use std::time::Duration;
@@ -611,22 +661,24 @@ mod tests {
 			redirect_uri: vec!["https://hiker.example/return".into()],
 			state: Vec::new(),
 		};
-		let names = Mutex::new(vec!["Walker", "Hiker"]);
+		let renamed = next.is_ok();
+		let first = Mutex::new(Some(Ok("Hiker")));
 		let server = QueryScope::new(move |args: Args<DescribeAppLink>| {
-			let app_name = names.lock().unwrap().pop().unwrap();
-			let view = AppLinkView {
+			let name = first.lock().unwrap().take().unwrap_or_else(|| next.clone());
+			let view = name.map(|name| AppLinkView {
 				already_linked: false,
 				app_id: "private-app-id".into(),
-				app_name: app_name.into(),
+				app_name: name.into(),
 				redirect_uri: args.into_inner().redirect_uri,
 				state: None,
 				session_id: "session-id".into(),
-			};
+			});
 			async move {
 				leptoskit::query::sleep(Duration::from_secs(2)).await;
-				Ok::<_, FnError>(view)
+				view
 			}
 		})
+		.with_final_errors(|_| true)
 		.with_name("link");
 		let request = link.request().unwrap();
 		let nav = Navigation::new(Route::Link(link.clone()));
@@ -647,11 +699,11 @@ mod tests {
 			})
 			.get_untracked();
 			// What the page does once the server says that the name has changed.
-			let status = decision();
+			let (status, follow) = (decision(), follow());
 			refuse.lock().unwrap().get_or_insert_with(|| {
 				Box::new(move || {
-					details.refetch();
-					status.set(Decision::Changed);
+					follow.here();
+					Executor::spawn_local(show(Decision::Changed, status, details, follow));
 				}) as Box<dyn Fn() + Send>
 			});
 			consent(&link, &nav, request.clone(), "session-id")
@@ -669,10 +721,17 @@ mod tests {
 		for name in ["Link Hiker", "Don't link"] {
 			assert_eq!(state(&ui, name), ButtonState::Disabled, "{name}");
 		}
+		let mut led = Led::default();
+		assert!(led.stays(&ui), "{title}");
 		crate::test_runtime::advance(Duration::from_secs(2));
 		ui.pump();
+		assert_eq!(led.to(&ui), title);
 		for name in ["Link Walker", "Don't link"] {
-			assert_eq!(state(&ui, name), ButtonState::Ready, "{name}");
+			if renamed {
+				assert_eq!(state(&ui, name), ButtonState::Ready, "{name}");
+			} else {
+				assert!(ui.find(&button(name)).is_err(), "{name}");
+			}
 		}
 	}
 

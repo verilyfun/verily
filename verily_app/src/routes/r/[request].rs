@@ -190,7 +190,7 @@ fn unavailable() -> Element {
 	chrome::Card(
 		883,
 		Fragment::new()
-			.with(chrome::Title(l10n.verify_request_not_found_title()))
+			.with(title(l10n.verify_request_not_found_title()))
 			.with(chrome::Body(l10n.verify_request_not_found_body())),
 	)
 }
@@ -215,8 +215,8 @@ fn load(route: &VerifyRequest, navigation: &Navigation) -> Element {
 		if is_missing(&error) {
 			return unavailable();
 		}
-		return chrome::Failed(
-			l10n.verify_request_load_failed_title(),
+		return chrome::failed(
+			title(l10n.verify_request_load_failed_title()),
 			l10n.dialog_retry(),
 			move || {
 				request.refetch();
@@ -744,6 +744,7 @@ fn next_step(
 mod tests {
 	use super::*;
 	use crate::follow::tests::Led;
+	use crate::follow::tests::led_by_answer;
 	use crate::handoff::Device;
 	use crate::handoff::Phone;
 	use crate::partner_test::{button, tester};
@@ -1047,6 +1048,35 @@ mod tests {
 			shows(&ui, &[WRONG]);
 			assert_eq!(led.to(&ui), title, "{press}");
 		}
+	}
+
+	/// Most answers end here, and no call in a test gets this far.
+	#[test]
+	fn an_answer_leads_to_whatever_the_page_shows_then() {
+		for state in [
+			VerificationRequestState::Declined,
+			VerificationRequestState::Verified,
+		] {
+			let item = view(state);
+			assert_eq!(
+				led_by_answer(follow, move || returning(&item, |_| {})),
+				"Returning you to Hiker"
+			);
+		}
+		assert_eq!(
+			led_by_answer(follow, unavailable),
+			"We couldn't find this request"
+		);
+		// The connection that lost an answer can't bring the request again either.
+		crate::test_runtime::install();
+		let request = VerifyRequest {
+			request: "request-7".into(),
+		};
+		let nav = Navigation::new(request.clone());
+		assert_eq!(
+			led_by_answer(follow, move || load(&request, &nav)),
+			"We couldn't load this request"
+		);
 	}
 
 	#[test]

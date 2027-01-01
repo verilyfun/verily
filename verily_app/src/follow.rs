@@ -226,6 +226,33 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// The words that an answer leads to, when it puts `what` in the place of the
+	/// pressed button. The form is the one that `follow` leads through.
+	pub(crate) fn led_by_answer(
+		follow: fn() -> Follow,
+		what: impl Fn() -> Element + 'static,
+	) -> String {
+		crate::test_runtime::set_clock(1_000);
+		let mut ui = tester(move || {
+			let follow = follow();
+			let answer = move || {
+				follow.here();
+				follow.answered(At::Answer);
+			};
+			View()
+				.child(chrome::Quiet("Answer it", answer, false, 1))
+				.child(what())
+		});
+		// Whatever `what` has to wait for.
+		crate::test_runtime::advance(Duration::from_secs(60));
+		ui.pump();
+		let mut led = Led::default();
+		assert!(led.stays(&ui));
+		ui.tap(&button("Answer it")).unwrap();
+		ui.pump();
+		led.to(&ui)
+	}
+
 	/// Whether something with these `words` has a request for the focus.
 	pub(crate) fn leads_to(ui: &WidgetTester, words: &str) -> bool {
 		let asked = found(ui, |props| props.focus_request);
