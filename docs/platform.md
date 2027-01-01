@@ -482,17 +482,46 @@ sequenceDiagram
 
 ### Request
 
-| Field              | Notes                                                                                         |
-| ------------------ | --------------------------------------------------------------------------------------------- |
-| `kind`             | `video`, `photo`, `audio`, or `location`                                                      |
-| `instructions`     | Optional, at most 280 characters, shown to the person; passes `ModelInputSecurity`            |
-| `check`            | `captureOnly` (provenance only) or `content` (Verily also checks the instructions were met)   |
-| `place`            | Optional `{latitude, longitude, radiusMeters}`; the receipt says inside or outside, not where |
-| `liveChallenge`    | `spokenWord` (default for video and audio) or `none`                                          |
-| `shareEvidence`    | Whether the App may download the capture; the person sees this before consenting              |
-| `redirectUri`      | Must exactly match a registered redirect URI that phones can open (below)                     |
-| `state`            | Opaque, 1 to 256 bytes of UTF-8 without control characters or `\`, returned unchanged         |
-| `expiresInSeconds` | 60 to 3600                                                                                    |
+Register the address that people come back to first, under **Return addresses**
+on the App's page. Then ask from your server, because the App key must never be
+in an app or on a page:
+
+```http
+POST /api/v1/verification-requests
+Authorization: Bearer <App key>
+Verily-Timestamp: 1791820800
+Content-Type: application/json
+
+{"kind":"video","instructions":"Show your finished sourdough.","check":"content","shareEvidence":false,"redirectUri":"com.example.bakery://verily","expiresInSeconds":900,"state":"Jq3vT0c8mWzR"}
+```
+
+The answer is 201, and the person opens its `url`:
+
+```json
+{
+  "requestId": "01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
+  "url": "https://verily.fun/r/01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
+  "appUrl": "verily://r/01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
+  "status": "open",
+  "expiresAt": "2026-10-12T16:15:00Z"
+}
+```
+
+| Field              | Required       | Notes                                                                                            |
+| ------------------ | -------------- | ------------------------------------------------------------------------------------------------ |
+| `kind`             | Yes            | `video`, `photo`, `audio`, or `location`                                                         |
+| `check`            | Yes            | `captureOnly` (provenance only) or `content` (Verily also checks that the instructions were met) |
+| `shareEvidence`    | Yes            | `true` if the App wants to download the capture. The person sees this before they consent        |
+| `redirectUri`      | Yes            | Must exactly match a registered redirect URI that phones can open (below)                        |
+| `expiresInSeconds` | Yes            | 60 to 3600                                                                                       |
+| `instructions`     | For `content`  | What to show, in at most 280 characters. The person reads it; passes `ModelInputSecurity`        |
+| `place`            | For `location` | `{latitude, longitude, radiusMeters}`; the receipt says inside or outside, not where             |
+| `liveChallenge`    | No             | `spokenWord` (the default for video and audio) or `none`                                         |
+| `state`            | No             | 1 to 256 bytes of UTF-8 without control characters or `\`, returned unchanged. Always send one   |
+
+Make `state` up anew for each request, from random characters. Keep it together
+with the `requestId` for the person who is signed in to your app. It's how you
+notice that somebody came back with the answer to another person's request.
 
 The deep link carries only the request id. The Verily app loads everything
 else from the server, so a forged link can only point at a real request.
@@ -501,9 +530,9 @@ If `url` opens in a browser instead, the person can read the request and decline
 it there. To accept it they go on in the Verily app: the page has a button that
 opens it on the same phone, or a code to scan on a computer.
 
-- Combinations are checked: `place` is required for `location`; `content`,
-  `shareEvidence`, and `spokenWord` are refused for `location`, and
-  `spokenWord` for `photo`. Leave out an optional field instead of sending null.
+- Combinations are checked: `location` is refused with `content`, with
+  `spokenWord`, and with `shareEvidence` set to `true`, and `photo` with
+  `spokenWord`. Leave out an optional field instead of sending null.
 - Codes of this route: 422 `unsafe_text` or `redirect_uri_not_registered`.
   When one field is wrong, the answer also has a `field` that names it.
 - The redirect must be one that iPhone and Android will open: an `https` page on
@@ -512,8 +541,8 @@ opens it on the same phone, or a code to scan on a computer.
   Android refuses. Any other address is refused with
   `redirect_uri_not_registered` too, even when it is registered, because the
   person could not get back to the App.
-- The answer is 201
-  `{"requestId","url":"https://verily.fun/r/<id>","appUrl":"verily://r/<id>","status":"open","expiresAt"}`.
+- `appUrl` opens the Verily app without a detour through the browser, and does
+  nothing on a phone that doesn't have it. `url` always works.
 - At most 60 requests per minute per App, then 429 `rate_limited` with
   `Retry-After`. At most 20 acceptances per hour per App and person. One account
   accepts a request, once; anyone else is refused.
@@ -544,6 +573,53 @@ your location." The person can decline, which returns `status=declined`.
 If they open the link again, Verily tells them they declined it; anyone else
 who opens it is told someone already answered.
 
+### When the person comes back
+
+The phone opens your `redirectUri` with the answer behind it:
+
+```text
+com.example.bakery://verily?request_id=01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071&state=Jq3vT0c8mWzR&code=<code>
+```
+
+1. Compare `state` with the one you kept for this person. If it's another one,
+   stop there: they may have followed a link that somebody else sent them.
+   Otherwise go on with the `requestId` that you kept with it, not with the
+   `request_id` in the address. That one can be changed to an easier request that
+   they did before.
+2. If it says `status=declined` and has no `code`, the person said no.
+3. Otherwise, hand the `code` to your server. Within five minutes, it asks for the
+   receipt of your request:
+
+   ```http
+   POST /api/v1/verification-requests/01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071/receipt
+   Authorization: Bearer <App key>
+   Verily-Timestamp: 1791820900
+   Content-Type: application/json
+
+   {"code":"<code>"}
+   ```
+
+4. Read `status` in the answer, never in the address. `verified` is the only one
+   that means yes. With `pendingReview`, Verily is still checking the proof, and
+   sometimes a person has to. Tell people so, and wait for the
+   `verification_request.completed` event, or ask again with `{}`.
+
+Don't count on this step. Somebody may close Verily right after they sent their
+proof. The event tells you then, and so does asking for the receipt with `{}`,
+which needs no code and no webhook.
+
+**The link works for whoever accepts it first**, and the receipt only says that
+this person proved it. If somebody passes their link on, a friend's proof makes
+their request `verified`. Step 1 notices that when the friend comes back to your
+app, but not when the friend sends them the address with the code. The event alone
+never shows it.
+
+When it has to be the same person each time, compare `sub` in the receipt with the
+id from [linking with a deep link](#linking-participants) or from an earlier
+receipt. The same `sub` means the same Verily account as before. It doesn't say
+whose that is: somebody who had help from the start has the helper's id from the
+start. A pasted link code doesn't prove that it's theirs either.
+
 ### Receipt
 
 A JWS signed with Verily's receipt key (EdDSA), verifiable against
@@ -552,9 +628,9 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
 ```json
 {
   "iss": "https://verily.fun",
-  "aud": "<App ID>",
-  "sub": "vls_…",
-  "jti": "<requestId>",
+  "aud": "01a0b2c3-1111-7222-8333-444455556666",
+  "sub": "vls_ABCDEFGHIJKLMNOPQRSTUV",
+  "jti": "01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
   "iat": 1791820900,
   "kind": "video",
   "status": "verified",
@@ -562,20 +638,27 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
     "liveCapture": "passed",
     "deviceIntegrity": "passed",
     "captureSignature": "passed",
-    "place": "inside",
+    "place": "notChecked",
     "liveChallenge": "passed",
     "content": "passed"
   },
-  "submittedAt": "2026-10-12T08:30:12Z",
-  "evidence": { "sha256": "…", "mimeType": "video/mp4" }
+  "submittedAt": "2026-10-12T16:01:12Z",
+  "evidence": {
+    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "mimeType": "video/mp4"
+  }
 }
 ```
 
+- `aud` is the App ID from the App's page, and `jti` is the `requestId`. Both have
+  to be yours: a receipt for another App, or for another request, says nothing
+  about this one.
 - `status` is `verified`, `rejected`, `pendingReview`, `declined`, or
   `expired`. A pending receipt can be fetched again; the final one is also
   delivered as a `verification_request.completed` event. A person can appeal a
   rejection to Verily for a week. If that changes the outcome, a second event with its own
-  id carries the new receipt, so keep the newest `iat` for a `jti`.
+  id carries the new receipt. [Which of two counts](#check-a-receipts-signature)
+  is below.
 - `sub` is the same `vls_…` id the App gets from a linked account. Accepting a
   request does not link an account, and the App gets the same id for that
   person's later requests. When the person disconnects the App in Verily, the
@@ -615,6 +698,83 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   the same request again. In the rare case that the code was used all the same,
   that answers `invalid_grant`, and `{}` still gets the receipt. Finishing again
   issues a new code and invalidates the old one.
+
+### Check a receipt's signature
+
+A receipt that your server fetched from Verily, or got in an event whose
+signature is good, comes from Verily. Check the receipt's own signature when it
+reaches you any other way, for example through the phone.
+In JavaScript, with nothing but Node:
+
+```js
+import { createPublicKey, verify } from "node:crypto";
+
+/**
+ * What `receipt` says, if Verily signed it for this App. `keys` is the list in
+ * https://verily.fun/.well-known/jwks.json.
+ */
+export function readReceipt(receipt, keys, appId) {
+  const [header, claims, signature, ...more] = receipt.split(".");
+  if (!signature || more.length > 0) {
+    throw new Error("This isn't a receipt.");
+  }
+  const read = (part) => JSON.parse(Buffer.from(part, "base64url").toString());
+  const { alg, kid } = read(header);
+  const key = keys.find((key) => key.kid === kid);
+  if (
+    alg !== "EdDSA" ||
+    !key ||
+    !verify(
+      null,
+      Buffer.from(`${header}.${claims}`),
+      createPublicKey({ key, format: "jwk" }),
+      Buffer.from(signature, "base64url"),
+    )
+  ) {
+    throw new Error("Verily didn't sign this receipt.");
+  }
+  const said = read(claims);
+  if (said.iss !== "https://verily.fun" || said.aud !== appId) {
+    throw new Error("This receipt is for another App.");
+  }
+  return said;
+}
+```
+
+- **Compare `jti` with the request you made**, and then read `status`. A good
+  signature only says that Verily wrote it, also when it says `rejected`.
+- **Keep the keys** instead of fetching them for every receipt. Fetch them again
+  when none of them has the receipt's `kid`, but at most once a minute, because
+  anybody can make one up. Take them only from `https://verily.fun`, never from an
+  address in the receipt.
+- **A receipt doesn't expire.** Of two with the same `jti`, the one with the later
+  `iat` counts. It's in whole seconds, so two can have the same: then any other
+  `status` counts more than `pendingReview`.
+
+Try your own code with this receipt. It's the one above, for the App
+`01a0b2c3-1111-7222-8333-444455556666`:
+
+```js
+const receipt = [
+  "eyJhbGciOiJFZERTQSIsImtpZCI6ImNONXoxX1dpdFR0UnR6b1FzbEcxRDIyZHpjOWQwZ1FBVzdYSXg1UnYyTkUiLCJ0eXAiOiJKV1QifQ",
+  "eyJhdWQiOiIwMWEwYjJjMy0xMTExLTcyMjItODMzMy00NDQ0NTU1NTY2NjYiLCJjaGVja3MiOnsiY2FwdHVyZVNpZ25hdHVyZSI6InBhc3NlZCIsImNvbnRlbnQiOiJwYXNzZWQiLCJkZXZpY2VJbnRlZ3JpdHkiOiJwYXNzZWQiLCJsaXZlQ2FwdHVyZSI6InBhc3NlZCIsImxpdmVDaGFsbGVuZ2UiOiJwYXNzZWQiLCJwbGFjZSI6Im5vdENoZWNrZWQifSwiZXZpZGVuY2UiOnsibWltZVR5cGUiOiJ2aWRlby9tcDQiLCJzaGEyNTYiOiI5Zjg2ZDA4MTg4NGM3ZDY1OWEyZmVhYTBjNTVhZDAxNWEzYmY0ZjFiMmIwYjgyMmNkMTVkNmMxNWIwZjAwYTA4In0sImlhdCI6MTc5MTgyMDkwMCwiaXNzIjoiaHR0cHM6Ly92ZXJpbHkuZnVuIiwianRpIjoiMDFhMGIyYzQtNWQ2ZS03ZjgwLTlhMWItMmMzZDRlNWY2MDcxIiwia2luZCI6InZpZGVvIiwic3RhdHVzIjoidmVyaWZpZWQiLCJzdWIiOiJ2bHNfQUJDREVGR0hJSktMTU5PUFFSU1RVViIsInN1Ym1pdHRlZEF0IjoiMjAyNi0xMC0xMlQxNjowMToxMloifQ",
+  "WOwEvgQt2DjomD2Wdl4ZOgTwuEjiOu8uwYugKKbu7NEgprXNEEBmqjt6sb3b1tWziaQaQIOmUlOXyoUbGhk8Cw",
+].join(".");
+const keys = [
+  {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "alg": "EdDSA",
+    "use": "sig",
+    "kid": "cN5z1_WitTtRtzoQslG1D22dzc9d0gQAW7XIx5Rv2NE",
+    "x": "8PIyVPUD2RKjC2o7RyQOylghCth7LEYH4U5NIuKUsYY"
+  },
+];
+```
+
+Once your code reads it, and refuses it after you change a character in its second
+part, use the keys from `https://verily.fun`. This one is only an example, and
+Verily never signs with it.
 
 Under the hood a verification request is a private, single-use action with one
 attempt, so it uses exactly the same capture, upload, provenance, and

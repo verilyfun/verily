@@ -427,6 +427,52 @@ fn code(answer: &VerificationRequestAnswer) -> String {
 	returned(answer, DONE).pop().unwrap().1
 }
 
+/// The first JSON after `start` in `docs/platform.md`, as an App's developer
+/// copies it.
+fn documented(start: &str) -> Value {
+	let docs = include_str!("../../docs/platform.md");
+	let (_, rest) = docs.split_once(start).unwrap();
+	let json = &rest[rest.find('{').unwrap()..];
+	let mut values = serde_json::Deserializer::from_str(json).into_iter();
+	values.next().unwrap().unwrap()
+}
+
+/// A developer copies the request first, and compares the answer.
+#[tokio::test]
+async fn the_request_in_the_docs_is_answered_as_they_say() {
+	let scene = Scene::new().await;
+	let body = documented("### Request\n");
+	let uri = AddAppRedirectUri {
+		app_id: scene.app.app.id.clone(),
+		uri: body["redirectUri"].as_str().unwrap().to_owned(),
+	};
+	scene.world.call(&scene.owner.identity, uri).await.unwrap();
+	let response = post(&scene.world, &scene.app, CREATE, &body).await;
+	let mut answer = read(response, StatusCode::CREATED).await;
+	let shown = documented("The answer is 201, and the person opens its `url`:");
+	let id = answer["requestId"].as_str().unwrap().to_owned();
+	for field in ["requestId", "url", "appUrl"] {
+		let text = answer[field].as_str().unwrap();
+		answer[field] = text
+			.replace(&id, shown["requestId"].as_str().unwrap())
+			.into();
+	}
+	assert!(answer["expiresAt"].as_str().unwrap().ends_with('Z'));
+	answer["expiresAt"] = shown["expiresAt"].clone();
+	assert_eq!(answer, shown);
+}
+
+/// Every field of `value`, and of the objects in it.
+fn names(value: &Value) -> Vec<String> {
+	let object = value.as_object().unwrap();
+	let inner = object.iter().filter(|(_, value)| value.is_object());
+	let inner = inner.flat_map(|(name, value)| {
+		let fields = names(value).into_iter();
+		fields.map(move |field| format!("{name}.{field}"))
+	});
+	object.keys().cloned().chain(inner).collect()
+}
+
 fn place(body: &mut Value) {
 	body["place"] = json!({"latitude": 51.5007, "longitude": -0.1246, "radiusMeters": 80});
 }
@@ -850,6 +896,7 @@ async fn a_reviewed_recording_reaches_the_app_through_its_one_time_code() {
 		scene.verified(events[0]["receipt"].as_str().unwrap())["checks"],
 		claims["checks"]
 	);
+	assert_eq!(names(&claims), names(&documented("### Receipt\n")));
 	assert_eq!(claims["iss"], "https://verily.fun");
 	assert_eq!(claims["aud"], scene.app.app.id);
 	assert_eq!(claims["jti"], id);
