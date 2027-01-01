@@ -695,6 +695,11 @@ pub(super) mod tests {
 		}
 
 		pub fn answer(&mut self, draft: DraftInput) {
+			self.answer_before_the_page_redraws(draft);
+			self.ui.pump();
+		}
+
+		pub fn answer_before_the_page_redraws(&self, draft: DraftInput) {
 			let action_id = draft.id.clone().expect("a stored action");
 			self.owner.with(|| {
 				use_query_client().set_query_data(
@@ -703,7 +708,6 @@ pub(super) mod tests {
 					draft,
 				);
 			});
-			self.ui.pump();
 		}
 
 		/// Opens the action `id` the way its creator does, in the list.
@@ -4146,6 +4150,29 @@ pub(super) mod tests {
 		screen.settle();
 		assert_eq!(saves(), [edit(FILM, 1)]);
 		assert_eq!(sent::<PublishAction>().revision, 2);
+	}
+
+	/// A phone can hand over the press and the answer to a read before the form is
+	/// drawn again.
+	#[test]
+	fn publish_asks_nothing_about_what_went_live_elsewhere() {
+		for (status, asks) in [
+			(DraftStatus::Live, false),
+			(DraftStatus::Paused, false),
+			// The form shows this version by the time it asks.
+			(DraftStatus::Draft, true),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			screen.answer_before_the_page_redraws(DraftInput {
+				revision: Some(2),
+				..action(status)
+			});
+			screen.press_at_once(&[PUBLISH]);
+			assert_eq!(went_on(&screen, PUBLISH), asks, "{status:?}");
+			screen.settle();
+			assert_eq!(went_on(&screen, PUBLISH), asks, "{status:?}");
+		}
 	}
 
 	#[test]

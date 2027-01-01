@@ -598,6 +598,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 							preview();
 						}
 					}
+					// It can have been published elsewhere, with the same words.
+					Some(Next::Publish) if !status.get().is_draft() => {}
 					Some(Next::Publish) => publish_stored(),
 					// A reward that was saved can be funded now, above the buttons.
 					None => notice.reveal.request(),
