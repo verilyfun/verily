@@ -638,17 +638,18 @@ mod tests {
 		let docs = include_str!("../../../docs/platform.md");
 		let (_, table) = docs.split_once("| Field              | Required").unwrap();
 		let (table, _) = table.split_once("\n\n").unwrap();
-		let (mut required, mut optional) = (Vec::new(), Vec::new());
-		for row in table.lines().skip(2) {
+		let rows = table.lines().skip(2).map(|row| {
 			let mut cells = row.trim_matches('|').split('|').map(str::trim);
 			let name = cells.next().unwrap().trim_matches('`');
-			match cells.next().unwrap() {
-				"Yes" => required.push(name),
-				_ => optional.push(name),
-			}
-		}
-		assert_eq!(required, FIELDS[..REQUIRED]);
-		assert_eq!(optional, FIELDS[REQUIRED..]);
+			(name, cells.next().unwrap())
+		});
+		let (names, when): (Vec<_>, Vec<_>) = rows.unzip();
+		assert_eq!(names, FIELDS);
+		assert_eq!(when[..REQUIRED], ["Yes"; REQUIRED]);
+		assert_eq!(
+			when[REQUIRED..],
+			["For `content`", "For `location`", "No", "No"]
+		);
 	}
 
 	#[test]
