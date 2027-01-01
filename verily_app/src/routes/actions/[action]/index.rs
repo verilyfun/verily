@@ -1108,6 +1108,8 @@ mod tests {
 			(3, 60, Some("Record at most 60 seconds")),
 			// It stops by itself at the longest.
 			(20, 20, Some("Record at least 20 seconds")),
+			(3, 3, Some("Record at least 3 seconds")),
+			(1, 1, Some("Record at least 1 second")),
 			// Every recording starts with these.
 			(3, 300, None),
 			(1, 300, None),

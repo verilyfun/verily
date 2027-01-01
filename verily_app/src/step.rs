@@ -122,12 +122,12 @@ fn checked_for(check: &QuickCheckFor) -> String {
 
 /// Nothing for the lengths that every recording starts with. A recording stops
 /// by itself at the longest, so one that has to be exactly that long only has to
-/// go on until then.
+/// go on until then, also when that's as short as they come.
 fn length(limits: RecordingLimits) -> Option<String> {
 	let l10n = use_l10n();
 	let usual = RecordingRule::default();
 	let (shortest, longest) = (limits.min_seconds, limits.max_seconds);
-	let at_least = shortest > usual.min_seconds;
+	let at_least = shortest > usual.min_seconds || shortest == longest;
 	let at_most = longest < usual.max_seconds && longest > shortest;
 	let (shortest, longest) = (i64::from(shortest), i64::from(longest));
 	match (at_least, at_most) {
