@@ -554,6 +554,8 @@ mod tests {
 	/// came of it.
 	#[test]
 	fn the_focus_goes_to_how_an_appealed_attempt_stands() {
+		// A date in another year than this one says which.
+		crate::test_runtime::set_clock(1_767_225_600_000);
 		let until = Some("2026-01-03T09:00:30Z".to_owned());
 		for (status, appeal, appeal_until, said) in [
 			(
