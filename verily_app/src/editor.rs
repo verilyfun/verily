@@ -1373,50 +1373,33 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 											problems,
 											fixed,
 										)),
+								))
+								.child(chrome::Card(
+									213,
+									Fragment::new()
+										.with(section(3, l10n.editor_proof_heading(), 215))
+										.with(chrome::Muted(l10n.editor_proof_help()))
+										.with(proofs.choices(fixed, rules, problems))
+										.with(
+											View().class(theme::STACK).children(
+												proofs
+													.get()
+													.into_iter()
+													.map(|kind| {
+														rules.fields(kind, problems, &navigation)
+													})
+													.collect::<Vec<_>>(),
+											),
+										)
+										.with(proofs.get().contains(&ProofKind::Movement).then(
+											|| motion_picker(motion, keep_motion.get(), problems),
+										)),
 								)),
 						)
 						.child(
 							View()
 								.class("flex flex-col grow shrink basis-80 min-w-0")
-								.child(
-									status::part("", fixed).child(chrome::Card(
-										213,
-										Fragment::new()
-											.with(section(3, l10n.editor_proof_heading(), 215))
-											.with(chrome::Muted(l10n.editor_proof_help()))
-											.with(proofs.choices(fixed, rules, problems))
-											.with(
-												View().class(theme::STACK).children(
-													proofs
-														.get()
-														.into_iter()
-														.map(|kind| {
-															rules.fields(
-																kind,
-																problems,
-																&navigation,
-															)
-														})
-														.collect::<Vec<_>>(),
-												),
-											)
-											.with(
-												proofs.get().contains(&ProofKind::Movement).then(
-													|| {
-														motion_picker(
-															motion,
-															keep_motion.get(),
-															problems,
-														)
-													},
-												),
-											),
-									)),
-								)
-								.child(
-									status::part("mt-3", dim_terms)
-										.child(schedule.timing(problems)),
-								)
+								.child(status::part("", dim_terms).child(schedule.timing(problems)))
 								.child(
 									status::part("pt-3", dim_terms).child(chrome::RoleCard(
 										Role::Reward,
@@ -1621,22 +1604,49 @@ mod tests {
 	use crate::l10n::L10n;
 	use crate::{Navigation, Route, Shared};
 
-	#[test]
-	fn empty_and_filled_fields_keep_their_names_visible_above_the_input() {
+	/// A new action in a window this `wide`, and long enough for all of the form.
+	fn new_action(wide: f32) -> WidgetTester {
 		crate::test_runtime::install();
 		let owner = Owner::new();
 		let shared = Shared::new();
 		let nav = Navigation::new(Route::NewAction);
-		// Keep the full form in view at phone width, including the conditional terms.
-		let mut ui = WidgetTester::new(
-			move || {
-				owner.cleanup();
-				owner.with(|| crate::route(&shared, &nav))
-			},
-			320.0,
-			6000.0,
-		)
-		.unwrap();
+		let render = move || {
+			owner.cleanup();
+			owner.with(|| crate::route(&shared, &nav))
+		};
+		WidgetTester::new(render, wide, 6000.0).unwrap()
+	}
+
+	/// What people do is on the left of a wide window, and when and what for on the
+	/// right. A phone has one column in the same order.
+	#[test]
+	fn the_form_fills_both_halves_of_a_wide_window() {
+		let l = L10n::new(&[]);
+		for (wide, on_the_left) in [(390.0, 5), (1280.0, 3)] {
+			let ui = new_action(wide);
+			let parts = [
+				l.editor_basics_heading(),
+				l.welcome_promise_place_title(),
+				l.editor_proof_heading(),
+				l.editor_timing_heading(),
+				l.editor_reward_heading(),
+			]
+			.map(|part| ui.find(&Finder::text(part)).unwrap().frame);
+			let (left, right) = parts.split_at(on_the_left);
+			for column in [left, right] {
+				assert!(column.iter().is_sorted_by(|above, below| above.y < below.y));
+				assert!(column.iter().all(|part| (part.x - column[0].x).abs() < 1.0));
+			}
+			if let Some(first) = right.first() {
+				assert!(first.x > wide / 2.0 && (first.y - left[0].y).abs() < 1.0);
+			}
+		}
+	}
+
+	#[test]
+	fn empty_and_filled_fields_keep_their_names_visible_above_the_input() {
+		// A small phone. The conditional terms have fields too.
+		let mut ui = new_action(320.0);
 		let l = L10n::new(&[]);
 		let input = |label| Finder::aria_role(Role::TextBox, label);
 		ui.tap(&Finder::aria_role(Role::Button, l.editor_prompt_label()))
