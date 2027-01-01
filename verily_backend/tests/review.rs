@@ -3529,16 +3529,15 @@ fn mailing<M: Mailer + Clone>(mut world: World, mailer: Option<&M>, origin: Opti
 
 const ORIGIN: Option<&str> = Some("https://verily.test/");
 
-/// What the job for this appeal does at `now`.
-async fn mail_about(world: &World, appeal: &str, now: Timestamp) -> leptoskit_rpc::Result<()> {
-	let appeal = Id::from_uuid(appeal.parse().unwrap());
-	tell_creator(&world.db, &world.backend.0, appeal, now).await
+/// What the job for this creator does at `now`.
+async fn mail_to(world: &World, creator: &Person, now: Timestamp) -> leptoskit_rpc::Result<()> {
+	tell_creator(&world.db, &world.backend.0, creator.account(), now).await
 }
 
-/// The jobs that wait to email somebody about an appeal, oldest first.
+/// The jobs that wait to email somebody about appeals, oldest first.
 async fn mail_jobs(world: &World) -> Vec<JobRow> {
 	JobRow::query()
-		.filter(|job| job.name.eq("email_about_appeal"))
+		.filter(|job| job.name.eq("email_about_appeals"))
 		.order_by(|job| job.created_at.asc())
 		.all(&world.db.system("read the queued emails"))
 		.await
@@ -3566,7 +3565,7 @@ async fn last_email(world: &World, who: &Person, at: Timestamp) {
 }
 
 /// A new appeal to the creator of `case`, sent by somebody new.
-async fn appeal_from(world: &World, case: &OpenAppeal, name: &str) -> String {
+async fn appeal_from(world: &World, case: &OpenAppeal, name: &str) {
 	let who = world.person(&format!("{name}@example.com")).await;
 	let sys = world.db.system("reject a proof in a test");
 	let attempt = plant_rejection(&sys, case, &who, name.to_owned()).await;
@@ -3574,7 +3573,7 @@ async fn appeal_from(world: &World, case: &OpenAppeal, name: &str) -> String {
 		attempt_id: attempt.to_string(),
 		reason: "Please look again.".into(),
 	};
-	world.call(&who.identity, appeal).await.unwrap().id
+	world.call(&who.identity, appeal).await.unwrap();
 }
 
 /// Changes the one address of `who` with this statement.
@@ -3621,7 +3620,7 @@ async fn a_creator_is_emailed_how_many_appeals_wait_and_nothing_about_them() {
 		for index in 0..more {
 			appeal_from(&world, &case, &format!("more-{index}")).await;
 		}
-		mail_about(&world, &case.id, in_ten_minutes())
+		mail_to(&world, &case.creator, in_ten_minutes())
 			.await
 			.unwrap();
 		let mails = post.sent.messages();
@@ -3663,7 +3662,6 @@ async fn nobody_is_emailed_about_an_appeal_without_a_reason_or_a_way_to() {
 		"not primary",
 		"answered",
 		"for the reviewers",
-		"gone",
 	] {
 		let post = Post::default();
 		let rewards = if why == "for the reviewers" {
@@ -3715,23 +3713,18 @@ async fn nobody_is_emailed_about_an_appeal_without_a_reason_or_a_way_to() {
 						.await
 				);
 			}
-			"gone" => {
-				let mut appeal = Appeal::query().one(&sys).await.unwrap();
-				appeal.delete(&sys).await.unwrap();
-			}
 			_ => {}
 		}
-		mail_about(&world, &case.id, in_ten_minutes())
+		mail_to(&world, &case.creator, in_ten_minutes())
 			.await
 			.unwrap();
 		assert_eq!(post.sent.messages().len(), 0, "{why}");
 		// So the next appeal doesn't wait for a day.
-		let at = email_at(&world, &case.creator).await;
-		assert_eq!(at.is_some(), why == "gone", "{why}");
+		assert_eq!(email_at(&world, &case.creator).await, None, "{why}");
 		// But an email that is queued by now stays queued.
 		let later = in_ten_minutes() + chrono::Duration::hours(1);
 		last_email(&world, &case.creator, later).await;
-		mail_about(&world, &case.id, in_ten_minutes())
+		mail_to(&world, &case.creator, in_ten_minutes())
 			.await
 			.unwrap();
 		assert_eq!(email_at(&world, &case.creator).await, Some(later), "{why}");
@@ -3767,7 +3760,7 @@ async fn an_appeal_queues_an_email_only_when_none_will_count_it() {
 		let queued = mail_jobs(&world).await.len();
 		let before = leptoskit_db::now();
 		last_email(&world, &case.creator, before + last).await;
-		let appeal = appeal_from(&world, &case, name).await;
+		appeal_from(&world, &case, name).await;
 		let after = leptoskit_db::now();
 		let at = email_at(&world, &case.creator).await.unwrap();
 		match next {
@@ -3779,7 +3772,7 @@ async fn an_appeal_queues_an_email_only_when_none_will_count_it() {
 		assert_eq!(jobs[queued].run_at, at, "{name}");
 		assert_eq!(
 			jobs[queued].arguments.0,
-			serde_json::json!({ "appeal_id": appeal }),
+			serde_json::json!({ "creator": case.creator.account() }),
 			"{name}"
 		);
 		// The next one finds it queued.
@@ -3855,7 +3848,7 @@ async fn an_email_that_was_refused_is_tried_again_for_whoever_still_waits() {
 		let now = in_ten_minutes();
 		post.refuses.store(2, SeqCst);
 		for _ in 0..2 {
-			let refused = mail_about(&world, &case.id, now).await.unwrap_err();
+			let refused = mail_to(&world, &case.creator, now).await.unwrap_err();
 			// The participant's job keeps this, so it says nothing else.
 			assert!(
 				matches!(&refused, leptoskit_rpc::Error::Retry(said) if said == "emailNotSent"),
@@ -3875,7 +3868,7 @@ async fn an_email_that_was_refused_is_tried_again_for_whoever_still_waits() {
 			}
 			_ => {}
 		}
-		mail_about(&world, &case.id, now).await.unwrap();
+		mail_to(&world, &case.creator, now).await.unwrap();
 		assert_eq!(post.sent.messages().len(), sent, "{meanwhile}");
 		let jobs = mail_jobs(&world).await;
 		assert_eq!(jobs.len(), 1, "{meanwhile}");
@@ -3952,7 +3945,10 @@ async fn an_appeal_queues_one_email_for_ten_minutes_later() {
 	let [job] = jobs.as_slice() else {
 		panic!("one job: {jobs:?}")
 	};
-	assert_eq!(job.arguments.0, serde_json::json!({ "appeal_id": case.id }));
+	assert_eq!(
+		job.arguments.0,
+		serde_json::json!({ "creator": case.creator.account() })
+	);
 	let wait = chrono::Duration::minutes(10);
 	assert!(job.run_at >= before + wait && job.run_at <= leptoskit_db::now() + wait);
 

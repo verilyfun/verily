@@ -17,8 +17,6 @@ use verily_shared::ActionDefinitionStatus;
 
 use crate::schema::Account;
 use crate::schema::AccountClosureRow;
-use crate::schema::Appeal;
-use crate::schema::Attempt;
 use crate::serve::Backend;
 use crate::serve::BackendHandle;
 use crate::serve::appeal_emails::address;
@@ -37,11 +35,7 @@ const CLOSE: Duration = Duration::minutes(1);
 /// Queues the email about an appeal that is being sent, unless one is queued that
 /// will count it. Both are stored with the appeal or not at all, and two appeals
 /// at once can't both queue one, because a mutation's transaction is serializable.
-pub(crate) async fn queue_email(
-	cx: &rpc::MutationCx,
-	appeal: Id<Appeal>,
-	action: Id<ActionRow>,
-) -> rpc::Result<()> {
+pub(crate) async fn queue_email(cx: &rpc::MutationCx, action: Id<ActionRow>) -> rpc::Result<()> {
 	let tx = &cx.tx().system("queue an email to a creator")?;
 	let action = ActionRow::get(tx, action).await?;
 	// What an App asked for belongs to the App's owner, but only Verily's
@@ -68,23 +62,23 @@ pub(crate) async fn queue_email(
 		.set(|row| row.appeals_email_at, Some(at))
 		.run(tx)
 		.await?;
-	cx.enqueue(EmailAboutAppeal { appeal_id: appeal })
-		.at(at)
-		.await?;
+	cx.enqueue(EmailAboutAppeals { creator }).at(at).await?;
 	Ok(())
 }
 
-/// Emails the creator whom an appeal waits for. The tries go on for a few hours.
+/// Emails a creator whom appeals wait for. The tries go on for a few hours.
 #[rpc::job(retries = 11, backoff = exponential(30s, 60m))]
-pub(crate) async fn email_about_appeal(cx: &rpc::JobCx, appeal_id: Id<Appeal>) -> rpc::Result<()> {
+pub(crate) async fn email_about_appeals(
+	cx: &rpc::JobCx,
+	creator: Id<AuthAccount>,
+) -> rpc::Result<()> {
 	let backend = cx
 		.state::<BackendHandle>()
 		.ok_or_else(|| rpc::Error::retry("backendUnavailable"))?;
-	tell_creator(cx.db(), &backend.0, appeal_id, leptoskit_db::now()).await
+	tell_creator(cx.db(), &backend.0, creator, leptoskit_db::now()).await
 }
 
-/// What the job does at `now`. The appeal only says who the creator is. It may be
-/// answered by now while others still wait.
+/// What the job does at `now`.
 ///
 /// # Errors
 ///
@@ -92,20 +86,10 @@ pub(crate) async fn email_about_appeal(cx: &rpc::JobCx, appeal_id: Id<Appeal>) -
 pub async fn tell_creator(
 	db: &Db,
 	backend: &Backend,
-	appeal_id: Id<Appeal>,
+	creator: Id<AuthAccount>,
 	now: Timestamp,
 ) -> rpc::Result<()> {
 	let db = &db.system("email a creator about appeals");
-	let Some(appeal) = Appeal::query()
-		.filter(|row| row.id.eq(appeal_id))
-		.first(db)
-		.await?
-	else {
-		return Ok(());
-	};
-	let attempt = Attempt::get(db, appeal.attempt_id).await?;
-	let action = ActionRow::get(db, attempt.action_id).await?;
-	let creator = Id::<AuthAccount>::from_uuid(action.creator_id);
 	if !send(db, backend, creator, now).await? {
 		// No email went out, so the next appeal has no day to wait.
 		Account::update()

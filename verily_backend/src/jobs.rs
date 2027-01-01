@@ -1881,7 +1881,7 @@ pub fn link_jobs() {
 	let _ = start_payouts;
 	let _ = send_payouts;
 	let _ = expire_requests;
-	let _ = appeal_mail::email_about_appeal;
+	let _ = appeal_mail::email_about_appeals;
 	let _ = crate::events::send_events;
 }
 

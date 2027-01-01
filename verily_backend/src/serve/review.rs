@@ -914,7 +914,7 @@ pub async fn submit_appeal(
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
-	queue_email(cx, appeal.id, attempt.action_id).await?;
+	queue_email(cx, attempt.action_id).await?;
 	Ok(AppealReceipt {
 		id: appeal.id.to_string(),
 	})
