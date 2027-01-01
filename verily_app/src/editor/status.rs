@@ -868,7 +868,7 @@ pub(super) mod tests {
 		}
 
 		/// The last request for the focus, wherever it is on the page.
-		fn focus(&self) -> Option<u64> {
+		pub fn focus(&self) -> Option<u64> {
 			let page = self.ui.surface();
 			let mut left = Vec::from_iter(page.root());
 			let mut last = None;

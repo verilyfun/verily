@@ -1325,7 +1325,10 @@ pub(super) mod tests {
 	#[test]
 	fn a_look_at_what_a_quick_check_finds_leaves_the_proof_refused() {
 		let l10n = L10n::new(&[]);
-		let thing = l10n.editor_quick_check_task_object();
+		let look = |screen: &mut Screen| {
+			screen.press(l10n.editor_quick_check_task_object());
+			screen.press(l10n.editor_quick_show_all());
+		};
 		for is_late in [false, true] {
 			set_clock(dates::at("2026-12-26T21:00:00+00:00").timestamp_millis());
 			let mut screen = Screen::editing(ready());
@@ -1333,12 +1336,12 @@ pub(super) mod tests {
 			screen.press(SAVE);
 			screen.settle();
 			if !is_late {
-				screen.press(thing);
+				look(&mut screen);
 			}
 			advance(Duration::from_secs(1));
 			screen.ui.pump();
 			if is_late {
-				screen.press(thing);
+				look(&mut screen);
 			}
 			let says = summary(&screen);
 			assert_eq!(says.as_deref(), Some("One thing to fix: Proof."));
