@@ -6779,7 +6779,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Me`
 	fn tab_me(&self) -> &'static str;
-	/// Under a field for an appeal or the answer to one: it holds an invisible control character, usually from a paste.
+	/// Under a field for an appeal, the answer to one, or the note on proof or a report: it holds an invisible control character, usually from a paste.
 	///
 	/// `Part of that text can't be sent. Type it yourself instead of pasting it.`
 	fn text_unsendable(&self) -> &'static str;

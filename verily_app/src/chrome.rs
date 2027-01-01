@@ -598,14 +598,12 @@ pub fn LongField(
 		.placeholder(placeholder.unwrap_or_default())
 		.enabled(!disabled)
 		.on_change(on_change);
-	framed(
-		label.into(),
-		View()
-			.class(if disabled { "opacity-70" } else { "" })
-			.gesture(Gesture::tap().on_end(move |_| focus.request())),
-		input,
-		error,
-	)
+	let frame = if disabled {
+		View().class("opacity-70")
+	} else {
+		View().gesture(Gesture::tap().on_end(move |_| focus.request()))
+	};
+	framed(label.into(), frame, input, error)
 }
 
 /// What's wrong with a field. The id lets its input point at the words, so a

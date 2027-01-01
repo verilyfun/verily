@@ -415,11 +415,13 @@ mod tests {
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
+	use crate::follow::tests::Led;
 	use crate::model::ModerationAuditItem;
 	use crate::model::ReportedContent;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
 	use crate::state::use_rpc_query;
+	use crate::test_runtime::settle;
 
 	const APPEAL: &str = "The council reopened this crossing last week.";
 
@@ -474,9 +476,7 @@ mod tests {
 			let note = remember("note", String::new);
 			let written = Written::note("case", note, Follow::of("case"));
 			decision(&detail, written, None, 1, move |status| {
-				if written.sends() {
-					seen.lock().unwrap().push(status.to_owned());
-				}
+				seen.lock().unwrap().push(status.to_owned());
 			})
 		});
 		(ui, decided)
@@ -532,11 +532,14 @@ mod tests {
 		assert!(name.x >= 0.0 && name.x + name.width <= 390.0, "{name:?}");
 	}
 
-	/// Opens a report whose owner has appealed, and lifts the decision, which
-	/// the server refuses with `code`. The report leaves the queue then, unless
-	/// it `waits`. The queue's row is older than the report that was opened from
-	/// it.
-	fn refused(code: &'static str, waits: bool) -> (WidgetTester, Vec<ReviewModerationCase>) {
+	/// Opens a report whose owner has appealed, with the decisions that go out.
+	/// The server refuses each with `code`. The report leaves the queue then,
+	/// unless it `waits`. The queue's row is older than the report that was opened
+	/// from it.
+	fn opened(
+		code: &'static str,
+		waits: bool,
+	) -> (WidgetTester, Arc<Mutex<Vec<ReviewModerationCase>>>) {
 		let l10n = L10n::new(&[]);
 		let row = detail("open", &[]).case;
 		let sent = Arc::new(Mutex::new(Vec::new()));
@@ -584,6 +587,13 @@ mod tests {
 			)
 		});
 		ui.tap(&button(l10n.moderation_open())).unwrap();
+		(ui, sent)
+	}
+
+	/// Lifts the decision on an [`opened`] report, and waits for the refusal.
+	fn refused(code: &'static str, waits: bool) -> (WidgetTester, Vec<ReviewModerationCase>) {
+		let l10n = L10n::new(&[]);
+		let (mut ui, sent) = opened(code, waits);
 		ui.enter_text(
 			&Finder::aria_role(AriaRole::TextBox, l10n.review_note_label()),
 			"The signal is back.",
@@ -630,19 +640,29 @@ mod tests {
 	#[test]
 	fn a_note_that_is_too_long_says_so_and_decides_nothing() {
 		let l10n = L10n::new(&[]);
-		let (mut ui, decided) = deciding(appealed());
+		let (mut ui, sent) = opened("reviewNote", true);
 		let note = Finder::aria_role(AriaRole::TextBox, l10n.review_note_label());
-		ui.enter_text(&note, "a".repeat(502)).unwrap();
-		ui.tap(&button(l10n.moderation_lift())).unwrap();
-		ui.pump();
 		let said = Finder::text("Too long by 2 characters.");
-		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
-		assert!(decided.lock().unwrap().is_empty());
+		ui.enter_text(&note, "a".repeat(502)).unwrap();
+		let mut led = Led::default();
+		for way in [l10n.moderation_lift(), l10n.moderation_uphold()] {
+			ui.tap(&button(way)).unwrap();
+			settle();
+			ui.pump();
+			assert_eq!(ui.find_all(&said).len(), 1, "{way}: {}", ui.tree());
+			assert!(sent.lock().unwrap().is_empty(), "{way}");
+			led.to(&ui);
+			let field = ui.find(&note).unwrap();
+			assert_eq!(field.props.focus_request, Some(led.0), "{way}");
+		}
 		ui.enter_text(&note, "The signal is back.").unwrap();
 		ui.pump();
 		assert!(ui.find_all(&said).is_empty());
 		ui.tap(&button(l10n.moderation_lift())).unwrap();
-		assert_eq!(*decided.lock().unwrap(), ["cleared"]);
+		settle();
+		let sent = sent.lock().unwrap();
+		let sent = sent.iter().map(|sent| sent.new_status.as_str());
+		assert_eq!(sent.collect::<Vec<_>>(), ["cleared"]);
 	}
 
 	/// Its card is gone, and with it everything that the card could say.

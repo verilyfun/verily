@@ -11,6 +11,7 @@ use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::remember_keyed;
+use leptoskit::reactive::batch;
 
 use crate::chrome;
 use crate::follow::At;
@@ -25,7 +26,7 @@ use crate::model::text_problem;
 #[derive(Clone, Copy)]
 pub(crate) struct Written {
 	text: RwSignal<String>,
-	/// It lasts as long as the visit does.
+	/// It goes with the form, when that's closed or left.
 	told: RwSignal<bool>,
 	follow: Follow,
 	problem: fn(&str) -> Option<TextProblem>,
@@ -119,10 +120,13 @@ impl Written {
 				// What was said goes once it's no longer what is wrong.
 				let kind = |text: &str| (self.problem)(text).map(|p| std::mem::discriminant(&p));
 				let before = kind(&self.text.get_untracked());
-				write(next);
-				if kind(next) != before {
-					self.told.set(false);
-				}
+				// In one go, or a browser shows the new reason for a moment.
+				batch(|| {
+					write(next);
+					if kind(next) != before {
+						self.told.set(false);
+					}
+				});
 			})
 			.build()
 	}

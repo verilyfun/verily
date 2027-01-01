@@ -4,7 +4,9 @@ use verily_shared::EvidenceDecisionStatus;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ReviewError {
-	#[error("the note must be between 1 and 500 characters, none of them a control character")]
+	#[error(
+		"the note must be between 1 and 500 characters, and hold no control characters but line breaks and tabs"
+	)]
 	Note,
 	#[error("pending is not a resolution")]
 	Pending,
