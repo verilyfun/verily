@@ -863,7 +863,11 @@ pub(crate) mod tests {
 			let found = file.lines().any(|line| {
 				code ^= line.starts_with("```");
 				let words = line.trim_start_matches('#');
-				!code && words.len() < line.len() && words.trim() == heading
+				// Without a space after its signs, GitHub shows a heading as plain words.
+				!code
+					&& words.len() < line.len()
+					&& words.starts_with(' ')
+					&& words.trim() == heading
 			});
 			assert!(found, "{address}");
 		}
