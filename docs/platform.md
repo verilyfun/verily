@@ -563,6 +563,9 @@ opens it on the same phone, or a code to scan on a computer.
   `https` or the App's own reverse-domain scheme. It can't already have a
   `request_id` or `status` parameter.
 
+The App's page in Verily has this request ready to copy, under **Ask for a
+proof**.
+
 ### Consent
 
 Before anything is captured, Verily shows who is asking, what they want, and
