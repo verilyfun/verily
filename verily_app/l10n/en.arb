@@ -6877,6 +6877,16 @@
       }
     }
   },
+  "verifyRequestFollows": "Keep this page open. When you're done on your phone, it leads you back to {app}.",
+  "@verifyRequestFollows": {
+    "description": "On a computer, under the code that opens the request on a phone. The page notices what the phone did.",
+    "placeholders": {
+      "app": {
+        "type": "String",
+        "example": "Slopper"
+      }
+    }
+  },
   "verifyRequestTimeLeft": "{minutes, plural, =1{Answer within 1 minute} other{Answer within {minutes} minutes}}",
   "@verifyRequestTimeLeft": {
     "description": "How long the request still works.",

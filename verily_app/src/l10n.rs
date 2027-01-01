@@ -6915,6 +6915,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This request has expired`
 	fn verify_request_expired_title(&self) -> &'static str;
+	/// On a computer, under the code that opens the request on a phone. The page notices what the phone did.
+	///
+	/// `Keep this page open. When you're done on your phone, it leads you back to {app}.`
+	fn verify_request_follows(&self, app: &str) -> String;
 	/// Under the header: which App sent the request.
 	///
 	/// `From {app}`
@@ -12749,6 +12753,9 @@ impl Messages for En {
 	}
 	fn verify_request_expired_title(&self) -> &'static str {
 		"This request has expired"
+	}
+	fn verify_request_follows(&self, app: &str) -> String {
+		format!("Keep this page open. When you're done on your phone, it leads you back to {app}.")
 	}
 	fn verify_request_from(&self, app: &str) -> String {
 		format!("From {app}")
