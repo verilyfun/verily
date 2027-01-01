@@ -159,10 +159,12 @@ pub(crate) fn placement(kind: ActionMovementKind) -> &'static str {
 
 /// The step on the capture screen. Its heading already says that this is
 /// proof, and Start works without these lines, so a failed load says nothing.
+/// `word_shown` is when the screen already has the word to say itself.
 #[component]
 pub(crate) fn Step(
 	attempt_id: String,
 	requirement_id: String,
+	word_shown: bool,
 	camera: RwSignal<Option<Camera>>,
 ) -> Element {
 	let step = use_rpc_query(move || GetProofStep {
@@ -181,7 +183,7 @@ pub(crate) fn Step(
 		.children(words.instructions.into_iter().map(chrome::Body))
 		.children(words.checked_for.map(chrome::Body))
 		.children(words.length.map(chrome::Body))
-		.children(words.word.map(chrome::Body))
+		.children(words.word.filter(|_| !word_shown).map(chrome::Body))
 		.children(Fragment::new().with(words.placement.map(chrome::Muted)))
 		.child(CameraChoice(proof, camera))
 }

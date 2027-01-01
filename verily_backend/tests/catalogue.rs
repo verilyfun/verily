@@ -342,8 +342,6 @@ async fn a_step_says_how_to_move_the_phone() {
 	);
 }
 
-/// A card names each kind of proof, and tells only the person themselves how
-/// far they got. Counting reps on camera is movement too.
 /// Somebody who can't speak aloud where they are has to know it before they
 /// start, and so does somebody whose recording would be too short.
 #[tokio::test]
@@ -382,6 +380,8 @@ async fn a_step_says_how_long_to_record_and_whether_to_speak() {
 	assert_eq!(told.collect::<Vec<_>>(), [(20, 60, false), (3, 300, true)]);
 }
 
+/// A card names each kind of proof, and tells only the person themselves how
+/// far they got. Counting reps on camera is movement too.
 #[tokio::test]
 async fn a_card_says_what_proof_it_asks_for_and_how_far_the_viewer_got() {
 	let world = world().await;
