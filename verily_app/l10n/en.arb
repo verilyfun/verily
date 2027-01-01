@@ -2187,7 +2187,7 @@
   "@appsAskShow": {
     "description": "Button that shows the example request for a proof. The same page has the button appsGuideShow, so keep the two different."
   },
-  "appsAskValues": "Fill in your App's key at the top. You can change the instructions too.",
+  "appsAskValues": "Fill in your App's key at the top. You can change the instructions too. Put a \\ before any \", $ or ` in them.",
   "@appsAskValues": {
     "description": "Above the example request for a proof: what to change in it before it runs."
   },
@@ -8291,7 +8291,7 @@
   "@appsRedirectDuplicate": {
     "description": "The typed redirect URI is already registered."
   },
-  "appsRedirectInvalid": "Use an exact https address or your app's own scheme, such as com.example.app://verily. Wildcards, #fragments, plain http, and verily: addresses aren't allowed.",
+  "appsRedirectInvalid": "Use an exact https address on a public host, or your app's own scheme with at least two dots, such as com.example.app://verily. Phones don't open others. Wildcards, #fragments, quotation marks and brackets aren't allowed.",
   "@appsRedirectInvalid": {
     "description": "Why a redirect URI was refused."
   },

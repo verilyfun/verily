@@ -17,8 +17,7 @@ const RESERVED: [&str; 4] = [
 #[must_use]
 pub fn phones_open(address: &str) -> bool {
 	if address.len() > 512
-		|| !address.bytes().all(|b| b.is_ascii_graphic())
-		|| address.contains(['#', '\\', '*'])
+		|| !address.bytes().all(plain)
 		|| address.split('%').skip(1).any(|escape| {
 			escape
 				.get(..2)
@@ -59,6 +58,13 @@ pub fn phones_open(address: &str) -> bool {
 		&& authority.is_none_or(|host| host.split('.').all(label))
 }
 
+/// Whether both phones take this character as it is. They refuse an address with
+/// quotation marks or brackets that aren't encoded. They would take a `*`, but it
+/// reads like a wildcard, and an address is always exact.
+fn plain(b: u8) -> bool {
+	b.is_ascii_alphanumeric() || b"-._~:/?@!$&'()+,;=%".contains(&b)
+}
+
 fn public_host(authority: &str) -> bool {
 	let host = authority
 		.strip_suffix(":443")
@@ -85,6 +91,24 @@ fn label(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// What `java.net.URI` and Foundation's `URLComponents` said about each of them.
+	#[test]
+	fn only_the_characters_that_both_phones_take_are_taken() {
+		const REFUSED: &str = r##""#%*<>[\]^`{|}"##;
+		for c in ' '..='\u{7f}' {
+			let takes = c.is_ascii_graphic() && !REFUSED.contains(c);
+			for address in [
+				format!("https://a.example/x{c}y"),
+				format!("https://a.example/x?k{c}y=1"),
+				format!("com.example.app://cb/x{c}y"),
+				format!("com.example.app://cb?k=1{c}y"),
+				format!("com.example.app:/x{c}y"),
+			] {
+				assert_eq!(phones_open(&address), takes, "{address}");
+			}
+		}
+	}
 
 	#[test]
 	fn an_app_is_reached_by_a_public_page_or_its_own_scheme() {

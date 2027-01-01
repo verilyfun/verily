@@ -622,7 +622,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		None,
 		AddAppRedirectUri {
 			app_id: created_app.app.id.clone(),
-			uri: "fitquest://linked".into(),
+			uri: "com.example.fitquest://linked".into(),
 		},
 	)
 	.await
@@ -635,7 +635,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		None,
 		DescribeAppLink {
 			app: created_app.app.id.clone(),
-			redirect_uri: "fitquest://linked".into(),
+			redirect_uri: "com.example.fitquest://linked".into(),
 			state: Some(" a+b%&= ".into()),
 		},
 	)
@@ -654,7 +654,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.await
 	.unwrap();
 	let callback = url::Url::parse(&answer.redirect_to).unwrap();
-	assert_eq!(callback.scheme(), "fitquest");
+	assert_eq!(callback.scheme(), "com.example.fitquest");
 	assert_eq!(callback.host_str(), Some("linked"));
 	let mut pairs = callback.query_pairs();
 	let (key, code) = pairs.next().unwrap();
@@ -677,7 +677,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 				.body(Body::from(
 					serde_json::json!({
 						"code": code,
-						"redirectUri": "fitquest://linked",
+						"redirectUri": "com.example.fitquest://linked",
 						"externalUserId": "ext_user_42"
 					})
 					.to_string(),

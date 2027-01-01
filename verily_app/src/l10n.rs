@@ -1317,7 +1317,7 @@ pub trait Messages: Send + Sync {
 	fn apps_ask_show(&self) -> &'static str;
 	/// Above the example request for a proof: what to change in it before it runs.
 	///
-	/// `Fill in your App's key at the top. You can change the instructions too.`
+	/// ``Fill in your App's key at the top. You can change the instructions too. Put a \ before any ", $ or ` in them.``
 	fn apps_ask_values(&self) -> &'static str;
 	/// Button that returns to the Apps list.
 	///
@@ -1817,7 +1817,7 @@ pub trait Messages: Send + Sync {
 	fn apps_redirect_hint(&self) -> &'static str;
 	/// Why a redirect URI was refused.
 	///
-	/// `Use an exact https address or your app's own scheme, such as com.example.app://verily. Wildcards, #fragments, plain http, and verily: addresses aren't allowed.`
+	/// `Use an exact https address on a public host, or your app's own scheme with at least two dots, such as com.example.app://verily. Phones don't open others. Wildcards, #fragments, quotation marks and brackets aren't allowed.`
 	fn apps_redirect_invalid(&self) -> &'static str;
 	/// Label of the field for a new redirect URI.
 	///
@@ -8260,7 +8260,7 @@ impl Messages for En {
 		"Show a request"
 	}
 	fn apps_ask_values(&self) -> &'static str {
-		"Fill in your App's key at the top. You can change the instructions too."
+		"Fill in your App's key at the top. You can change the instructions too. Put a \\ before any \", $ or ` in them."
 	}
 	fn apps_back_to_apps(&self) -> &'static str {
 		"Back to your Apps"
@@ -8641,7 +8641,7 @@ impl Messages for En {
 		"com.example.app://verily"
 	}
 	fn apps_redirect_invalid(&self) -> &'static str {
-		"Use an exact https address or your app's own scheme, such as com.example.app://verily. Wildcards, #fragments, plain http, and verily: addresses aren't allowed."
+		"Use an exact https address on a public host, or your app's own scheme with at least two dots, such as com.example.app://verily. Phones don't open others. Wildcards, #fragments, quotation marks and brackets aren't allowed."
 	}
 	fn apps_redirect_label(&self) -> &'static str {
 		"Return address"
