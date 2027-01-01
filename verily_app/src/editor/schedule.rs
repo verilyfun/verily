@@ -36,6 +36,8 @@ use crate::state::remember;
 use crate::theme;
 use crate::zone;
 
+/// How many days after its end a new reward goes back to its creator.
+const REFUND_DAYS: &str = "7";
 /// The most times one reward can be paid.
 const MAX_PAYOUTS: i64 = RewardTermsDraft::MAX_PAYOUTS as i64;
 /// The most times one person can win it.
@@ -103,7 +105,7 @@ impl Schedule {
 				defaults.max_wins_per_account.to_string()
 			}),
 			expiry: Date::at_close(Spot::Ends, &format!("{key}.expiry")),
-			delay: remember(&format!("{key}.delay"), || "7".to_owned()),
+			delay: remember(&format!("{key}.delay"), || REFUND_DAYS.to_owned()),
 			funding: remember(&format!("{key}.funding"), DraftFunding::default),
 			pending: remember(&format!("{key}.funding_pending"), || false),
 			saved: remember(&format!("{key}.saved_schedule"), || None),
@@ -119,6 +121,9 @@ impl Schedule {
 			self.had_amount.set(false);
 			self.payouts.set(schedule.max_payouts.to_string());
 			self.wins.set(schedule.max_wins_per_account.to_string());
+			self.delay.set(REFUND_DAYS.to_owned());
+			self.expiry.load(None);
+			self.expiry.follow_close();
 		} else {
 			self.expiry.load(schedule.expires_at.as_deref());
 			if self.ends().is_ok_and(|end| end == self.closing()) {
@@ -1081,6 +1086,32 @@ mod tests {
 		}
 		let open = Screen::editing(rewarded(DraftFunding::Editable));
 		assert_offers(&open, Some(EITHER), "the same terms, not fixed");
+	}
+
+	#[test]
+	fn a_draft_without_a_reward_starts_its_next_one_anew() {
+		leptoskit::reactive::Owner::new().with(|| {
+			let editor = Schedule::new("test");
+			let mut terms = editor.terms("2.5", true).unwrap();
+			terms.max_payouts = 20;
+			terms.max_wins_per_account = 5;
+			terms.refund_delay_days = 30;
+			let day = std::time::Duration::from_secs(86_400);
+			let in_days = |days| (availability::now() + day * days).to_rfc3339();
+			terms.expires_at = Some(in_days(9));
+			for closes_at in [None, Some(in_days(5))] {
+				editor.load("2.5".to_owned(), terms.clone());
+				assert_eq!(editor.terms("2.5", true), Ok(terms.clone()));
+				let without = DraftSchedule {
+					closes_at,
+					..DraftSchedule::default()
+				};
+				let new = Schedule::new("new");
+				new.closes.load(without.closes_at.as_deref());
+				editor.load(String::new(), without);
+				assert_eq!(editor.terms("2.5", true), new.terms("2.5", true));
+			}
+		});
 	}
 
 	#[test]

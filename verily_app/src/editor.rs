@@ -1358,7 +1358,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 										Fragment::new()
 											.with(section(3, l10n.editor_proof_heading(), 215))
 											.with(chrome::Muted(l10n.editor_proof_help()))
-											.with(proofs.choices(fixed, problems))
+											.with(proofs.choices(fixed, rules, problems))
 											.with(
 												View().class(theme::STACK).children(
 													proofs

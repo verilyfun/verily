@@ -9,6 +9,7 @@ use leptoskit::native::FocusRequest;
 use leptoskit::native::Role;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
@@ -181,6 +182,18 @@ impl Forms {
 		}
 		forms.retain(|form| *form != Form::new(blank(form.rule.kind, self.l10n), false));
 		forms
+	}
+
+	/// For whoever chooses which proofs to ask for, and has the focus there. Nothing
+	/// that was pressed in a proof before leads it away, now or once that's back.
+	pub(super) fn stay(self) {
+		let mut forms = self.state.get_untracked();
+		if forms.iter().any(|form| form.leads) {
+			for form in &mut forms {
+				form.leads = false;
+			}
+			self.state.set(forms);
+		}
 	}
 
 	fn get(self, kind: ProofKind) -> Form {
@@ -1323,10 +1336,36 @@ mod tests {
 			let clapping = screen.ui.find(&button("Clapping")).unwrap();
 			clapping.props.focus_request
 		};
-		let before = asked(&screen);
+		assert!(asked(&screen).is_some());
 		tick(&mut screen, "Photo");
 		assert_eq!(screen.buttons(&["Person", "Clapping"]), [0, 1]);
-		assert_eq!(asked(&screen), before);
+		assert_eq!(asked(&screen), None);
+	}
+
+	/// Somebody who switches a proof off right after a press in it, or right before
+	/// one, is at its switch. They stay there, also once the proof is back.
+	#[test]
+	fn a_proof_that_was_switched_off_leads_nowhere_once_it_is_back() {
+		let l = L10n::new(&[]);
+		let (thing, remove) = (
+			l.editor_quick_check_task_object(),
+			l.editor_quick_check_remove(),
+		);
+		for (before, presses) in [
+			(vec![thing], ["Bicycle", "Video"]),
+			(vec![thing], ["Video", "Bicycle"]),
+			(vec![thing, "Bicycle"], [remove, "Video"]),
+			(vec![thing, "Bicycle"], ["Video", remove]),
+		] {
+			let case = format!("{before:?} {presses:?}");
+			let mut screen = a_video(&before);
+			let led = Led(screen.focus().unwrap_or_default());
+			screen.press_at_once(&presses);
+			assert_eq!(screen.buttons(&[thing]), [0], "{case}");
+			tick(&mut screen, "Video");
+			assert_eq!(screen.buttons(&[thing]), [1], "{case}");
+			assert!(led.stays(&screen.ui), "{case}");
+		}
 	}
 
 	/// A phone can take two presses before it draws the form again. The second goes

@@ -785,10 +785,12 @@ pub(super) mod tests {
 			self.press_at_once(&[name, name]);
 		}
 
-		/// Presses all `names` before the page redraws.
+		/// Presses all `names`, or ticks them, before the page redraws.
 		pub fn press_at_once(&mut self, names: &[&str]) {
 			for name in names {
-				let frame = self.ui.find(&button(name)).unwrap().frame;
+				let tick = Finder::aria_role(Role::Checkbox, *name);
+				let found = self.ui.find(&button(name));
+				let frame = found.or_else(|_| self.ui.find(&tick)).unwrap().frame;
 				let surface = self.ui.surface();
 				let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
 				let target = surface.hit_test(x, y).unwrap();
