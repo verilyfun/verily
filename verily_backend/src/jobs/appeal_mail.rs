@@ -16,18 +16,14 @@ use verily_rewards::schema::ActionRow;
 use verily_shared::ActionDefinitionStatus;
 
 use crate::schema::Account;
-use crate::schema::AccountClosureRow;
 use crate::serve::Backend;
 use crate::serve::BackendHandle;
-use crate::serve::appeal_emails::address;
-use crate::serve::appeal_emails::sender;
+use crate::serve::emails;
+use crate::serve::emails::APART;
+use crate::serve::emails::GATHER;
 use crate::serve::moderation::count_for_creator;
 use crate::serve::name;
 
-/// How long an appeal waits for others, so that several become one email.
-const GATHER: Duration = Duration::minutes(10);
-/// How long after one of these emails the next one goes out.
-const APART: Duration = Duration::hours(24);
 /// An email that goes out sooner than this may have counted without the appeal
 /// that is being sent now.
 const CLOSE: Duration = Duration::minutes(1);
@@ -108,42 +104,20 @@ async fn send(
 	creator: Id<AuthAccount>,
 	now: Timestamp,
 ) -> rpc::Result<bool> {
-	let Some((mailer, origin)) = sender(backend) else {
-		return Ok(false);
-	};
-	let closed = AccountClosureRow::query()
-		.filter(|row| row.account_id.eq(creator))
-		.exists(db)
-		.await?;
-	// An operator can disable an account without closing it. It can't sign in to
-	// answer then.
-	let disabled = !AuthAccount::query()
-		.filter(|row| row.id.eq(creator))
-		.filter(|row| row.disabled_at.is_null() | row.disabled_until.lte(now))
-		.exists(db)
-		.await?;
 	// Without one that they can answer, the rest are for Verily's reviewers.
 	let waiting = count_for_creator(db, backend, creator).await?;
-	if closed || disabled || waiting == 0 {
+	if waiting == 0 {
 		return Ok(false);
 	}
-	let Some(to) = address(db, creator).await? else {
-		return Ok(false);
-	};
-	// Read last, and again at every try, for somebody who has just turned them off.
-	let wanted = Account::query()
-		.filter(|row| row.id.eq(creator) & row.emails_about_appeals.eq(true))
-		.exists(db)
-		.await?;
-	if !wanted {
-		return Ok(false);
-	}
-	if let Err(error) = mailer.send(email(to, waiting, origin)).await {
-		// Our mailers say why in this, and never what they sent or to whom.
-		tracing::warn!(%error, "an email about appeals wasn't sent");
-		return Err(rpc::Error::retry("emailNotSent"));
-	}
-	Ok(true)
+	emails::send(
+		db,
+		backend,
+		creator,
+		now,
+		|profile| profile.emails_about_appeals,
+		|to, origin| email(to, waiting, origin),
+	)
+	.await
 }
 
 fn email(to: String, waiting: usize, origin: &str) -> Mail {

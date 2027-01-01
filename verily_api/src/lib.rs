@@ -389,10 +389,10 @@ pub enum AppealStatus {
 	Rejected,
 }
 
-/// Whether somebody gets an email when appeals wait for their answer.
+/// Whether somebody gets one kind of email from Verily.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum AppealEmails {
+pub enum EmailSetting {
 	On,
 	Off,
 	/// This server sends none, or the account has no address.

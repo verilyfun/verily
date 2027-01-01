@@ -27,13 +27,14 @@ use crate::appeal_proof::use_appealed;
 use crate::attempt::appeal_answer;
 use crate::availability;
 use crate::chrome;
+use crate::emails;
 use crate::follow;
 use crate::follow::Follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
-use crate::model::AppealEmails;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
+use crate::model::EmailSetting;
 use crate::moderation::Decided;
 use crate::moderation::DecidedNote;
 use crate::ops::CountWaitingAppeals;
@@ -224,58 +225,16 @@ pub fn Page() -> Element {
 		.build()
 }
 
-/// Whether Verily emails them about new appeals, and the way to change it. It's
-/// nothing while that isn't known, and where Verily can't email them.
-fn emails(save: MutationScope<SetAppealEmails, AppealEmails, FnError>) -> Option<Element> {
+/// Whether Verily emails them about new appeals, and the way to change it.
+fn emails(save: MutationScope<SetAppealEmails, EmailSetting, FnError>) -> Option<Element> {
 	let l10n = use_l10n();
-	let query = use_visit_query(GetAppealEmails {});
-	let save = mutation(
+	emails::setting(
 		"appeals.emails",
-		save.with_on_success(|args| {
-			let (emails, own) = (query_scope::<GetAppealEmails>(), GetAppealEmails {}.into());
-			// A read that began before the save can still bring the old answer.
-			args.client.cancel_queries(QueryFilter::key(&emails, &own));
-			args.client.set_query_data(&emails, own, args.data);
-		}),
-	);
-	// A failure is over with the visit.
-	remember_keyed("appeals.emails", || {
-		if save.is_error() {
-			save.reset();
-		}
-	});
-	let (says, label, on) = match query.data()? {
-		AppealEmails::On => (l10n.appeals_emails_on(), l10n.appeals_emails_stop(), true),
-		AppealEmails::Off => (
-			l10n.appeals_emails_off(),
-			l10n.appeals_emails_start(),
-			false,
-		),
-		AppealEmails::Unavailable => return None,
-	};
-	let button = if save.is_pending() {
-		chrome::Waiting(l10n.saving(), false)
-	} else {
-		chrome::Quiet::builder()
-			.label(label)
-			.on_press(move || {
-				if !save.is_pending() {
-					save.mutate(SetAppealEmails { on: !on });
-				}
-			})
-			.seed(613)
-			.build()
-	};
-	let failed = save
-		.is_error()
-		.then(|| chrome::Body(l10n.appeals_save_failed()).role(AriaRole::Alert));
-	Some(
-		View()
-			.class(theme::STACK)
-			.child(chrome::Muted(says))
-			// The button stays in its place, so it keeps the focus.
-			.child(button)
-			.children(failed),
+		GetAppealEmails {},
+		save,
+		|on| SetAppealEmails { on },
+		l10n.appeals_emails_on(),
+		l10n.appeals_emails_off(),
 	)
 }
 
@@ -1287,7 +1246,7 @@ mod tests {
 	const START: &str = "Email me";
 	const UNSAVED: &str = "We couldn't save that. Try again.";
 
-	fn emailed(client: &QueryClient, emails: AppealEmails) {
+	fn emailed(client: &QueryClient, emails: EmailSetting) {
 		let scope = query_scope::<GetAppealEmails>();
 		client.set_query_data(&scope, GetAppealEmails {}.into(), emails);
 	}
@@ -1296,7 +1255,7 @@ mod tests {
 	/// a second for each change, and gives `answers` in turn.
 	fn emails_of(
 		knows: impl Fn(&QueryClient) + 'static,
-		answers: Vec<Result<AppealEmails, FnError>>,
+		answers: Vec<Result<EmailSetting, FnError>>,
 	) -> (WidgetTester, Arc<Mutex<Vec<bool>>>) {
 		let sent = Arc::new(Mutex::new(Vec::new()));
 		let (calls, answers) = (sent.clone(), Arc::new(Mutex::new(answers.into_iter())));
@@ -1339,8 +1298,8 @@ mod tests {
 	#[test]
 	fn one_button_turns_the_emails_off_and_on_and_keeps_the_focus() {
 		let (mut ui, sent) = emails_of(
-			|client| emailed(client, AppealEmails::On),
-			vec![Ok(AppealEmails::Off), Ok(AppealEmails::On)],
+			|client| emailed(client, EmailSetting::On),
+			vec![Ok(EmailSetting::Off), Ok(EmailSetting::On)],
 		);
 		let focus = node(&ui, STOP);
 		for (says, press, then, next, asked) in [
@@ -1375,8 +1334,8 @@ mod tests {
 	fn emails_that_could_not_be_turned_off_say_so_and_stay_on() {
 		let refused = Err(FnError::Network("private diagnostic".into()));
 		let (mut ui, sent) = emails_of(
-			|client| emailed(client, AppealEmails::On),
-			vec![refused, Ok(AppealEmails::Off)],
+			|client| emailed(client, EmailSetting::On),
+			vec![refused, Ok(EmailSetting::Off)],
 		);
 		let focus = node(&ui, STOP);
 		ui.tap(&button(STOP)).unwrap();
@@ -1402,14 +1361,14 @@ mod tests {
 		// It reads the setting before the change, and its answer takes longer.
 		let server = QueryScope::new(|_: Args<GetAppealEmails>| async {
 			sleep(Duration::from_secs(5)).await;
-			Ok::<_, FnError>(AppealEmails::On)
+			Ok::<_, FnError>(EmailSetting::On)
 		})
 		.with_name(query_scope::<GetAppealEmails>().name());
 		let knows = move |client: &QueryClient| {
-			client.set_query_data(&server, GetAppealEmails {}.into(), AppealEmails::On);
+			client.set_query_data(&server, GetAppealEmails {}.into(), EmailSetting::On);
 			drop(client.invalidate_scope(&server));
 		};
-		let (mut ui, _) = emails_of(knows, vec![Ok(AppealEmails::Off)]);
+		let (mut ui, _) = emails_of(knows, vec![Ok(EmailSetting::Off)]);
 		ui.tap(&button(STOP)).unwrap();
 		for seconds in [1, 10] {
 			advance(Duration::from_secs(seconds));
@@ -1421,9 +1380,9 @@ mod tests {
 	#[test]
 	fn the_page_offers_to_change_the_emails_only_where_it_knows_about_them() {
 		for (emails, says, offers) in [
-			(Some(AppealEmails::On), Some(EMAILED), Some(STOP)),
-			(Some(AppealEmails::Off), Some(NOT_EMAILED), Some(START)),
-			(Some(AppealEmails::Unavailable), None, None),
+			(Some(EmailSetting::On), Some(EMAILED), Some(STOP)),
+			(Some(EmailSetting::Off), Some(NOT_EMAILED), Some(START)),
+			(Some(EmailSetting::Unavailable), None, None),
 			// Before the server said so, and once it has refused to.
 			(None, None, None),
 		] {
@@ -1458,7 +1417,7 @@ mod tests {
 	#[test]
 	fn a_failure_about_the_emails_is_over_with_the_visit() {
 		let mut page = visit(Vec::new());
-		emailed(&page.client, AppealEmails::On);
+		emailed(&page.client, EmailSetting::On);
 		page.ui.pump();
 		page.press(STOP, 0);
 		assert_eq!(page.sent::<SetAppealEmails>(), 1);

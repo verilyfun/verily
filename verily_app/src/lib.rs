@@ -16,6 +16,7 @@ mod camera;
 mod chrome;
 mod creator_name;
 mod editor;
+mod emails;
 mod escrow;
 mod external;
 mod follow;

@@ -66,6 +66,7 @@ use super::review::check_original;
 use super::review::decided_by_reviewer;
 use super::review::is_reviewer;
 use crate::jobs::appealed_proof_until;
+use crate::jobs::result_mail;
 use crate::schema::AccountClosureRow;
 use crate::schema::Appeal;
 use crate::schema::AppealResolutionRow;
@@ -654,6 +655,10 @@ pub async fn resolve_appeal(
 	.insert(tx)
 	.await
 	.map_err(db)?;
+	// The answer is a result of its own, whatever the attempt does now.
+	result_mail::due(tx, attempt.participant_id)
+		.await
+		.map_err(db)?;
 	Ok(appeal_item(appeal, title, Some(note.to_owned())))
 }
 

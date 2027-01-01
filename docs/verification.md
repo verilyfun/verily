@@ -808,14 +808,30 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     when Resend took the first one and its answer got lost, or when the server
     stopped right then. None is sent when all that wait are for the reviewers.
     The creator turns these emails off and on at the end of the page
-    (`set_appeal_emails`). Nobody else is emailed, and the participant isn't told
-    of the answer that way.
+    (`set_appeal_emails`). Nobody else is emailed about an appeal that waits. The
+    answer is emailed to the participant like any later result, see below.
   - Each appeal says when it was sent. In the last two weeks before the
     recording is deleted, it also says when that happens. The job that deletes
     it asks the same function (`appealed_proof_until`).
   - One answer lists 100 appeals, the oldest first. When there are more, the
     last one says so (`more_follow`), and its id opens the next ones (`after`).
     So a creator can get past a hundred that wait for a reviewer.
+- **A later result** is emailed to whoever sent the proof
+  (`verily_backend/src/jobs/result_mail.rs`).
+  - An email is due when an attempt is verified, rejected or finds the action
+    full, 10 minutes or more after it was first sent (`STILL_LOOKING`). Sooner,
+    they still have the page open. Every answer to an appeal makes one due too,
+    also when the attempt then waits for a reviewer.
+  - It goes out 10 minutes after the result, or 24 hours after the one before.
+    The results that come until then are in the same email. It says that there's
+    a result and where to read it, and nothing about what it is.
+  - The time is stored on their account in the transaction that stores the
+    result, and every minute a job is queued for each email whose time has come.
+    The job tries again like the one about appeals, so the same email can come
+    twice here too. One that is a day late is given up, and the next result makes
+    a new one due.
+  - Whoever gets them turns them off and on under **Your attempts** in **Me**
+    (`set_result_emails`).
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of

@@ -30,14 +30,16 @@ use leptoskit_db::Statement;
 use leptoskit_db::Timestamp;
 use leptoskit_db::Value;
 use leptoskit_rpc::server::jobs::JobRow;
+use leptoskit_rpc::server::jobs::JobState;
+use leptoskit_rpc::testing::TestJobs;
 use solana_kit_core::crypto::Keypair;
 use support::*;
 use uuid::Uuid;
 use verily_api::ActionFilter;
-use verily_api::AppealEmails;
 use verily_api::AppealItem;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
+use verily_api::EmailSetting;
 use verily_api::PayoutStatus;
 use verily_api::ProofKind;
 use verily_api::ProofMeasurement;
@@ -52,6 +54,7 @@ use verily_app::ops::CreateWalletLinkChallenge;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetAppealEmails;
 use verily_app::ops::GetAppealProof;
+use verily_app::ops::GetResultEmails;
 use verily_app::ops::LinkPayoutWallet;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyAppeals;
@@ -62,9 +65,11 @@ use verily_app::ops::ListReviewQueue;
 use verily_app::ops::ResolveAppeal;
 use verily_app::ops::ReviewAttempt;
 use verily_app::ops::SetAppealEmails;
+use verily_app::ops::SetResultEmails;
 use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitLiveProof;
 use verily_backend::jobs::appeal_mail::tell_creator;
+use verily_backend::jobs::result_mail::tell_participant;
 use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::Account;
 use verily_backend::schema::ActionRow;
@@ -3883,18 +3888,18 @@ async fn everybody_turns_only_their_own_emails_on_and_off() {
 	let bea = world.person("bea@example.com").await;
 	let get = || GetAppealEmails {};
 	for who in [&ada, &bea] {
-		assert_eq!(world.call(&who.identity, get()).await, Ok(AppealEmails::On));
+		assert_eq!(world.call(&who.identity, get()).await, Ok(EmailSetting::On));
 	}
 	for (on, now) in [
-		(false, AppealEmails::Off),
-		(false, AppealEmails::Off),
-		(true, AppealEmails::On),
-		(false, AppealEmails::Off),
+		(false, EmailSetting::Off),
+		(false, EmailSetting::Off),
+		(true, EmailSetting::On),
+		(false, EmailSetting::Off),
 	] {
 		let set = world.call(&ada.identity, SetAppealEmails { on }).await;
 		assert_eq!(set, Ok(now));
 		assert_eq!(world.call(&ada.identity, get()).await, Ok(now));
-		assert_eq!(world.call(&bea.identity, get()).await, Ok(AppealEmails::On));
+		assert_eq!(world.call(&bea.identity, get()).await, Ok(EmailSetting::On));
 	}
 
 	let nobody = world.anonymous();
@@ -3902,7 +3907,7 @@ async fn everybody_turns_only_their_own_emails_on_and_off() {
 	assert_unauthorized(world.call(&nobody, SetAppealEmails { on: true }).await);
 	let sys = world.db.system("close an account");
 	on_address_of(&world, &bea, "DELETE FROM auth_emails").await;
-	let none = Ok(AppealEmails::Unavailable);
+	let none = Ok(EmailSetting::Unavailable);
 	assert_eq!(world.call(&bea.identity, get()).await, none);
 	let closure = NewAccountClosureRow {
 		account_id: ada.account(),
@@ -3917,7 +3922,7 @@ async fn everybody_turns_only_their_own_emails_on_and_off() {
 		let world = mailing(support::world().await, post, origin);
 		let ada = world.person("ada@example.com").await;
 		let answer = world.call(&ada.identity, get()).await;
-		assert_eq!(answer, Ok(AppealEmails::Unavailable));
+		assert_eq!(answer, Ok(EmailSetting::Unavailable));
 	}
 }
 
@@ -3962,4 +3967,449 @@ async fn an_appeal_queues_one_email_for_ten_minutes_later() {
 	assert!(eventually(async || post.sent.messages().len() == 1).await);
 	drop(worker);
 	assert_eq!(post.sent.messages()[0].to, "creator@example.com");
+}
+
+/// What the job that emails `who` about results does at `now`.
+async fn mail_results(world: &World, who: &Person, now: Timestamp) -> leptoskit_rpc::Result<()> {
+	tell_participant(&world.db, &world.backend.0, who.account(), now).await
+}
+
+/// When an email about results is due to `who`, and when the last one went out.
+async fn result_mail(world: &World, who: &Person) -> (Option<Timestamp>, Option<Timestamp>) {
+	let account = profile(world, who).await;
+	(account.results_email_at, account.results_emailed_at)
+}
+
+/// As if that is how it stands for `who`.
+async fn set_result_mail(
+	world: &World,
+	who: &Person,
+	due: Option<Timestamp>,
+	last: Option<Timestamp>,
+) {
+	Account::update()
+		.filter(|row| row.id.eq(who.account()))
+		.set(|row| row.results_email_at, due)
+		.set(|row| row.results_emailed_at, last)
+		.run(&world.db.system("move an email in a test"))
+		.await
+		.unwrap();
+}
+
+/// The proof of `who` for the book market, first sent this long ago, gets the
+/// decision of `reviewer`. Another `full` action takes no more by then.
+async fn book_market_result(
+	world: &World,
+	[who, reviewer]: [&Person; 2],
+	ago: chrono::Duration,
+	accept: bool,
+	full: bool,
+) -> AttemptStatus {
+	let attempt = pending_attempt(world, who, "book market").await;
+	let sys = world.db.system("move time in a test");
+	let mut attempt = Attempt::get(&sys, Id::from_uuid(attempt.parse().unwrap()))
+		.await
+		.unwrap();
+	attempt.submitted_at = Some(leptoskit_db::now() - ago);
+	attempt.save(&sys).await.unwrap();
+	if full {
+		let mut action = ActionRow::get(&sys, attempt.action_id).await.unwrap();
+		action.max_verified_completions = Some(1);
+		action.verified_completions = 1;
+		action.save(&sys).await.unwrap();
+	}
+	let queue = world
+		.call(&reviewer.identity, ListReviewQueue {})
+		.await
+		.unwrap();
+	let decision = review(&queue[0].id, accept, "The word is hard to hear.");
+	world.call(&reviewer.identity, decision).await.unwrap();
+	status(world, who).await
+}
+
+#[tokio::test]
+async fn a_later_result_is_emailed_once_and_says_nothing_about_it() {
+	let (wait, moment) = (
+		chrono::Duration::minutes(10),
+		chrono::Duration::milliseconds(1),
+	);
+	for (accept, full, result) in [
+		(true, false, AttemptStatus::Verified),
+		(false, false, AttemptStatus::Rejected),
+		(true, true, AttemptStatus::CapacityReached),
+	] {
+		for soon in [true, false] {
+			let post = Post::default();
+			let world = mailing(world().await, Some(&post), ORIGIN);
+			world.seed().await;
+			let ada = world.person("ada@example.com").await;
+			let rex = world.person("rex@example.com").await;
+			world.grant_reviewer(&rex).await;
+			let ago = wait - chrono::Duration::seconds(if soon { 30 } else { 0 });
+			let before = leptoskit_db::now();
+			let said = book_market_result(&world, [&ada, &rex], ago, accept, full).await;
+			assert_eq!(said, result);
+			let (due, last) = result_mail(&world, &ada).await;
+			assert_eq!((due.is_none(), last), (soon, None), "{result:?}");
+			// Whoever decided has nothing to hear about.
+			assert_eq!(result_mail(&world, &rex).await, (None, None));
+			let Some(due) = due else {
+				continue;
+			};
+			assert!(due >= before + wait && due <= leptoskit_db::now() + wait);
+
+			mail_results(&world, &ada, due - moment).await.unwrap();
+			assert_eq!(result_mail(&world, &ada).await, (Some(due), None));
+			assert_eq!(post.sent.messages().len(), 0, "it isn't due yet");
+			for _ in 0..2 {
+				mail_results(&world, &ada, due).await.unwrap();
+				assert_eq!(result_mail(&world, &ada).await, (None, Some(due)));
+			}
+			let mails = post.sent.messages();
+			let [mail] = mails.as_slice() else {
+				panic!("one email: {mails:?}")
+			};
+			assert_eq!(mail.to, "ada@example.com");
+			assert_eq!(mail.subject, "There's a result for proof you sent");
+			assert_eq!(
+				mail.text,
+				"Verily or the action's creator has decided about proof you sent.\n\n\
+				 See what it says: https://verily.test/me\n\n\
+				 If it wasn't accepted, you may be able to appeal, for 7 days after the \
+				 decision. If you earned a reward and haven't linked a wallet yet, link one to \
+				 get it. You need Verily on an Android phone for that.\n\n\
+				 Verily sends this at most once a day. You can turn it off on that page.\n"
+			);
+			assert_eq!(mail.html, None);
+			let sys = world.db.system("read what the email must not say");
+			let action = ActionRow::query()
+				.filter(|row| row.title.contains("book market"))
+				.one(&sys)
+				.await
+				.unwrap();
+			let ada = profile(&world, &ada).await.display_name;
+			for told in [
+				&action.title,
+				&action.creator_display_name,
+				&ada,
+				"hard to hear",
+				"USDC",
+			] {
+				assert!(!mail.text.contains(told), "{told}");
+			}
+		}
+	}
+}
+
+#[tokio::test]
+async fn an_answered_appeal_is_emailed_to_whoever_sent_it() {
+	for (title, overturn, then) in [
+		("book market", false, AttemptStatus::Rejected),
+		("book market", true, AttemptStatus::Verified),
+		// Its other proof still waits for a reviewer.
+		("Westminster", true, AttemptStatus::PendingReview),
+	] {
+		let world = world().await;
+		let case = OpenAppeal::new(&world, title).await;
+		// That result came at once.
+		assert_eq!(result_mail(&world, &case.participant).await, (None, None));
+		let answer = case.resolve(overturn);
+		world.call(&case.creator.identity, answer).await.unwrap();
+		assert_eq!(status(&world, &case.participant).await, then);
+		let (due, _) = result_mail(&world, &case.participant).await;
+		assert!(due.is_some(), "{then:?}");
+		for other in [&case.creator, &case.reviewer] {
+			assert_eq!(result_mail(&world, other).await, (None, None));
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_result_waits_for_the_email_that_is_due_or_for_the_end_of_the_day() {
+	use chrono::Duration;
+	let (day, wait, minute) = (
+		Duration::hours(24),
+		Duration::minutes(10),
+		Duration::minutes(1),
+	);
+	// When one is due and when the last one went out, and the wait of the next.
+	for (due, last, next) in [
+		(None, None, None),
+		(None, Some(-day * 7), None),
+		(None, Some(wait - day - minute), None),
+		(None, Some(wait - day + minute), Some(wait + minute)),
+		(
+			None,
+			Some(-Duration::hours(1)),
+			Some(day - Duration::hours(1)),
+		),
+		(None, Some(Duration::zero()), Some(day)),
+		// It's about both results then.
+		(Some(minute), None, Some(minute)),
+		(Some(day), Some(Duration::zero()), Some(day)),
+		// Its job still tries.
+		(Some(-minute), None, Some(-minute)),
+		(Some(minute - day), Some(-day * 2), Some(minute - day)),
+		// Its job has given up.
+		(Some(-day - minute), None, None),
+		(Some(-day - minute), Some(-minute), Some(day - minute)),
+	] {
+		let case = format!("due {due:?}, last {last:?}");
+		let world = world().await;
+		let appeal = OpenAppeal::new(&world, "book market").await;
+		let who = &appeal.participant;
+		let before = leptoskit_db::now();
+		let last = last.map(|last| before + last);
+		set_result_mail(&world, who, due.map(|due| before + due), last).await;
+		let answer = appeal.resolve(false);
+		world.call(&appeal.creator.identity, answer).await.unwrap();
+		let (at, then) = result_mail(&world, who).await;
+		let at = at.unwrap();
+		match next {
+			Some(next) => assert_eq!(at, before + next, "{case}"),
+			None => assert!(
+				at >= before + wait && at <= leptoskit_db::now() + wait,
+				"{case}"
+			),
+		}
+		assert_eq!(then, last, "{case}");
+	}
+}
+
+#[tokio::test]
+async fn nobody_is_emailed_about_a_result_without_a_way_to_and_the_next_one_is_not_late() {
+	for why in [
+		"no mailer",
+		"no origin",
+		"turned off",
+		"closed",
+		"disabled",
+		"no address",
+	] {
+		let post = Post::default();
+		let world = mailing(
+			world().await,
+			(why != "no mailer").then_some(&post),
+			ORIGIN.filter(|_| why != "no origin"),
+		);
+		let ada = world.person("ada@example.com").await;
+		let sys = world.db.system("keep an email from being sent");
+		match why {
+			"turned off" => {
+				let off = SetResultEmails { on: false };
+				world.call(&ada.identity, off).await.unwrap();
+			}
+			"closed" => {
+				let closure = NewAccountClosureRow {
+					account_id: ada.account(),
+				};
+				closure.insert(&sys).await.unwrap();
+			}
+			"disabled" => {
+				let info = leptoskit_auth::RequestInfo::default();
+				world.auth.disable(ada.account(), &info).await.unwrap();
+			}
+			"no address" => on_address_of(&world, &ada, "DELETE FROM auth_emails").await,
+			_ => {}
+		}
+		let now = leptoskit_db::now();
+		let last = Some(now - chrono::Duration::days(3));
+		set_result_mail(&world, &ada, Some(now), last).await;
+		mail_results(&world, &ada, now).await.unwrap();
+		assert_eq!(post.sent.messages().len(), 0, "{why}");
+		assert_eq!(result_mail(&world, &ada).await, (None, last), "{why}");
+	}
+}
+
+#[tokio::test]
+async fn an_email_about_a_result_that_was_refused_stays_due() {
+	for (turned_off, sent) in [(false, 1), (true, 0)] {
+		let post = Post::default();
+		let world = mailing(world().await, Some(&post), ORIGIN);
+		let ada = world.person("ada@example.com").await;
+		let now = leptoskit_db::now();
+		set_result_mail(&world, &ada, Some(now), None).await;
+		post.refuses.store(2, SeqCst);
+		for _ in 0..2 {
+			let refused = mail_results(&world, &ada, now).await.unwrap_err();
+			assert!(
+				matches!(&refused, leptoskit_rpc::Error::Retry(said) if said == "emailNotSent"),
+				"{refused:?}"
+			);
+			assert_eq!(result_mail(&world, &ada).await, (Some(now), None));
+		}
+		if turned_off {
+			let off = SetResultEmails { on: false };
+			world.call(&ada.identity, off).await.unwrap();
+		}
+		mail_results(&world, &ada, now).await.unwrap();
+		assert_eq!(post.sent.messages().len(), sent);
+		let last = (!turned_off).then_some(now);
+		assert_eq!(result_mail(&world, &ada).await, (None, last));
+	}
+}
+
+/// A mailer that takes so long that another result comes meanwhile.
+#[derive(Clone)]
+struct Slow {
+	db: Db,
+	next: Timestamp,
+}
+
+impl Mailer for Slow {
+	fn send(&self, _: Mail) -> MailFuture<'_> {
+		Box::pin(async {
+			Account::update()
+				.filter(|row| row.results_email_at.is_not_null())
+				.set(|row| row.results_email_at, Some(self.next))
+				.run(&self.db.system("another result in a test"))
+				.await
+				.unwrap();
+			Ok(())
+		})
+	}
+}
+
+#[tokio::test]
+async fn a_result_that_comes_while_an_email_goes_out_gets_its_own() {
+	let now = leptoskit_db::now();
+	let world = world().await;
+	let next = now + chrono::Duration::days(1);
+	let slow = Slow {
+		db: world.db.clone(),
+		next,
+	};
+	let world = mailing(world, Some(&slow), ORIGIN);
+	let ada = world.person("ada@example.com").await;
+	set_result_mail(&world, &ada, Some(now), None).await;
+	mail_results(&world, &ada, now).await.unwrap();
+	assert_eq!(result_mail(&world, &ada).await, (Some(next), None));
+}
+
+/// The jobs that email somebody about results.
+async fn result_jobs(world: &World) -> Vec<JobRow> {
+	JobRow::query()
+		.filter(|job| job.name.eq("email_about_results"))
+		.all(&world.db.system("read the queued emails"))
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn every_minute_queues_the_emails_about_results_that_are_due_once() {
+	use chrono::Duration;
+	let post = Post::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	let now = leptoskit_db::now();
+	let day = Duration::hours(24);
+	let mut due = Vec::new();
+	for (name, at) in [
+		("ada", Some(now)),
+		("bea", Some(now - day + Duration::minutes(5))),
+		("cam", Some(now - day)),
+		("dan", Some(now + Duration::minutes(5))),
+		("eve", None),
+	] {
+		let who = world.person(&format!("{name}@example.com")).await;
+		set_result_mail(&world, &who, at, None).await;
+		due.push(who);
+	}
+	verily_backend::jobs::link_jobs();
+	let jobs = TestJobs::new(&world.db);
+	let sys = world.db.system("read the queued emails");
+	// How many jobs each of them has.
+	let queued = async || {
+		let jobs = result_jobs(&world).await;
+		Vec::from_iter(due.iter().map(|who| {
+			let arguments = serde_json::json!({ "account_id": who.account() });
+			let theirs = jobs.iter().filter(|job| job.arguments.0 == arguments);
+			theirs.count()
+		}))
+	};
+	// These jobs can't reach the mailer and try again later, so each stays due.
+	for _ in 0..3 {
+		jobs.advance(std::time::Duration::from_mins(1)).await;
+		jobs.run_jobs_until_idle().await;
+		assert_eq!(queued().await, [1, 1, 0, 0, 0]);
+	}
+	// A worker that can reach it sends each of them.
+	let again = Statement::new(
+		"UPDATE rpc_jobs SET run_at = $1 WHERE name = 'email_about_results'",
+		vec![Value::Timestamp(now)],
+	);
+	assert_eq!(sys.execute(again).await.unwrap(), 2);
+	let worker = verily_backend::jobs::start_worker(world.db.clone(), world.backend.clone());
+	let done = JobRow::query()
+		.filter(|job| job.name.eq("email_about_results") & job.state.eq(JobState::Done));
+	assert!(eventually(async || done.clone().count(&sys).await.unwrap() == 2).await);
+	drop(worker);
+	let mut to = Vec::from_iter(post.sent.messages().into_iter().map(|mail| mail.to));
+	to.sort();
+	assert_eq!(to, ["ada@example.com", "bea@example.com"]);
+
+	// A later one of the same person gets a job of its own.
+	let later = now + Duration::milliseconds(1);
+	set_result_mail(&world, &due[0], Some(later), None).await;
+	jobs.advance(std::time::Duration::from_mins(1)).await;
+	jobs.run_jobs_until_idle().await;
+	assert_eq!(queued().await, [2, 1, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn emails_that_verily_gave_up_on_do_not_hide_the_others() {
+	let world = world().await;
+	let sys = world.db.system("fill a batch in a test");
+	let hour = chrono::Duration::hours(1);
+	let long_ago = Value::Timestamp(leptoskit_db::now() - hour);
+	for more in [
+		"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+		 INSERT INTO auth_accounts (id, created_at) SELECT randomblob(16), $1 FROM n",
+		"INSERT INTO accounts (id, display_name, created_at, updated_at, results_email_at)
+		 SELECT id, 'Somebody', $1, $1, $1 FROM auth_accounts",
+	] {
+		let more = Statement::new(more, vec![long_ago.clone()]);
+		assert_eq!(sys.execute(more).await.unwrap(), 500);
+	}
+	let ada = world.person("ada@example.com").await;
+	set_result_mail(&world, &ada, Some(leptoskit_db::now()), None).await;
+	verily_backend::jobs::link_jobs();
+	let jobs = TestJobs::new(&world.db);
+	jobs.advance(std::time::Duration::from_mins(1)).await;
+	jobs.run_jobs_until_idle().await;
+	let arguments = serde_json::json!({ "account_id": ada.account() });
+	let queued = result_jobs(&world).await;
+	assert!(queued.iter().any(|job| job.arguments.0 == arguments));
+}
+
+#[tokio::test]
+async fn the_emails_about_results_have_a_setting_of_their_own() {
+	let post = Post::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let get = || GetResultEmails {};
+	for (on, now) in [(false, EmailSetting::Off), (true, EmailSetting::On)] {
+		let set = world.call(&ada.identity, SetResultEmails { on }).await;
+		assert_eq!(set, Ok(now));
+		assert_eq!(world.call(&ada.identity, get()).await, Ok(now));
+		assert_eq!(world.call(&bea.identity, get()).await, Ok(EmailSetting::On));
+		let appeals = world.call(&ada.identity, GetAppealEmails {}).await;
+		assert_eq!(appeals, Ok(EmailSetting::On));
+	}
+
+	let nobody = world.anonymous();
+	assert_unauthorized(world.call(&nobody, get()).await);
+	assert_unauthorized(world.call(&nobody, SetResultEmails { on: true }).await);
+	on_address_of(&world, &bea, "DELETE FROM auth_emails").await;
+	let none = Ok(EmailSetting::Unavailable);
+	assert_eq!(world.call(&bea.identity, get()).await, none);
+	let closure = NewAccountClosureRow {
+		account_id: ada.account(),
+	};
+	let sys = world.db.system("close an account");
+	closure.insert(&sys).await.unwrap();
+	assert_forbidden(world.call(&ada.identity, get()).await, "accountClosed");
+	let off = SetResultEmails { on: false };
+	assert_forbidden(world.call(&ada.identity, off).await, "accountClosed");
+	assert!(profile(&world, &ada).await.emails_about_results);
 }

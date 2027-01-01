@@ -80,6 +80,8 @@ use super::progress;
 use super::progress::period_key;
 use super::require_active;
 use super::requirements;
+use crate::jobs::result_mail;
+use crate::jobs::result_mail::STILL_LOOKING;
 use crate::schema::AppAttestKeyRow;
 use crate::schema::Attempt;
 use crate::schema::CaptureWindowRow;
@@ -1847,7 +1849,7 @@ async fn settle_in_transaction(
 		AttemptStatus::Verified
 	};
 	status_name(status).clone_into(&mut attempt.status);
-	attempt.submitted_at.get_or_insert(now);
+	let sent_at = *attempt.submitted_at.get_or_insert(now);
 	if let Some(appeal) = appeal {
 		appeal.save_outcome(connection, attempt).await?;
 	} else {
@@ -1857,6 +1859,15 @@ async fn settle_in_transaction(
 	if prev_status != status && matches!(status, AttemptStatus::Verified | AttemptStatus::Rejected)
 	{
 		notify_attempt_outcome(connection, backend, &action, attempt).await?;
+	}
+	if matches!(
+		status,
+		AttemptStatus::Verified | AttemptStatus::Rejected | AttemptStatus::CapacityReached
+	) && now - sent_at >= STILL_LOOKING
+	{
+		result_mail::due(connection, attempt.participant_id)
+			.await
+			.map_err(db)?;
 	}
 	Ok(status)
 }

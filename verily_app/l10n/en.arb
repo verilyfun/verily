@@ -5024,6 +5024,14 @@
       }
     }
   },
+  "meEmailsOn": "Verily emails you when a result comes later, at most once a day.",
+  "@meEmailsOn": {
+    "description": "Under somebody's attempts, above emailsStop. A result that comes within ten minutes sends no email. Nothing is said when Verily can't email them."
+  },
+  "meEmailsOff": "Verily doesn't email you about results.",
+  "@meEmailsOff": {
+    "description": "In place of meEmailsOn once they've turned the emails off, above emailsStart."
+  },
   "meAppeal": "Appeal",
   "@meAppeal": {
     "description": "Opens the appeal form for a rejected attempt."
@@ -5878,7 +5886,7 @@
   },
   "appealsSaveFailed": "We couldn't save that. Try again.",
   "@appealsSaveFailed": {
-    "description": "Shown when an appeal decision fails, or turning the emails about appeals on or off."
+    "description": "Shown when an appeal decision fails."
   },
   "appealsAlreadyDecided": "That appeal was already decided, so your answer wasn't saved.",
   "@appealsAlreadyDecided": {
@@ -5902,19 +5910,23 @@
   },
   "appealsEmailsOn": "Verily emails you about new appeals on your actions, at most once a day.",
   "@appealsEmailsOn": {
-    "description": "At the end of the page with the appeals, above appealsEmailsStop. Nothing is said when Verily can't email them."
+    "description": "At the end of the page with the appeals, above emailsStop. Nothing is said when Verily can't email them."
   },
   "appealsEmailsOff": "Verily doesn't email you about new appeals.",
   "@appealsEmailsOff": {
-    "description": "In place of appealsEmailsOn once they've turned the emails off, above appealsEmailsStart."
+    "description": "In place of appealsEmailsOn once they've turned the emails off, above emailsStart."
   },
-  "appealsEmailsStop": "Don't email me",
-  "@appealsEmailsStop": {
-    "description": "Button under appealsEmailsOn. Turns the emails about new appeals off."
+  "emailsStop": "Don't email me",
+  "@emailsStop": {
+    "description": "Button under appealsEmailsOn and meEmailsOn. Turns those emails off."
   },
-  "appealsEmailsStart": "Email me",
-  "@appealsEmailsStart": {
-    "description": "Button under appealsEmailsOff. Turns the emails about new appeals on again."
+  "emailsStart": "Email me",
+  "@emailsStart": {
+    "description": "Button under appealsEmailsOff and meEmailsOff. Turns those emails on again."
+  },
+  "emailsSaveFailed": "We couldn't save that. Try again.",
+  "@emailsSaveFailed": {
+    "description": "Shown under emailsStop or emailsStart when turning the emails off or on fails."
   },
   "appTitle": "Verily",
   "@appTitle": {

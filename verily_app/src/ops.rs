@@ -21,7 +21,6 @@ use crate::model::AppAttestKeyRegistered;
 use crate::model::AppLinkRedirect;
 use crate::model::AppLinkView;
 use crate::model::AppProofPhase;
-use crate::model::AppealEmails;
 use crate::model::AppealItem;
 use crate::model::AppealProof;
 use crate::model::AppealReceipt;
@@ -35,6 +34,7 @@ use crate::model::DeviceCheckBitsView;
 use crate::model::DraftInput;
 use crate::model::DraftRow;
 use crate::model::DraftSaved;
+use crate::model::EmailSetting;
 use crate::model::FundingPlanView;
 use crate::model::MediaUploadConfirmed;
 use crate::model::MediaUploadPlan;
@@ -691,7 +691,7 @@ pub async fn count_waiting_appeals(cx: &leptoskit::rpc::QueryCx) -> leptoskit::r
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn get_appeal_emails(
 	cx: &leptoskit::rpc::QueryCx,
-) -> leptoskit::rpc::Result<AppealEmails> {
+) -> leptoskit::rpc::Result<EmailSetting> {
 	verily_backend::serve::get_appeal_emails(cx).await
 }
 
@@ -700,8 +700,25 @@ pub async fn get_appeal_emails(
 pub async fn set_appeal_emails(
 	cx: &leptoskit::rpc::MutationCx,
 	on: bool,
-) -> leptoskit::rpc::Result<AppealEmails> {
+) -> leptoskit::rpc::Result<EmailSetting> {
 	verily_backend::serve::set_appeal_emails(cx, on).await
+}
+
+/// Whether the signed-in account gets an email when a result comes later.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_result_emails(
+	cx: &leptoskit::rpc::QueryCx,
+) -> leptoskit::rpc::Result<EmailSetting> {
+	verily_backend::serve::get_result_emails(cx).await
+}
+
+/// Turns those emails on or off for the signed-in account.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn set_result_emails(
+	cx: &leptoskit::rpc::MutationCx,
+	on: bool,
+) -> leptoskit::rpc::Result<EmailSetting> {
+	verily_backend::serve::set_result_emails(cx, on).await
 }
 
 /// The rejected proof of an open appeal, for whoever may decide it.

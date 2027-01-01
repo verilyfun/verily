@@ -14,20 +14,26 @@ use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::query::MutationScope;
 use leptoskit::query::QueryHandle;
 use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::mutation_scope;
 use verily_ink::sketches;
 
 use crate::attempt;
 use crate::chrome;
+use crate::emails;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AttemptRow;
+use crate::model::EmailSetting;
 use crate::model::PayoutRow;
 use crate::model::WalletLink;
 use crate::ops::CanReview;
+use crate::ops::GetResultEmails;
 use crate::ops::ListMyAttempts;
 use crate::ops::ListMyPayouts;
+use crate::ops::SetResultEmails;
 use crate::ops::WalletStatus;
 use crate::routes::Action;
 use crate::routes::Navigation;
@@ -52,6 +58,11 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let can_review = use_rpc_query(|| CanReview {});
 	let waiting = waiting_card(navigation);
 	let none_waits = waiting.is_none();
+	// Somebody without an attempt has no results to hear about.
+	let emails = attempts
+		.data()
+		.filter(|rows| !rows.is_empty())
+		.and_then(|_| emails(mutation_scope::<SetResultEmails>()));
 	let actions = navigation.clone();
 	let review = navigation.clone();
 	let appeals = navigation.clone();
@@ -112,7 +123,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 								move |row| AttemptTile(actions.clone(), row),
 							)
 							.class(theme::STACK),
-						),
+						)
+						.children(emails.map(|emails| View().class("pt-6").child(emails))),
 				)
 				.with(
 					View()
@@ -169,6 +181,19 @@ pub fn Page(navigation: &Navigation) -> Element {
 				),
 		)
 		.build()
+}
+
+/// Whether Verily emails them about later results, and the way to change it.
+fn emails(save: MutationScope<SetResultEmails, EmailSetting, FnError>) -> Option<Element> {
+	let l10n = use_l10n();
+	emails::setting(
+		"me.emails",
+		GetResultEmails {},
+		save,
+		|on| SetResultEmails { on },
+		l10n.me_emails_on(),
+		l10n.me_emails_off(),
+	)
 }
 
 /// Where rewards go: linked or not, in plain words, with the way to link one
@@ -338,11 +363,13 @@ mod tests {
 	use super::*;
 	use crate::model::{AppealStatus, AttemptStatus};
 	use crate::ops::CountWaitingAppeals;
+	use crate::partner_test::{ButtonState, Visit};
 	use crate::state::query_scope;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
+	use std::sync::{Arc, Mutex};
 
 	fn button(name: &str) -> Finder {
 		Finder::aria_role(AriaRole::Button, name)
@@ -575,5 +602,122 @@ mod tests {
 				.find_all(&Finder::label("What should they know?"))
 				.is_empty()
 		);
+	}
+
+	const EMAILED: &str = "Verily emails you when a result comes later, at most once a day.";
+	const NOT_EMAILED: &str = "Verily doesn't email you about results.";
+	const STOP: &str = "Don't email me";
+	const START: &str = "Email me";
+
+	/// The page of somebody with these attempts and this setting, once the server
+	/// has said so.
+	fn visit(attempts: Option<Vec<AttemptRow>>, emails: Option<EmailSetting>) -> Visit {
+		let mut page = Visit::open(Route::Me, |_| {});
+		if let Some(attempts) = attempts {
+			let scope = query_scope::<ListMyAttempts>();
+			page.client
+				.set_query_data(&scope, ListMyAttempts {}.into(), attempts);
+		}
+		if let Some(emails) = emails {
+			let scope = query_scope::<GetResultEmails>();
+			page.client
+				.set_query_data(&scope, GetResultEmails {}.into(), emails);
+		}
+		page.ui.pump();
+		page
+	}
+
+	#[test]
+	fn the_emails_about_results_can_be_changed_under_the_attempts() {
+		let one = || Some(vec![row(AppealStatus::Unavailable)]);
+		for (attempts, emails, says, offers) in [
+			(one(), Some(EmailSetting::On), Some(EMAILED), Some(STOP)),
+			(
+				one(),
+				Some(EmailSetting::Off),
+				Some(NOT_EMAILED),
+				Some(START),
+			),
+			(one(), Some(EmailSetting::Unavailable), None, None),
+			(one(), None, None, None),
+			// There's no result to hear about, or nobody knows of one.
+			(Some(Vec::new()), Some(EmailSetting::On), None, None),
+			(None, Some(EmailSetting::On), None, None),
+		] {
+			let case = format!("{emails:?} with {attempts:?}");
+			let mut page = visit(attempts, emails);
+			for answered in [false, true] {
+				if answered {
+					page.answer();
+				}
+				for line in [EMAILED, NOT_EMAILED] {
+					assert_eq!(page.shows(line), usize::from(says == Some(line)), "{case}");
+				}
+				for name in [STOP, START] {
+					let shown = usize::from(offers == Some(name));
+					assert_eq!(page.state(name).len(), shown, "{case}: {name}");
+				}
+			}
+			let Some(line) = says else {
+				continue;
+			};
+			let below = ["Visit the market", line, "Payouts"]
+				.map(|text| page.ui.find(&Finder::text(text)).unwrap().frame.y);
+			assert!(below.is_sorted(), "{case}: {below:?}");
+		}
+	}
+
+	#[test]
+	fn one_button_turns_the_emails_about_results_off_and_on_and_keeps_the_focus() {
+		let sent = Arc::new(Mutex::new(Vec::new()));
+		let calls = sent.clone();
+		let server = MutationScope::new(move |set: SetResultEmails| {
+			calls.lock().unwrap().push(set.on);
+			std::future::ready(Ok(if set.on {
+				EmailSetting::On
+			} else {
+				EmailSetting::Off
+			}))
+		});
+		let mut known = false;
+		let mut ui = crate::partner_test::tester(move || {
+			if !known {
+				let scope = query_scope::<GetResultEmails>();
+				let client = leptoskit::query::use_query_client();
+				client.set_query_data(&scope, GetResultEmails {}.into(), EmailSetting::On);
+				known = true;
+			}
+			View().children(emails(server.clone()))
+		});
+		let node = |ui: &WidgetTester, name: &str| {
+			let frame = ui.find(&button(name)).unwrap().frame;
+			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+			ui.surface().hit_test(x, y).unwrap()
+		};
+		let focus = node(&ui, STOP);
+		for (press, says, next) in [(STOP, NOT_EMAILED, START), (START, EMAILED, STOP)] {
+			ui.tap(&button(press)).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			ui.find(&Finder::text(says)).unwrap();
+			assert_eq!(node(&ui, next), focus);
+		}
+		assert_eq!(*sent.lock().unwrap(), [false, true]);
+	}
+
+	#[test]
+	fn emails_about_results_that_could_not_be_turned_off_say_so_and_stay_on() {
+		const UNSAVED: &str = "We couldn't save that. Try again.";
+		let attempts = vec![row(AppealStatus::Unavailable)];
+		let mut page = visit(Some(attempts), Some(EmailSetting::On));
+		page.press(STOP, 0);
+		assert_eq!(page.sent::<SetResultEmails>(), 1);
+		assert_eq!(page.state("Saving…"), [ButtonState::BUSY]);
+		page.answer();
+		assert_eq!((page.shows(EMAILED), page.shows(UNSAVED)), (1, 1));
+		assert_eq!(page.state(STOP), [ButtonState::Ready]);
+		page.leave();
+		page.enter();
+		assert_eq!((page.shows(EMAILED), page.shows(UNSAVED)), (1, 0));
 	}
 }
