@@ -530,9 +530,11 @@ If `url` opens in a browser instead, the person can read the request and decline
 it there. To accept it they go on in the Verily app: the page has a button that
 opens it on the same phone, or a code to scan on a computer.
 
-The page on a computer notices within seconds what the phone did, and has the way
-back to your App as well. So a website gets people back in the browser they came
-from, where it still knows their `state`.
+The page on a computer notices within seconds what the phone did, and then has a
+button back to your App as well. So a website can get people back in the browser
+they came from, where it still knows their `state`. They need to be signed in there
+with the same Verily account as on the phone. With another one, the page says that
+somebody else answered.
 
 - Combinations are checked: `location` is refused with `content`, with
   `spokenWord`, and with `shareEvidence` set to `true`, and `photo` with
@@ -579,9 +581,9 @@ who opens it is told someone already answered.
 
 ### When the person comes back
 
-The phone opens your `redirectUri` with the answer behind it. So does the browser
-on the computer, if the page with the code is still open there. Somebody who does
-both comes back twice, each time with a `code` of its own:
+The phone opens your `redirectUri` with the answer behind it. The browser on the
+computer does too, if the page with the code is still open there and the person
+presses its button:
 
 ```text
 com.example.bakery://verily?request_id=01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071&state=Jq3vT0c8mWzR&code=<code>
@@ -610,8 +612,13 @@ com.example.bakery://verily?request_id=01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071&stat
    sometimes a person has to. Tell people so, and wait for the
    `verification_request.completed` event, or ask again with `{}`.
 
-Don't count on this step. Somebody may close Verily right after they sent their
-proof. The event tells you then, and so does asking for the receipt with `{}`,
+**The same person can come back twice**, on their phone and on their computer. After
+a no, both times say `status=declined`. Otherwise each time has a `code` of its own,
+and only the newest one works. So the other one can be refused with `invalid_grant`.
+That isn't a no: `{}` still gets the receipt.
+
+Don't count on anybody coming back. Somebody may close Verily right after they sent
+their proof. The event tells you then, and so does asking for the receipt with `{}`,
 which needs no code and no webhook.
 
 **The link works for whoever accepts it first**, and the receipt only says that

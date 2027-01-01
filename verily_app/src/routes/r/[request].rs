@@ -158,6 +158,25 @@ enum Answer {
 	Returned,
 }
 
+/// What came of an answer, and what the page was about then. It says nothing about
+/// what came after that.
+#[derive(Clone, Copy, PartialEq)]
+struct Outcome {
+	answer: Answer,
+	about: VerificationRequestState,
+}
+
+impl Outcome {
+	/// What that is while the page is about this `step`.
+	fn on(self, step: VerificationRequestState) -> Answer {
+		if self.answer == Answer::Sending || self.about == step {
+			self.answer
+		} else {
+			Answer::Ready
+		}
+	}
+}
+
 impl Answer {
 	/// Why an answer was refused, from the server's code.
 	fn refused(error: &FnError) -> Self {
@@ -226,12 +245,18 @@ fn load(
 	// A new visit (including Back from capture) needs a fresh answer. An
 	// earlier preview may already have been claimed or expired.
 	let watch = remember("request.watch", || true);
-	let request = remember("request.details", || {
+	let (request, _) = remember("request.details", || {
 		client.remove_queries(QueryFilter::key(&scope, &id));
-		let options = QueryObserverOptions::default()
+		let read = |options| {
+			let id = id.clone();
+			use_query_in(client.clone(), scope.clone(), move || id.clone(), options)
+		};
+		// Only the asking ends with `watch`. An appeal can still change a rejection,
+		// and an answer can find the request gone.
+		let asks = QueryObserverOptions::default()
 			.with_enabled(move || watch.get())
 			.with_refetch_interval(WATCH);
-		use_query_in(client, scope, move || id.clone(), options)
+		(read(QueryObserverOptions::default()), read(asks))
 	})
 	.get();
 	let (data, error) = (request.data(), request.error());
@@ -244,18 +269,44 @@ fn load(
 		watch.set(goes_on);
 	}
 	match data {
-		_ if missing => unavailable(),
 		// What's known stays when it can't be read again.
-		Some(item) if item.id == route.request => answer(route, navigation, &item),
-		Some(_) => unavailable(),
+		Some(item) if !missing && item.id == route.request => {
+			arrive(Some(step(item.state)));
+			answer(route, navigation, &item)
+		}
 		None if error.is_none() => chrome::Loading(l10n.verify_request_loading()),
-		None => chrome::failed(
+		None if !missing => chrome::failed(
 			title(l10n.verify_request_load_failed_title()),
 			l10n.dialog_retry(),
 			move || {
 				request.refetch();
 			},
 		),
+		_ => {
+			arrive(None);
+			unavailable()
+		}
+	}
+}
+
+/// What the page is about in this state. The same button is there from when the
+/// proof is in.
+const fn step(state: VerificationRequestState) -> VerificationRequestState {
+	match state {
+		VerificationRequestState::Verified | VerificationRequestState::Rejected => {
+			VerificationRequestState::Checking
+		}
+		state => state,
+	}
+}
+
+/// The page is about this `step` now, or the request is gone. That takes away the
+/// button that somebody is on here, so it leads them to what came instead.
+fn arrive(step: Option<VerificationRequestState>) {
+	let before = remember("request.step", || step);
+	if before.get_untracked() != step {
+		before.set(step);
+		follow().answered(At::Answer);
 	}
 }
 
@@ -269,33 +320,21 @@ const fn goes_on(state: VerificationRequestState) -> bool {
 	)
 }
 
-/// The whole minutes until then, at least one as long as it isn't over.
-fn minutes_left(expires_at: i64) -> Option<u64> {
+/// The whole minutes until then. It's at least one until the server says that the
+/// time is over, because the clock here can be wrong.
+fn minutes_left(expires_at: i64) -> u64 {
 	let left = u64::try_from(expires_at)
 		.unwrap_or_default()
 		.saturating_sub(leptoskit::query::now_ms() / 1000);
-	(left > 0).then(|| (left / 60).max(1))
+	(left / 60).max(1)
 }
 
-/// Whether this ends by the clock. A proof that is in doesn't.
-const fn can_run_out(state: VerificationRequestState) -> bool {
-	matches!(
-		state,
-		VerificationRequestState::Open | VerificationRequestState::Accepted
-	)
-}
-
-/// Whether the clock has ended a request the server last called live.
-fn out_of_time(item: &VerificationRequestView) -> bool {
-	can_run_out(item.state) && minutes_left(item.expires_at_unix).is_none()
-}
-
-/// Draws the page again as its minutes go by, and once they are over.
+/// Draws the page again as the minutes go by that it shows.
 fn count_down(item: &VerificationRequestView) {
 	// Timers stop while a phone sleeps, so look at its clock this often.
 	const LOOK: Duration = Duration::from_secs(5);
 
-	if !can_run_out(item.state) {
+	if item.state != VerificationRequestState::Open {
 		return;
 	}
 	let expires_at = item.expires_at_unix;
@@ -315,9 +354,6 @@ fn count_down(item: &VerificationRequestView) {
 				Some(before) if before != now => left.set(now),
 				Some(_) => {}
 			}
-			if now.is_none() {
-				return;
-			}
 		}
 	});
 }
@@ -329,33 +365,10 @@ fn answer(
 ) -> Element {
 	let l10n = use_l10n();
 	count_down(item);
-	let mut item = item.clone();
-	if out_of_time(&item) {
-		// As the server calls it from now on, so the page stays the same then.
-		item.state = VerificationRequestState::Expired;
-	}
-	let item = &item;
 	let (follow, state) = (follow(), reply());
-	let step = match item.state {
-		// The same button is there from when the proof is in.
-		VerificationRequestState::Verified | VerificationRequestState::Rejected => {
-			VerificationRequestState::Checking
-		}
-		state => state,
-	};
-	let before = remember("request.step", || step);
-	if before.get_untracked() != step {
-		before.set(step);
-		// This takes away the button that somebody is on here, and with it what
-		// went wrong when they pressed it.
-		if !matches!(state.get_untracked(), Answer::Sending | Answer::Returned) {
-			state.set(Answer::Ready);
-		}
-		follow.answered(At::Answer);
-	}
 	let app = &item.app_name;
 	let choose = chooser(route, navigation, item, state);
-	let notice = match state.get() {
+	let notice = match state.get().on(step(item.state)) {
 		Answer::Ready => None,
 		Answer::Sending => return chrome::Loading(l10n.verify_request_sending()),
 		Answer::Returned => return returning(item, choose),
@@ -378,8 +391,11 @@ fn answer(
 		.on_focus(move || follow.here())
 }
 
-fn reply() -> RwSignal<Answer> {
-	remember("request.answer", || Answer::Ready)
+fn reply() -> RwSignal<Outcome> {
+	remember("request.answer", || Outcome {
+		answer: Answer::Ready,
+		about: VerificationRequestState::Open,
+	})
 }
 
 fn follow() -> Follow {
@@ -425,7 +441,7 @@ fn chooser(
 	route: &VerifyRequest,
 	navigation: &Navigation,
 	item: &VerificationRequestView,
-	state: RwSignal<Answer>,
+	state: RwSignal<Outcome>,
 ) -> impl Fn(Choice) + Clone + Send + Sync + 'static {
 	let visit = crate::partner_visit_active();
 	let nav = navigation.clone();
@@ -434,40 +450,35 @@ fn chooser(
 	let client = use_query_client();
 	let session = partner_return::session_id(&client);
 	let follow = follow();
+	let asked = step(item.state);
 	move |choice| {
 		if visit.try_get() != Some(true)
 			|| nav.current() != expected
-			|| !matches!(
-				state.try_get(),
-				Some(
-					Answer::Ready
-						| Answer::Failed
-						| Answer::ProofMissing
-						| Answer::OpenFailed
-						| Answer::Returned
-				)
-			)
+			|| state
+				.try_get()
+				.is_none_or(|last| matches!(last.on(asked), Answer::Sending | Answer::RateLimited))
 			|| !partner_return::current(&client, session.as_deref())
 		{
 			return;
 		}
 		follow.here();
-		let answered = move |answer| {
-			state.set(answer);
+		let answered = move |answer, about| {
+			state.set(Outcome { answer, about });
 			follow.answered(At::Answer);
 		};
-		if out_of_time(&item) {
-			answered(Answer::Failed);
-			return;
-		}
-		state.set(Answer::Sending);
+		state.set(Outcome {
+			answer: Answer::Sending,
+			about: asked,
+		});
 		let active = {
 			let (nav, expected) = (nav.clone(), expected.clone());
 			let (auth, session) = (client.clone(), session.clone());
 			move || {
 				visit.try_get() == Some(true)
 					&& nav.current() == expected
-					&& state.try_get() == Some(Answer::Sending)
+					&& state
+						.try_get()
+						.is_some_and(|last| last.answer == Answer::Sending)
 					&& partner_return::current(&auth, session.as_deref())
 			}
 		};
@@ -482,21 +493,22 @@ fn chooser(
 			}
 			let reply = match result {
 				Ok(reply) if reply.view.id == expected_id => reply,
-				Ok(_) => return answered(Answer::Failed),
+				Ok(_) => return answered(Answer::Failed, asked),
 				Err(error) => {
 					// Someone else may have answered, or it ran out of time.
 					client.invalidate_scope(&requests()).await;
 					if active() {
-						answered(Answer::refused(&error));
+						answered(Answer::refused(&error), asked);
 					}
 					return;
 				}
 			};
 			// A read that began before the answer can still bring what was before it.
 			client.cancel_queries(QueryFilter::key(&requests(), &expected_id));
+			let came_to = step(reply.view.state);
 			client.set_query_data(&requests(), expected_id.clone(), reply.view);
 			if choice == Choice::Accept {
-				answered(Answer::Ready);
+				answered(Answer::Ready, came_to);
 				return;
 			}
 			// The address may hold a one-time code. Open it once, and keep nothing.
@@ -508,11 +520,12 @@ fn chooser(
 				None => false,
 			};
 			if active() {
-				answered(if opened {
+				let answer = if opened {
 					Answer::Returned
 				} else {
 					Answer::OpenFailed
-				});
+				};
+				answered(answer, came_to);
 			}
 		});
 	}
@@ -687,7 +700,7 @@ fn consent(
 	let kind = item.kind.as_str();
 	let media = item.kind != VerificationRequestKind::Location;
 	let accept = choose.clone();
-	let left = minutes_left(item.expires_at_unix).unwrap_or(1);
+	let left = minutes_left(item.expires_at_unix);
 	let how = [
 		Some(l10n.verify_request_how_capture(kind)),
 		item.spoken_word
@@ -1084,7 +1097,10 @@ mod tests {
 					crate::session_tests::signed_in("00000000-0000-4000-8000-000000000001");
 				let session = leptoskit::auth::client::session();
 				use_query_client().set_query_data(&session, (), Some(person));
-				reply().set(reached);
+				reply().set(Outcome {
+					answer: reached,
+					about: step(state),
+				});
 			}
 			answer(&request, &nav, &item)
 		})
@@ -1230,7 +1246,10 @@ mod tests {
 		let (asked, here) = (request.clone(), nav.clone());
 		assert_eq!(
 			led_by_answer(follow, move || {
-				let _ = remember("request.answer", || Answer::RateLimited);
+				reply().set(Outcome {
+					answer: Answer::RateLimited,
+					about: VerificationRequestState::Open,
+				});
 				answer(&asked, &here, &view(VerificationRequestState::Open))
 			}),
 			"That's a lot of requests for now"
@@ -1252,33 +1271,21 @@ mod tests {
 		let ui = tester(move || Page(&invalid, &nav));
 		shows(&ui, &["We couldn't find this request"]);
 		assert!(ui.find(&button("Accept and start")).is_err());
-		for state in [
-			VerificationRequestState::Open,
-			VerificationRequestState::Accepted,
+		let item = view(VerificationRequestState::Expired);
+		let request = VerifyRequest {
+			request: item.id.clone(),
+		};
+		let nav = Navigation::new(request.clone());
+		let ui = tester(move || answer(&request, &nav, &item));
+		shows(&ui, &["This request has expired"]);
+		for label in [
+			"Accept and start",
+			"Decline",
+			"Share my location",
+			"Cancel this request",
+			"Return to Hiker",
 		] {
-			let mut item = view(state);
-			item.expires_at_unix = 1;
-			let request = VerifyRequest {
-				request: item.id.clone(),
-			};
-			let nav = Navigation::new(request.clone());
-			let mut told = item.clone();
-			told.state = VerificationRequestState::Expired;
-			let (link, back) = (request.clone(), nav.clone());
-			let ui = tester(move || answer(&request, &nav, &item));
-			shows(&ui, &["This request has expired"]);
-			// Nothing moves once the server says so too, or the focus would be lost.
-			let said = tester(move || answer(&link, &back, &told));
-			assert_eq!(ui.tree(), said.tree());
-			for label in [
-				"Accept and start",
-				"Decline",
-				"Share my location",
-				"Cancel this request",
-				"Return to Hiker",
-			] {
-				assert!(ui.find(&button(label)).is_err(), "{label}");
-			}
+			assert!(ui.find(&button(label)).is_err(), "{label}");
 		}
 	}
 
@@ -1381,44 +1388,41 @@ mod tests {
 		}
 	}
 
+	/// A computer's clock can be some minutes fast, so only the server ends a request.
 	#[test]
 	fn the_minutes_go_by_while_the_page_is_open() {
 		use VerificationRequestState as State;
-		const OVER: &str = "This request has expired";
-		for state in [State::Open, State::Accepted, State::Checking] {
-			let item = VerificationRequestView {
-				expires_at_unix: 1 + 125,
-				..view(state)
-			};
-			let (mut ui, _asked, _on) = read(Device::Phone, vec![Ok(item)]);
-			for (passed, left) in [
-				(0, "Answer within 2 minutes"),
-				(5, "Answer within 2 minutes"),
-				(10, "Answer within 1 minute"),
-				(120, "Answer within 1 minute"),
+		let item = |state| VerificationRequestView {
+			expires_at_unix: 1 + 125,
+			..view(state)
+		};
+		for over_after in [125, 300] {
+			let reads = over_after / 5;
+			let mut answers = vec![Ok(item(State::Open)); reads];
+			answers.push(Ok(item(State::Expired)));
+			let (mut ui, _asked, _on) = read(Device::Phone, answers);
+			for (until, left) in [
+				(10, "Answer within 2 minutes"),
+				(over_after, "Answer within 1 minute"),
 			] {
-				while leptoskit::query::now_ms() / 1000 < 1 + passed {
+				while leptoskit::query::now_ms() / 1000 < 1 + until as u64 {
+					shows(&ui, &[left, "Accept and start", "Decline"]);
 					later(&mut ui);
 				}
-				let shown = ui.tree().contains(left);
-				assert_eq!(shown, state == State::Open, "{state:?} after {passed}");
-				assert!(!ui.tree().contains(OVER), "{state:?} after {passed}");
 			}
-			later(&mut ui);
-			// A proof that came in time is still checked.
-			let over = state != State::Checking;
-			assert_eq!(ui.tree().contains(OVER), over, "{state:?}");
+			shows(&ui, &["This request has expired"]);
+			assert!(ui.find(&button("Accept and start")).is_err());
 		}
 	}
 
 	/// A page is drawn again only for a reason.
 	#[test]
-	fn a_page_is_drawn_again_for_each_minute_and_for_the_end() {
+	fn a_page_is_drawn_again_for_each_minute_that_it_shows() {
 		use VerificationRequestState as State;
 		for (state, draws) in [
-			(State::Open, vec![Some(2), Some(1), None]),
-			(State::Accepted, vec![Some(2), Some(1), None]),
-			(State::Checking, vec![Some(2)]),
+			(State::Open, vec![2, 1]),
+			(State::Accepted, vec![2]),
+			(State::Checking, vec![2]),
 		] {
 			crate::test_runtime::install();
 			crate::test_runtime::set_clock(1_000);
@@ -1484,6 +1488,8 @@ mod tests {
 		let mut ui = visit(vec![Ok(view(State::Open))]);
 		shows(&ui, &["Hiker wants a live video"]);
 
+		// This App has no address to come back to any more. A phone gets that and the
+		// new state before the page is drawn again.
 		server_answers_late::<GetVerificationRequest>(Ok(view(State::Open)));
 		later(&mut ui);
 		server_answers::<DeclineVerificationRequest>(Ok(VerificationRequestAnswer {
@@ -1494,7 +1500,7 @@ mod tests {
 		for _ in 0..3 {
 			crate::test_runtime::settle();
 			ui.pump();
-			shows(&ui, &["You declined this request"]);
+			shows(&ui, &["You declined this request", "Hiker didn't open."]);
 			crate::test_runtime::advance(Duration::from_secs(1));
 		}
 	}
@@ -1516,6 +1522,103 @@ mod tests {
 		later(&mut ui);
 		shows(&ui, &["Your proof for Hiker"]);
 		assert!(!ui.tree().contains(WRONG));
+	}
+
+	/// The page can learn what became of the request before it hears why an answer
+	/// was refused, or that it got lost. That was about what it showed before.
+	#[test]
+	fn a_late_refusal_says_nothing_about_what_came_meanwhile() {
+		use VerificationRequestState as State;
+		const WRONG: &str = "Something went wrong. Try again in a moment.";
+		const MANY: &str = "That's a lot of requests for now";
+		let _browser = handoff::on(Device::Browser);
+		let many = FnError::Server("tooManyRequests".into());
+		let lost = FnError::Network("offline".into());
+		for (error, says, state, next) in [
+			(&many, MANY, State::Open, None),
+			(
+				&many,
+				MANY,
+				State::Accepted,
+				Some(("Your proof for Hiker", "Cancel this request")),
+			),
+			(&lost, WRONG, State::Open, None),
+			(
+				&lost,
+				WRONG,
+				State::Declined,
+				Some(("You declined this request", "Return to Hiker")),
+			),
+		] {
+			let mut ui = visit(vec![Ok(view(State::Open)), Ok(view(state))]);
+			server_answers_late::<DeclineVerificationRequest>(Err(error.clone()));
+			ui.tap(&button("Decline")).unwrap();
+			ui.pump();
+			shows(&ui, &["Sending your answer"]);
+			crate::test_runtime::advance(Duration::from_secs(1));
+			crate::test_runtime::settle();
+			ui.pump();
+			let Some((title, next)) = next else {
+				shows(&ui, &[says]);
+				continue;
+			};
+			shows(&ui, &[title]);
+			assert!(!ui.tree().contains(says), "{says}");
+			// What's there now can be answered.
+			server_answers::<DeclineVerificationRequest>(Ok(VerificationRequestAnswer {
+				view: view(State::Declined),
+				redirect_to: None,
+			}));
+			ui.tap(&button(next)).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			shows(&ui, &["You declined this request", "Hiker didn't open."]);
+		}
+	}
+
+	/// Two answers at once would be one too many.
+	#[test]
+	fn an_answer_on_its_way_holds_the_page_whatever_comes_meanwhile() {
+		use VerificationRequestState as State;
+		let _browser = handoff::on(Device::Browser);
+		let states = [State::Open, State::Accepted, State::Accepted];
+		let mut ui = visit(states.map(|state| Ok(view(state))).to_vec());
+		let half = Duration::from_millis(500);
+		crate::test_runtime::advance(WATCH - half);
+		let lost = FnError::Network("offline".into());
+		server_answers_late::<DeclineVerificationRequest>(Err(lost));
+		ui.tap(&button("Decline")).unwrap();
+		crate::test_runtime::advance(half);
+		ui.pump();
+		shows(&ui, &["Sending your answer"]);
+		assert!(ui.find(&button("Cancel this request")).is_err());
+		crate::test_runtime::advance(half);
+		ui.pump();
+		shows(&ui, &["Your proof for Hiker"]);
+		assert!(!ui.tree().contains("Something went wrong"));
+	}
+
+	/// The page has stopped asking by then, but it still finds out why an answer
+	/// didn't go through.
+	#[test]
+	fn a_finished_request_can_still_turn_out_to_be_gone() {
+		use VerificationRequestState as State;
+		let _browser = handoff::on(Device::Browser);
+		for state in [State::Declined, State::Verified, State::Rejected] {
+			let gone = FnError::Server("notFound".into());
+			let mut ui = visit(vec![Ok(view(state)), Err(gone.clone())]);
+			server_answers::<FinishVerificationRequest>(Err(gone.clone()));
+			server_answers::<DeclineVerificationRequest>(Err(gone));
+			for _ in 0..9 {
+				later(&mut ui);
+			}
+			let mut led = Led::default();
+			ui.tap(&button("Return to Hiker")).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			assert_eq!(led.to(&ui), "We couldn't find this request", "{state:?}");
+			assert!(ui.find(&button("Return to Hiker")).is_err());
+		}
 	}
 
 	#[test]
@@ -1609,6 +1712,16 @@ mod tests {
 			// The button is still there once the proof was checked.
 			becomes(&mut ui, State::Verified);
 			shows(&ui, &["Verily checked your proof and it passed."]);
+			assert!(led.stays(&ui), "{place:?}");
+			// The App is gone, and its request with it.
+			server_answers::<GetVerificationRequest>(Err(FnError::Server("notFound".into())));
+			drop(client.invalidate_scope(&requests()));
+			crate::test_runtime::settle();
+			ui.pump();
+			shows(&ui, &["We couldn't find this request"]);
+			if leads {
+				assert_eq!(led.to(&ui), "We couldn't find this request");
+			}
 			assert!(led.stays(&ui), "{place:?}");
 		}
 	}
