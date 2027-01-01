@@ -22,6 +22,7 @@
 mod abuse;
 mod account;
 mod agent_requests;
+pub(crate) mod appeal_emails;
 mod appeal_proof;
 mod apps;
 mod attempts;
@@ -48,6 +49,7 @@ use std::sync::Arc;
 
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_auth::Auth;
+use leptoskit_auth::Mailer;
 use leptoskit_auth::SignedIn;
 use leptoskit_db::Context;
 use leptoskit_db::Db;
@@ -97,6 +99,8 @@ pub use agent_requests::confirm_agent_request;
 pub use agent_requests::decline_agent_request;
 pub use agent_requests::get_agent_request;
 pub use agent_requests::list_agent_requests;
+pub use appeal_emails::get_appeal_emails;
+pub use appeal_emails::set_appeal_emails;
 pub use appeal_proof::get_appeal_proof;
 pub(crate) use apps::actions_confirmed_by;
 pub(crate) use apps::active_owner;
@@ -223,6 +227,8 @@ pub struct Backend {
 	/// The host's database, for the work `leptoskit_auth` owns once a
 	/// closure has committed. `None` refuses closing an account.
 	pub db: Option<Db>,
+	/// Sends what isn't about signing in. `None` sends nothing.
+	pub mailer: Option<Arc<dyn Mailer>>,
 	/// Immutable private evidence storage (local dev store or Backblaze B2).
 	pub evidence_store: Arc<EvidenceStore>,
 	/// Runs a rule's local check again over the sealed proof.
@@ -439,6 +445,7 @@ impl Backend {
 			verification,
 			auth,
 			db,
+			mailer: None,
 			evidence_store,
 			local_check_replayer: Arc::new(local_check_replayer),
 			app_attest,
@@ -475,6 +482,7 @@ impl Backend {
 			verification,
 			auth,
 			db,
+			mailer: None,
 			evidence_store,
 			local_check_replayer: Arc::new(MediaPipeReplayer::new(model_dir)),
 			app_attest: None,

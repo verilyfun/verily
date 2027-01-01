@@ -389,6 +389,16 @@ pub enum AppealStatus {
 	Rejected,
 }
 
+/// Whether somebody gets an email when appeals wait for their answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AppealEmails {
+	On,
+	Off,
+	/// This server sends none, or the account has no address.
+	Unavailable,
+}
+
 /// The shared limit for a participant's appeal, counted in characters.
 pub const MAX_APPEAL_REASON_CHARS: usize = 1000;
 

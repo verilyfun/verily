@@ -399,7 +399,8 @@ async fn count_open(connection: &impl Read, reviewer: Id<AuthAccount>) -> rpc::R
 	}
 }
 
-async fn count_for_creator(
+/// Those that wait for somebody as the creator of the actions.
+pub(crate) async fn count_for_creator(
 	connection: &impl Read,
 	backend: &Backend,
 	creator: Id<AuthAccount>,

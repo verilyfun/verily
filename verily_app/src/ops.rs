@@ -21,6 +21,7 @@ use crate::model::AppAttestKeyRegistered;
 use crate::model::AppLinkRedirect;
 use crate::model::AppLinkView;
 use crate::model::AppProofPhase;
+use crate::model::AppealEmails;
 use crate::model::AppealItem;
 use crate::model::AppealProof;
 use crate::model::AppealReceipt;
@@ -683,6 +684,23 @@ pub async fn list_review_appeals(
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn count_waiting_appeals(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<u32> {
 	verily_backend::serve::count_waiting_appeals(cx).await
+}
+
+/// Whether the signed-in account gets an email when appeals wait for its answer.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_appeal_emails(
+	cx: &leptoskit::rpc::QueryCx,
+) -> leptoskit::rpc::Result<AppealEmails> {
+	verily_backend::serve::get_appeal_emails(cx).await
+}
+
+/// Turns those emails on or off for the signed-in account.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn set_appeal_emails(
+	cx: &leptoskit::rpc::MutationCx,
+	on: bool,
+) -> leptoskit::rpc::Result<AppealEmails> {
+	verily_backend::serve::set_appeal_emails(cx, on).await
 }
 
 /// The rejected proof of an open appeal, for whoever may decide it.

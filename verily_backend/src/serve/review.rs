@@ -60,6 +60,8 @@ use super::parse_id;
 use super::proof_kind;
 use super::require_active;
 use super::requirements;
+use crate::jobs::appeal_mail::EmailAboutAppeal;
+use crate::jobs::appeal_mail::GATHER;
 use crate::schema::AccountClosureRow;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
@@ -913,6 +915,11 @@ pub async fn submit_appeal(
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
+	cx.enqueue(EmailAboutAppeal {
+		appeal_id: appeal.id,
+	})
+	.after(GATHER)
+	.await?;
 	Ok(AppealReceipt {
 		id: appeal.id.to_string(),
 	})

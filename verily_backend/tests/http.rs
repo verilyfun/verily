@@ -9,6 +9,7 @@
 
 use leptoskit_auth::Auth;
 use leptoskit_auth::Keys;
+use leptoskit_auth::Mail;
 use leptoskit_auth::RequestInfo;
 use leptoskit_auth::Transport;
 use leptoskit_axum::axum::body::Body;
@@ -51,6 +52,16 @@ async fn seeded_host() -> verily_backend::Host {
 		.await
 		.unwrap();
 	host
+}
+
+#[tokio::test]
+async fn what_the_server_sends_goes_to_the_same_mailbox_as_its_sign_in_codes() {
+	let host = seeded_host().await;
+	let mailer = host.backend.0.mailer.as_ref().unwrap();
+	let mail = Mail::plain("creator@example.com", "An appeal", "It waits.");
+	mailer.send(mail.clone()).await.unwrap();
+	let mailbox = host.mailbox.as_ref().unwrap();
+	assert_eq!(mailbox.messages(), [mail]);
 }
 
 #[tokio::test]

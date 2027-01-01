@@ -29,6 +29,12 @@ pub struct Account {
 	/// Display name shown on public action and attempt surfaces.
 	#[db(min_len = 1, max_len = 100)]
 	pub display_name: String,
+	/// Whether Verily emails them about appeals that wait for their answer.
+	#[db(private, live = skip, default = true)]
+	pub emails_about_appeals: bool,
+	/// When it last did.
+	#[db(private, live = skip)]
+	pub appeals_emailed_at: Option<Timestamp>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
@@ -47,6 +53,8 @@ impl OnSignUp for Account {
 		NewAccount {
 			id: account,
 			display_name,
+			emails_about_appeals: true,
+			appeals_emailed_at: None,
 		}
 		.insert(tx)
 		.await?;

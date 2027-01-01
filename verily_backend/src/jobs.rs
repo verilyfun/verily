@@ -9,6 +9,7 @@
 	reason = "background sweeps propagate leptoskit_db::DbError directly"
 )]
 
+pub mod appeal_mail;
 mod replayed;
 
 use std::collections::HashSet;
@@ -1880,6 +1881,7 @@ pub fn link_jobs() {
 	let _ = start_payouts;
 	let _ = send_payouts;
 	let _ = expire_requests;
+	let _ = appeal_mail::email_about_appeal;
 	let _ = crate::events::send_events;
 }
 

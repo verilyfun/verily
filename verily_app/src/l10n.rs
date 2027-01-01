@@ -783,6 +783,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.`
 	fn appeals_cannot_accept(&self) -> &'static str;
+	/// In place of appealsEmailsOn once they've turned the emails off, above appealsEmailsStart.
+	///
+	/// `Verily doesn't email you about new appeals.`
+	fn appeals_emails_off(&self) -> &'static str;
+	/// At the end of the page with the appeals, above appealsEmailsStop. Nothing is said when Verily can't email them.
+	///
+	/// `Verily emails you about new appeals on your actions, at most once a day.`
+	fn appeals_emails_on(&self) -> &'static str;
+	/// Button under appealsEmailsOff. Turns the emails about new appeals on again.
+	///
+	/// `Email me`
+	fn appeals_emails_start(&self) -> &'static str;
+	/// Button under appealsEmailsOn. Turns the emails about new appeals off.
+	///
+	/// `Don't email me`
+	fn appeals_emails_stop(&self) -> &'static str;
 	/// Explains an empty appeals list.
 	///
 	/// `When someone contests a rejection on one of your actions, it shows up here.`
@@ -851,7 +867,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.`
 	fn appeals_reviewer_can_accept(&self) -> &'static str;
-	/// Shown when an appeal decision fails.
+	/// Shown when an appeal decision fails, or turning the emails about appeals on or off.
 	///
 	/// `We couldn't save that. Try again.`
 	fn appeals_save_failed(&self) -> &'static str;
@@ -7834,6 +7850,18 @@ impl Messages for En {
 	}
 	fn appeals_cannot_accept(&self) -> &'static str {
 		"You can't accept this one. You can reject it and explain why, but then nobody else can accept it either."
+	}
+	fn appeals_emails_off(&self) -> &'static str {
+		"Verily doesn't email you about new appeals."
+	}
+	fn appeals_emails_on(&self) -> &'static str {
+		"Verily emails you about new appeals on your actions, at most once a day."
+	}
+	fn appeals_emails_start(&self) -> &'static str {
+		"Email me"
+	}
+	fn appeals_emails_stop(&self) -> &'static str {
+		"Don't email me"
 	}
 	fn appeals_empty_body(&self) -> &'static str {
 		"When someone contests a rejection on one of your actions, it shows up here."

@@ -5805,7 +5805,7 @@
   },
   "appealsSaveFailed": "We couldn't save that. Try again.",
   "@appealsSaveFailed": {
-    "description": "Shown when an appeal decision fails."
+    "description": "Shown when an appeal decision fails, or turning the emails about appeals on or off."
   },
   "appealsAlreadyDecided": "That appeal was already decided, so your answer wasn't saved.",
   "@appealsAlreadyDecided": {
@@ -5826,6 +5826,22 @@
   "appealsReviewerCanAccept": "Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.",
   "@appealsReviewerCanAccept": {
     "description": "Shown instead of appealsCannotAccept to an action's creator when one of Verily's reviewers can still accept the appeal. Don't promise that a reviewer will look at it or that the reward is safe. A rejection is final."
+  },
+  "appealsEmailsOn": "Verily emails you about new appeals on your actions, at most once a day.",
+  "@appealsEmailsOn": {
+    "description": "At the end of the page with the appeals, above appealsEmailsStop. Nothing is said when Verily can't email them."
+  },
+  "appealsEmailsOff": "Verily doesn't email you about new appeals.",
+  "@appealsEmailsOff": {
+    "description": "In place of appealsEmailsOn once they've turned the emails off, above appealsEmailsStart."
+  },
+  "appealsEmailsStop": "Don't email me",
+  "@appealsEmailsStop": {
+    "description": "Button under appealsEmailsOn. Turns the emails about new appeals off."
+  },
+  "appealsEmailsStart": "Email me",
+  "@appealsEmailsStart": {
+    "description": "Button under appealsEmailsOff. Turns the emails about new appeals on again."
   },
   "appTitle": "Verily",
   "@appTitle": {

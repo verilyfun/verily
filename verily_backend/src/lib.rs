@@ -41,6 +41,7 @@ use leptoskit_auth::Auth;
 use leptoskit_auth::AuthBuilder;
 use leptoskit_auth::AuthError;
 use leptoskit_auth::Mailbox;
+use leptoskit_auth::Mailer;
 use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::extract::Request;
 use leptoskit_axum::axum::http::Uri;
@@ -235,6 +236,18 @@ where
 	app
 }
 
+/// What sends the emails that aren't about signing in: the development mailbox
+/// where there is one, and the provider otherwise, if its key is set.
+fn mailer(mailbox: Option<&Mailbox>) -> Option<Arc<dyn Mailer>> {
+	match mailbox {
+		Some(mailbox) => Some(Arc::new(mailbox.clone())),
+		// A debug server keeps its sign-in codes in LeptosKit's own mailbox, also
+		// with a key. These reach nobody either.
+		None if cfg!(debug_assertions) => Some(Arc::new(Mailbox::new())),
+		None => Some(Arc::new(mail::ResendMailer::from_env()?)),
+	}
+}
+
 /// Builds Verily on a migrated `db`, with sign-in from `auth`.
 ///
 /// When `config` includes `[auth.idp]`, the identity provider is built and
@@ -248,6 +261,10 @@ where
 ///
 /// When sign-in, the identity provider, verification, or rewards cannot be
 /// built.
+#[allow(
+	clippy::too_many_lines,
+	reason = "builds every part of the host once, in the order they need each other"
+)]
 pub fn start(
 	db: &Db,
 	mut auth: AuthBuilder,
@@ -308,13 +325,15 @@ pub fn start(
 	};
 	rewards::open(&rewards);
 
-	let backend = BackendHandle::new(Backend::from_env_checked(
+	let mut backend = Backend::from_env_checked(
 		rewards.0.clone(),
 		verification.clone(),
 		Some(auth.clone()),
 		Some(db.clone()),
 		!cfg!(debug_assertions),
-	)?);
+	)?;
+	backend.mailer = mailer(mailbox.as_ref());
+	let backend = BackendHandle::new(backend);
 
 	let identify = identify(auth.clone(), rewards.clone(), backend.clone());
 	let rpc = operations(db.clone()).identify(identify);

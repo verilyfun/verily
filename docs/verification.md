@@ -799,7 +799,16 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     (`count_waiting_appeals`), and nothing when none does. It counts what the
     list shows them, except the ones that the list tells a creator to leave to
     the reviewers. One that nobody can accept counts too, because the person who
-    sent it still waits. Nobody is sent an email or a notification.
+    sent it still waits.
+  - The creator also gets an email that says how many wait, and nothing about
+    them or whoever sent them (`verily_backend/src/jobs/appeal_mail.rs`). Each
+    appeal queues a job for 10 minutes later, so several at once become one
+    email, and there are at least 24 hours between two. An appeal that comes
+    sooner waits until then. An email counts as sent before it goes out, so a
+    crash can lose one but never sends it twice. None is sent when all that
+    wait are for the reviewers. The creator turns these emails off and on at
+    the end of the page (`set_appeal_emails`). Nobody else is emailed, and the
+    participant isn't told of the answer that way.
   - Each appeal says when it was sent. In the last two weeks before the
     recording is deleted, it also says when that happens. The job that deletes
     it asks the same function (`appealed_proof_until`).
