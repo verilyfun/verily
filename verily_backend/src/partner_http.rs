@@ -1222,6 +1222,41 @@ mod tests {
 		assert!(!verifies(&new.sign_jws(&claims), &old.jwks()));
 	}
 
+	/// The receipt that `docs/platform.md` gives an App's developer to try their
+	/// own check with says what the document shows, and only its own key fits.
+	#[test]
+	fn the_receipt_in_the_docs_is_signed_like_a_real_one() {
+		let docs = include_str!("../../docs/platform.md");
+		let (_, section) = docs.split_once("### Receipt\n").unwrap();
+		let (shown, section) = section
+			.split_once("### Check a receipt's signature\n")
+			.unwrap();
+		let (_, shown) = shown.split_once("```json\n").unwrap();
+		let (shown, _) = shown.split_once("\n```").unwrap();
+		let shown: serde_json::Value = serde_json::from_str(shown).unwrap();
+		let app = shown["aud"].as_str().unwrap();
+		assert!(section.contains(&format!("`{app}`")));
+
+		let (_, example) = section.split_once("const receipt = [\n").unwrap();
+		let (parts, example) = example.split_once("].join(\".\");\n").unwrap();
+		let parts: Vec<_> = parts
+			.lines()
+			.map(|line| line.trim().trim_end_matches(',').trim_matches('"'))
+			.collect();
+		let token = parts.join(".");
+		let (_, key) = example.split_once("const keys = [\n").unwrap();
+		let (key, _) = key.split_once(",\n];").unwrap();
+		let key: serde_json::Value = serde_json::from_str(key.trim()).unwrap();
+		let claims = URL_SAFE_NO_PAD.decode(parts[1]).unwrap();
+		assert_eq!(
+			serde_json::from_slice::<serde_json::Value>(&claims).unwrap(),
+			shown
+		);
+		assert!(verifies(&token, &serde_json::json!({ "keys": [key] })));
+		let real = ReceiptSigner::from_seed([7; 32], Vec::new());
+		assert!(!verifies(&token, &real.jwks()));
+	}
+
 	#[test]
 	fn a_key_id_is_the_rfc_7638_thumbprint() {
 		// The key and thumbprint printed in RFC 8037, appendix A.3.

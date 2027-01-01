@@ -632,6 +632,25 @@ mod tests {
 		assert!(!silent.spoken_challenge);
 	}
 
+	/// An App's developer reads in the table which fields they can leave out.
+	#[test]
+	fn the_table_in_the_docs_names_every_field_and_the_required_ones() {
+		let docs = include_str!("../../../docs/platform.md");
+		let (_, table) = docs.split_once("| Field              | Required").unwrap();
+		let (table, _) = table.split_once("\n\n").unwrap();
+		let (mut required, mut optional) = (Vec::new(), Vec::new());
+		for row in table.lines().skip(2) {
+			let mut cells = row.trim_matches('|').split('|').map(str::trim);
+			let name = cells.next().unwrap().trim_matches('`');
+			match cells.next().unwrap() {
+				"Yes" => required.push(name),
+				_ => optional.push(name),
+			}
+		}
+		assert_eq!(required, FIELDS[..REQUIRED]);
+		assert_eq!(optional, FIELDS[REQUIRED..]);
+	}
+
 	#[test]
 	fn every_field_is_kept() {
 		let draft = parse(&body(|body| {
