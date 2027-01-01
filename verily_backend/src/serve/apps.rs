@@ -79,9 +79,9 @@ const LINK_CODES_PER_HOUR: u64 = 20;
 const WEBHOOK_TESTS: u64 = 10;
 const WEBHOOK_TEST_WINDOW: Duration = Duration::minutes(10);
 
-/// How many calls, confirmations and actions of an App its owner can see, of
-/// each.
-const LISTED: u8 = 50;
+/// How many calls, confirmations, actions and requests for a proof of an App its
+/// owner can see, of each.
+pub(super) const LISTED: u8 = 50;
 
 /// The longest name of an App or a creator, as their tables limit it.
 const NAME_LENGTH: usize = 80;
@@ -488,7 +488,7 @@ pub async fn remove_app_redirect_uri(
 
 /// The signed-in person's own App, also once it's revoked, so that they can
 /// still read what it did.
-async fn readable_app(cx: &rpc::QueryCx, app_id: &str) -> rpc::Result<VerilyAppRow> {
+pub(super) async fn readable_app(cx: &rpc::QueryCx, app_id: &str) -> rpc::Result<VerilyAppRow> {
 	let owner = me(cx.context())?;
 	active_owner(cx.db(), owner).await?;
 	let id = Id::<VerilyAppRow>::from_uuid(parse_id(app_id)?);
@@ -1208,6 +1208,8 @@ async fn app_dto(
 		.unwrap_or_default();
 	let uris = VerilyAppRedirectUriRow::query()
 		.filter(|u| u.app_id.eq(row.id))
+		.order_by(|u| u.created_at.asc())
+		.order_by(|u| u.id.asc())
 		.all(connection)
 		.await
 		.map_err(db)?

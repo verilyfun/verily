@@ -2003,6 +2003,20 @@ pub struct VerilyAppConfirmation {
 	pub received_at_unix: i64,
 }
 
+/// One proof that an App asked somebody for. It never says who answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerilyAppProofRequest {
+	/// The request's id, as the App got it.
+	pub id: String,
+	pub kind: VerificationRequestKind,
+	/// The App's own words.
+	pub instructions: Option<String>,
+	/// The status of its receipt now. `None` while it has no result. A newer
+	/// server may send one that this build doesn't know.
+	pub status: Option<String>,
+	pub created_at_unix: i64,
+}
+
 /// One of a creator's own actions that their App confirms.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerilyAppAction {

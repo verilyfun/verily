@@ -194,6 +194,7 @@ pub use verification_requests::accept_verification_request;
 pub use verification_requests::decline_verification_request;
 pub use verification_requests::finish_verification_request;
 pub use verification_requests::get_verification_request;
+pub use verification_requests::list_app_proof_requests;
 
 use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;

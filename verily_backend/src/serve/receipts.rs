@@ -79,6 +79,23 @@ struct Proofs {
 	place: Option<Proof>,
 }
 
+/// Whether an App gets no result yet. `held` is whether staff hold the attempt:
+/// until they have decided, neither a receipt nor the recording leaves Verily,
+/// whatever was decided before.
+pub(crate) fn is_waiting(
+	request: &VerificationRequestRow,
+	attempt: Option<&Attempt>,
+	held: bool,
+) -> bool {
+	match (request.status.as_str(), attempt) {
+		("open", _) | ("accepted", None) => true,
+		("accepted" | "completed", Some(attempt)) => {
+			held || attempt.status == "collecting_evidence"
+		}
+		_ => false,
+	}
+}
+
 /// The receipt's status. Everything but `pendingReview` is final, unless an
 /// appeal changes a rejection.
 pub(crate) fn status(request: &VerificationRequestRow, attempt: Option<&Attempt>) -> &'static str {
