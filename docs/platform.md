@@ -521,7 +521,7 @@ The answer is 201, and the person opens its `url`:
 
 Make `state` up anew for each request, from random characters. Keep it together
 with the `requestId` for the person who is signed in to your app. It's how you
-notice that somebody came back with another person's answer.
+notice that somebody came back with the answer to another person's request.
 
 The deep link carries only the request id. The Verily app loads everything
 else from the server, so a forged link can only point at a real request.
@@ -610,11 +610,15 @@ which needs no code and no webhook.
 
 **The link works for whoever accepts it first**, and the receipt only says that
 this person proved it. If somebody passes their link on, a friend's proof makes
-their request `verified`. Step 1 notices that, and the event alone doesn't. So
-when it matters who it was, compare `sub` in the receipt with the id that your
-App has for them, from [linking with a deep link](#linking-participants) or from
-an earlier receipt that passed step 1. A pasted link code doesn't prove that it's
-theirs.
+their request `verified`. Step 1 notices that when the friend comes back to your
+app, but not when the friend sends them the address with the code. The event alone
+never shows it.
+
+When it has to be the same person each time, compare `sub` in the receipt with the
+id from [linking with a deep link](#linking-participants) or from an earlier
+receipt. The same `sub` means the same Verily account as before. It doesn't say
+whose that is: somebody who had help from the start has the helper's id from the
+start. A pasted link code doesn't prove that it's theirs either.
 
 ### Receipt
 
@@ -625,7 +629,7 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
 {
   "iss": "https://verily.fun",
   "aud": "01a0b2c3-1111-7222-8333-444455556666",
-  "sub": "vls_example",
+  "sub": "vls_ABCDEFGHIJKLMNOPQRSTUV",
   "jti": "01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
   "iat": 1791820900,
   "kind": "video",
@@ -752,9 +756,9 @@ Try your own code with this receipt. It's the one above, for the App
 
 ```js
 const receipt = [
-  "eyJhbGciOiJFZERTQSIsImtpZCI6InZYdlp5bTR3V1dySWhRNUhIU0prV3NkUnppbC1CV2V5QXBocjFQeEQ2ODAiLCJ0eXAiOiJKV1QifQ",
-  "eyJhdWQiOiIwMWEwYjJjMy0xMTExLTcyMjItODMzMy00NDQ0NTU1NTY2NjYiLCJjaGVja3MiOnsiY2FwdHVyZVNpZ25hdHVyZSI6InBhc3NlZCIsImNvbnRlbnQiOiJwYXNzZWQiLCJkZXZpY2VJbnRlZ3JpdHkiOiJwYXNzZWQiLCJsaXZlQ2FwdHVyZSI6InBhc3NlZCIsImxpdmVDaGFsbGVuZ2UiOiJwYXNzZWQiLCJwbGFjZSI6Im5vdENoZWNrZWQifSwiZXZpZGVuY2UiOnsibWltZVR5cGUiOiJ2aWRlby9tcDQiLCJzaGEyNTYiOiI5Zjg2ZDA4MTg4NGM3ZDY1OWEyZmVhYTBjNTVhZDAxNWEzYmY0ZjFiMmIwYjgyMmNkMTVkNmMxNWIwZjAwYTA4In0sImlhdCI6MTc5MTgyMDkwMCwiaXNzIjoiaHR0cHM6Ly92ZXJpbHkuZnVuIiwianRpIjoiMDFhMGIyYzQtNWQ2ZS03ZjgwLTlhMWItMmMzZDRlNWY2MDcxIiwia2luZCI6InZpZGVvIiwic3RhdHVzIjoidmVyaWZpZWQiLCJzdWIiOiJ2bHNfZXhhbXBsZSIsInN1Ym1pdHRlZEF0IjoiMjAyNi0xMC0xMlQxNjowMToxMloifQ",
-  "WlP8JB-QPBDFTkej-yaEeRAv4ujX_IXGBgCu-Fyp6BtGYYcdKDdrqvMpgWTsLUP7oUwP6wjivAdmAaP0TYJNAw",
+  "eyJhbGciOiJFZERTQSIsImtpZCI6ImNONXoxX1dpdFR0UnR6b1FzbEcxRDIyZHpjOWQwZ1FBVzdYSXg1UnYyTkUiLCJ0eXAiOiJKV1QifQ",
+  "eyJhdWQiOiIwMWEwYjJjMy0xMTExLTcyMjItODMzMy00NDQ0NTU1NTY2NjYiLCJjaGVja3MiOnsiY2FwdHVyZVNpZ25hdHVyZSI6InBhc3NlZCIsImNvbnRlbnQiOiJwYXNzZWQiLCJkZXZpY2VJbnRlZ3JpdHkiOiJwYXNzZWQiLCJsaXZlQ2FwdHVyZSI6InBhc3NlZCIsImxpdmVDaGFsbGVuZ2UiOiJwYXNzZWQiLCJwbGFjZSI6Im5vdENoZWNrZWQifSwiZXZpZGVuY2UiOnsibWltZVR5cGUiOiJ2aWRlby9tcDQiLCJzaGEyNTYiOiI5Zjg2ZDA4MTg4NGM3ZDY1OWEyZmVhYTBjNTVhZDAxNWEzYmY0ZjFiMmIwYjgyMmNkMTVkNmMxNWIwZjAwYTA4In0sImlhdCI6MTc5MTgyMDkwMCwiaXNzIjoiaHR0cHM6Ly92ZXJpbHkuZnVuIiwianRpIjoiMDFhMGIyYzQtNWQ2ZS03ZjgwLTlhMWItMmMzZDRlNWY2MDcxIiwia2luZCI6InZpZGVvIiwic3RhdHVzIjoidmVyaWZpZWQiLCJzdWIiOiJ2bHNfQUJDREVGR0hJSktMTU5PUFFSU1RVViIsInN1Ym1pdHRlZEF0IjoiMjAyNi0xMC0xMlQxNjowMToxMloifQ",
+  "WOwEvgQt2DjomD2Wdl4ZOgTwuEjiOu8uwYugKKbu7NEgprXNEEBmqjt6sb3b1tWziaQaQIOmUlOXyoUbGhk8Cw",
 ].join(".");
 const keys = [
   {
@@ -762,8 +766,8 @@ const keys = [
     "crv": "Ed25519",
     "alg": "EdDSA",
     "use": "sig",
-    "kid": "vXvZym4wWWrIhQ5HHSJkWsdRzil-BWeyAphr1PxD680",
-    "x": "XQVclQzVe6O0N19tMnoL0GQFAscxqafdB2tRz0YeDL8"
+    "kid": "cN5z1_WitTtRtzoQslG1D22dzc9d0gQAW7XIx5Rv2NE",
+    "x": "8PIyVPUD2RKjC2o7RyQOylghCth7LEYH4U5NIuKUsYY"
   },
 ];
 ```

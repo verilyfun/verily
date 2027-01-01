@@ -1236,6 +1236,9 @@ mod tests {
 		let shown: serde_json::Value = serde_json::from_str(shown).unwrap();
 		let app = shown["aud"].as_str().unwrap();
 		assert!(section.contains(&format!("`{app}`")));
+		// An App may check that an id looks like one.
+		let person = shown["sub"].as_str().unwrap().strip_prefix("vls_");
+		assert_eq!(person.unwrap().len(), 22);
 
 		let (_, example) = section.split_once("const receipt = [\n").unwrap();
 		let (parts, example) = example.split_once("].join(\".\");\n").unwrap();
