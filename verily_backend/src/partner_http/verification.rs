@@ -6,6 +6,7 @@ use std::sync::Arc;
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
+use leptoskit_auth::Auth;
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::Bytes;
@@ -360,7 +361,7 @@ pub(super) async fn create(
 			let Some(_turn) = state.answering.next(app, end).await else {
 				break;
 			};
-			match open(&db, &headers, &draft, end).await {
+			match open(&db, &state.backend.0, &headers, &draft, end).await {
 				Ok(response) => return Ok(response),
 				Err(error) if error.is_contended() => {}
 				Err(error) => return Err(Refusal::failed(&error)),
@@ -371,7 +372,13 @@ pub(super) async fn create(
 	.await
 }
 
-async fn open(db: &Db, headers: &HeaderMap, draft: &Draft, end: Instant) -> rpc::Result<Response> {
+async fn open(
+	db: &Db,
+	backend: &Backend,
+	headers: &HeaderMap,
+	draft: &Draft,
+	end: Instant,
+) -> rpc::Result<Response> {
 	let tx = begin(db, end).await?;
 	let app = match still_calling(&tx, headers).await? {
 		Ok(app) => app.id,
@@ -431,11 +438,14 @@ async fn open(db: &Db, headers: &HeaderMap, draft: &Draft, end: Instant) -> rpc:
 	.insert(&tx)
 	.await?;
 	commit(tx, end).await?;
+	// The page for it is where this server's app is.
+	let origin = backend.auth.as_ref().and_then(Auth::origin);
+	let origin = origin.unwrap_or("https://verily.fun");
 	Ok((
 		StatusCode::CREATED,
 		Json(json!({
 			"requestId": request.id.to_string(),
-			"url": format!("https://verily.fun/r/{}", request.id),
+			"url": format!("{origin}/r/{}", request.id),
 			"appUrl": format!("verily://r/{}", request.id),
 			"status": "open",
 			"expiresAt": timestamp(request.expires_at),

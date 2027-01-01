@@ -10,6 +10,8 @@ use chrono::Utc;
 use ed25519_dalek::Signature;
 use ed25519_dalek::Verifier as _;
 use ed25519_dalek::VerifyingKey;
+use leptoskit_auth::Auth;
+use leptoskit_auth::Keys;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::http::Request;
@@ -459,6 +461,35 @@ async fn an_app_gets_a_link_that_carries_only_the_request_id() {
 	scene
 		.open(|body| body["redirectUri"] = "com.partner.hiker://done".into())
 		.await;
+}
+
+#[tokio::test]
+async fn a_request_links_to_the_server_that_has_it() {
+	const ORIGIN: &str = "https://app.verily.example";
+	let scene = Scene::new().await;
+	let auth = Auth::builder(&scene.world.db, Keys::single("test", [7; 32]))
+		.mailer(leptoskit_auth::Mailbox::new())
+		.origin(ORIGIN)
+		.build()
+		.unwrap();
+	let backend = verily_backend::Backend::for_test(
+		scene.world.rewards.clone(),
+		std::sync::Arc::new(verily_verification::Verification::closed().unwrap()),
+		Some(auth.clone()),
+		Some(scene.world.db.clone()),
+	);
+	let world = World {
+		db: scene.world.db.clone(),
+		auth,
+		rewards: scene.world.rewards.clone(),
+		backend: verily_backend::BackendHandle::new(backend),
+	};
+	let response = post(&world, &scene.app, CREATE, &Scene::body(|_| {})).await;
+	let body = read(response, StatusCode::CREATED).await;
+	let id = body["requestId"].as_str().unwrap();
+	assert_eq!(body["url"], format!("{ORIGIN}/r/{id}"));
+	// The phone app knows no other server.
+	assert_eq!(body["appUrl"], format!("verily://r/{id}"));
 }
 
 #[tokio::test]
