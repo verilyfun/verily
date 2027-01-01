@@ -2,7 +2,9 @@
 //! be saved: once it's published, the server keeps the details as they are.
 
 use leptoskit::native::{Live, Role};
-use leptoskit::prelude::{Element, FocusRequest, Fragment, Get, GetUntracked, RwSignal, Set, View};
+use leptoskit::prelude::{
+	Element, FocusRequest, Fragment, Get, GetUntracked, Reveal, RwSignal, ScrollAlign, Set, View,
+};
 use leptoskit::query::{MutationHandle, QueryClient, QueryData, QueryFilter, use_query_client};
 use leptoskit::reactive::{Executor, use_context};
 use leptoskit::rpc::FnError;
@@ -385,13 +387,15 @@ pub(super) struct StepsFocus {
 	pub news: FocusRequest,
 	/// The button to go back to: Publish, or Pause.
 	pub button: FocusRequest,
+	/// The whole question. It's taller than the buttons, and its answers come last.
+	pub question: Reveal,
 }
 
 /// Asks once before an action goes live, in place of the buttons. A draft that
 /// was funded says whether its reward is still on offer. `unnamed` says that its
 /// creator has no name yet.
 pub(super) fn confirmation(
-	focus: FocusRequest,
+	focus: StepsFocus,
 	title: &str,
 	funding: Option<DraftFunding>,
 	unnamed: Option<Element>,
@@ -408,7 +412,12 @@ pub(super) fn confirmation(
 	chrome::Card(
 		232,
 		Fragment::new()
-			.with(chrome::Title(l10n.editor_publish_confirm_title(title)).focus_on(focus))
+			.with(
+				chrome::Title(l10n.editor_publish_confirm_title(title))
+					.focus_on(focus.news)
+					// A browser stops scrolling once the focus is here, so it's asked again.
+					.on_focus(move || focus.question.request()),
+			)
 			.with(reward.map(chrome::Body))
 			.with(chrome::Body(l10n.editor_publish_confirm_body()))
 			.with(unnamed)
@@ -419,6 +428,7 @@ pub(super) fn confirmation(
 				chrome::Primary(l10n.editor_publish_confirm(), on_publish, false, 234)
 			}),
 	)
+	.reveal_on(focus.question, ScrollAlign::Nearest)
 }
 
 /// How a published action is doing, in place of Save and Publish. The way
@@ -685,6 +695,11 @@ pub(super) mod tests {
 		}
 
 		pub fn answer(&mut self, draft: DraftInput) {
+			self.answer_before_the_page_redraws(draft);
+			self.ui.pump();
+		}
+
+		pub fn answer_before_the_page_redraws(&self, draft: DraftInput) {
 			let action_id = draft.id.clone().expect("a stored action");
 			self.owner.with(|| {
 				use_query_client().set_query_data(
@@ -693,7 +708,6 @@ pub(super) mod tests {
 					draft,
 				);
 			});
-			self.ui.pump();
 		}
 
 		/// Opens the action `id` the way its creator does, in the list.
@@ -775,10 +789,12 @@ pub(super) mod tests {
 			self.press_at_once(&[name, name]);
 		}
 
-		/// Presses all `names` before the page redraws.
+		/// Presses all `names`, or ticks them, before the page redraws.
 		pub fn press_at_once(&mut self, names: &[&str]) {
 			for name in names {
-				let frame = self.ui.find(&button(name)).unwrap().frame;
+				let tick = Finder::aria_role(Role::Checkbox, *name);
+				let found = self.ui.find(&button(name));
+				let frame = found.or_else(|_| self.ui.find(&tick)).unwrap().frame;
 				let surface = self.ui.surface();
 				let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
 				let target = surface.hit_test(x, y).unwrap();
@@ -839,6 +855,21 @@ pub(super) mod tests {
 				left.extend(page.children(id));
 			}
 			found.expect(name)
+		}
+
+		/// The focus arrives where it was last asked for.
+		pub fn gets_the_focus(&mut self) {
+			let asked = self.focus();
+			let page = self.ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			while let Some(id) = left.pop() {
+				if page.props(id).focus_request == asked {
+					let _ = page.dispatch_event(id, &NativeEvent::Focus);
+					break;
+				}
+				left.extend(page.children(id));
+			}
+			self.ui.pump();
 		}
 
 		/// What the page was asked to scroll to. A later request has a higher
@@ -1416,8 +1447,15 @@ pub(super) mod tests {
 
 	/// Fills in the blank form at `/actions/new`, with a reward.
 	fn fill(screen: &mut Screen) {
+		fill_in(&mut screen.ui, "1.25");
+	}
+
+	/// The same, with a reward of `amount`.
+	fn fill_in(ui: &mut WidgetTester, amount: &str) {
 		let l10n = L10n::new(&[]);
-		screen.settle();
+		// Its draft has an id by then.
+		settle();
+		ui.pump();
 		for (label, text) in [
 			(l10n.editor_title_label(), "Photograph the river"),
 			(l10n.editor_place_pin(), "Westminster Bridge"),
@@ -1425,17 +1463,21 @@ pub(super) mod tests {
 				l10n.editor_verifier_prompt_label(),
 				"Show the water and one bank.",
 			),
-			(l10n.editor_reward_amount_label(), "1.25"),
+			(l10n.editor_reward_amount_label(), amount),
 		] {
 			let field = Finder::aria_role(Role::TextBox, label);
-			screen.ui.enter_text(&field, text).unwrap();
-			screen.ui.pump();
+			ui.enter_text(&field, text).unwrap();
+			ui.pump();
 		}
 	}
 
 	fn new_form() -> Screen {
+		new_form_for("1.25")
+	}
+
+	fn new_form_for(amount: &str) -> Screen {
 		let mut screen = Screen::open(Route::NewAction);
-		fill(&mut screen);
+		fill_in(&mut screen.ui, amount);
 		screen
 	}
 
@@ -1688,7 +1730,7 @@ pub(super) mod tests {
 	}
 
 	/// A rewarded draft that can be saved: its reward ends soon enough.
-	fn payable() -> DraftInput {
+	pub(in crate::editor) fn payable() -> DraftInput {
 		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
 		let mut draft = rewarded(DraftFunding::Editable);
 		draft.schedule.as_mut().unwrap().expires_at = Some("2027-02-10T18:30:00+00:00".into());
@@ -1727,27 +1769,29 @@ pub(super) mod tests {
 	/// has: that's what got lost. So what goes live is always what the page shows.
 	#[test]
 	fn what_was_there_before_a_lost_save_is_saved_before_it_goes_live() {
-		let l10n = L10n::new(&[]);
-		let save_first = l10n.editor_save_before_publishing();
-		let mut screen = Screen::editing(action(DraftStatus::Draft));
-		screen.settle();
-		screen.type_title(FILM);
-		lose_the_answer(&mut screen);
-		screen.type_title(PHOTO);
-		screen.press(PUBLISH);
-		assert_eq!([screen.shows(save_first), screen.shows(CONFIRM)], [1, 0]);
-
-		screen.later(stored(FILM));
-		assert_eq!(screen.title(), PHOTO);
-		assert_eq!(screen.shows(CONFIRM), 0);
-		screen.press(PUBLISH);
-		assert_eq!([screen.shows(save_first), screen.shows(CONFIRM)], [1, 0]);
-
-		save(&mut screen, 3);
-		screen.settle();
-		assert_eq!(saves(), [edit(FILM, 1), edit(PHOTO, 2)]);
-		screen.publish();
-		assert_eq!(sent::<PublishAction>().revision, 3);
+		for is_read_first in [false, true] {
+			let mut screen = changed();
+			lose_the_answer(&mut screen);
+			screen.type_title(PHOTO);
+			let before = saves().len();
+			if is_read_first {
+				screen.later(stored(FILM));
+				assert_eq!(screen.title(), PHOTO);
+			} else {
+				// What got lost goes out again first.
+				save_answered(2);
+			}
+			save_answered(3);
+			screen.press(PUBLISH);
+			assert_eq!(screen.shows(CONFIRM), 0);
+			screen.settle();
+			let sends = [edit(FILM, 1), edit(PHOTO, 2)];
+			assert_eq!(saves()[before..], sends[usize::from(is_read_first)..]);
+			assert_eq!(screen.shows(CONFIRM), 1);
+			screen.press("Publish now");
+			screen.settle();
+			assert_eq!(sent::<PublishAction>().revision, 3);
+		}
 	}
 
 	/// Both times the draft went out as it was already stored. What was typed in
@@ -2596,31 +2640,36 @@ pub(super) mod tests {
 	/// starts a blank one from then on, so nothing else would lead back there.
 	#[test]
 	fn a_draft_whose_answer_got_lost_opens_with_what_was_typed_since() {
-		let mut screen = new_form();
-		let lost = lose_the_answer(&mut screen).new_id.unwrap();
-		screen.type_title("Film the river");
-		let stored = DraftInput {
-			id: Some(lost.clone()),
-			..action(DraftStatus::Draft)
-		};
-		screen.open_from_list(&lost, DraftStatus::Draft);
-		assert_eq!(screen.title(), "Film the river");
-		screen.answer(stored);
-		assert_eq!(screen.title(), "Film the river");
-		// It's a stored draft, so it can go live once this is saved.
-		screen.press(PUBLISH);
-		let save_first = L10n::new(&[]).editor_save_before_publishing();
-		assert_eq!(screen.shows(save_first), 1);
+		// It's a stored draft, so it can go live once this is saved, and its reward is
+		// funded.
+		let fund_first = L10n::new(&[]).editor_fund_first();
+		for (pressed, says) in [(SAVE, SAVED), (PUBLISH, fund_first)] {
+			let mut screen = new_form();
+			let lost = lose_the_answer(&mut screen).new_id.unwrap();
+			screen.type_title("Film the river");
+			let stored = DraftInput {
+				id: Some(lost.clone()),
+				..action(DraftStatus::Draft)
+			};
+			screen.open_from_list(&lost, DraftStatus::Draft);
+			assert_eq!(screen.title(), "Film the river");
+			screen.answer(stored);
+			assert_eq!(screen.title(), "Film the river");
 
-		screen.post_an_action();
-		assert_eq!(screen.title(), "");
-		screen.open_from_list(&lost, DraftStatus::Draft);
-		assert_eq!(screen.title(), "Film the river");
-		save_as(&mut screen, &lost, 2);
-		screen.settle();
-		let edit = sent::<SaveAction>();
-		assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
-		assert_eq!((edit.new_id, screen.shows(SAVED)), (None, 1));
+			screen.post_an_action();
+			assert_eq!(screen.title(), "");
+			screen.open_from_list(&lost, DraftStatus::Draft);
+			assert_eq!(screen.title(), "Film the river");
+			server_answers::<SaveAction>(Ok(DraftSaved {
+				id: lost.clone(),
+				revision: 2,
+			}));
+			screen.press(pressed);
+			screen.settle();
+			let edit = sent::<SaveAction>();
+			assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
+			assert_eq!((edit.new_id, screen.shows(says)), (None, 1), "{pressed}");
+		}
 	}
 
 	/// Nothing was typed since, so there's nothing to keep from a newer version.
@@ -2708,23 +2757,39 @@ pub(super) mod tests {
 		assert_eq!(screen.title(), "");
 	}
 
+	/// The question is about what was saved, and that's what goes live.
 	#[test]
 	fn unsaved_edits_are_saved_before_they_can_be_published() {
-		let l10n = L10n::new(&[]);
-		let mut screen = Screen::editing(action(DraftStatus::Draft));
-		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
-		screen.ui.enter_text(&title, "Film the river").unwrap();
-		screen.press(PUBLISH);
-		assert_eq!(screen.shows(l10n.editor_save_before_publishing()), 1);
-		assert_eq!(screen.shows("Publish “Film the river”?"), 0);
+		for (mut screen, save) in [(new_form_for(""), first(PHOTO)), (changed(), edit(FILM, 1))] {
+			let (before, focus) = (saves().len(), screen.focus());
+			let title = save.0.clone();
+			save_answered(2);
+			screen.press(PUBLISH);
+			assert!(!went_on(&screen, PUBLISH), "too early");
+			screen.settle();
+			assert_eq!(saves()[before..], [save]);
+			assert!(went_on(&screen, PUBLISH));
+			let question = Finder::text(format!("Publish “{title}”?"));
+			screen.focuses(&question, focus);
+			assert_eq!([SAVED, FAILED].map(|text| screen.shows(text)), [0, 0]);
 
-		screen
-			.ui
-			.enter_text(&title, "Photograph the river")
-			.unwrap();
+			// It's what's stored now, so the next press only asks.
+			screen.press("Cancel");
+			assert_eq!(screen.navigation.current(), river_editor());
+			assert_eq!(screen.title(), title);
+			screen.publish();
+			assert_eq!(saves().len(), before + 1);
+			assert_eq!(sent::<PublishAction>().revision, 2);
+			assert_eq!(screen.shows(&format!("{title} is live.")), 1);
+		}
+		assert_eq!(times_sent::<PublishAction>(), 2, "only when she says so");
+
+		// What's typed back to what is stored needs no save.
+		let mut screen = changed();
+		let before = saves().len();
+		screen.type_title(PHOTO);
 		screen.press(PUBLISH);
-		assert_eq!(screen.shows(CONFIRM), 1);
-		assert_eq!(screen.shows(l10n.editor_save_before_publishing()), 0);
+		assert_eq!((screen.shows(CONFIRM), saves().len()), (1, before));
 	}
 
 	pub(in crate::editor) fn rewarded(funding: DraftFunding) -> DraftInput {
@@ -2742,17 +2807,28 @@ pub(super) mod tests {
 	#[test]
 	fn an_unfunded_reward_is_funded_before_publishing_asks() {
 		let l10n = L10n::new(&[]);
-		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(l10n.editor_fund_first()), 1);
 		assert_eq!(screen.shows(CONFIRM), 0);
 
-		// Unsaved edits come first: funding would fix the draft without them.
-		screen.ui.enter_text(&title, "Film the river").unwrap();
-		screen.press(PUBLISH);
-		assert_eq!(screen.shows(l10n.editor_save_before_publishing()), 1);
-		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+		// Unsaved edits are saved first: funding would fix the draft without them.
+		let mut draft = Screen::editing(payable());
+		draft.settle();
+		draft.type_title(FILM);
+		for mut screen in [draft, new_form()] {
+			let before = saves().len();
+			save_answered(2);
+			screen.press(PUBLISH);
+			assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+			screen.settle();
+			assert_eq!(screen.shows(l10n.editor_fund_first()), 1);
+			assert!(!went_on(&screen, PUBLISH));
+			assert_eq!(saves().len(), before + 1);
+			screen.press(l10n.hub_fund());
+			let (_, revision, _) = FUNDING.take().expect("a wallet to open");
+			assert_eq!(revision, 2);
+		}
 
 		// Without a reward there is nothing to fund.
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
@@ -2763,6 +2839,32 @@ pub(super) mod tests {
 		screen.ui.enter_text(&amount, "").unwrap();
 		screen.ui.pump();
 		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+	}
+
+	/// Nobody could fund it by the time it's saved.
+	#[test]
+	fn a_reward_that_ends_while_it_is_saved_gets_a_new_date() {
+		let l10n = L10n::new(&[]);
+		let draft = payable();
+		let ends = at(draft
+			.schedule
+			.as_ref()
+			.unwrap()
+			.expires_at
+			.as_ref()
+			.unwrap());
+		let mut screen = Screen::editing(draft);
+		screen.settle();
+		screen.type_title(FILM);
+		press_slowly(&mut screen, PUBLISH, stored_as(2));
+		set_clock(ends.timestamp_millis());
+		advance(Duration::from_secs(1));
+		screen.ui.pump();
+		assert_eq!(saves(), [edit(FILM, 1)]);
+		// By the reward, and by the button that was pressed.
+		assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 2);
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+		assert!(!went_on(&screen, PUBLISH));
 	}
 
 	#[test]
@@ -2951,13 +3053,14 @@ pub(super) mod tests {
 		let mut screen = publish(DraftFunding::Ended, -1);
 		assert_eq!([screen.shows(WITHOUT), screen.shows(OVER)], [1, 0]);
 		assert_eq!(screen.buttons(&WAYS), [0, 0]);
-		assert!(screen.scrolls().is_empty());
+		let asked = screen.scrolls().into_iter().max();
 		// It can close before she answers, and then the server refuses it.
 		clock(0);
 		screen.press("Publish now");
 		screen.settle();
 		assert_eq!([screen.shows(CONFIRM), screen.shows(OVER)], [0, 1]);
 		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+		assert!(screen.scrolls().into_iter().max() > asked);
 		assert_eq!(times_sent::<PublishAction>(), 0);
 
 		// The buttons take the place of the one she pressed, at the page's end.
@@ -2997,12 +3100,12 @@ pub(super) mod tests {
 		assert_eq!([screen.shows(CONFIRM), screen.shows(CLOSED)], [1, 0]);
 		clock(0);
 		server_answers::<PublishAction>(Err(refused("draftClosed")));
-		let scrolls = screen.scrolls().len();
+		let asked = screen.scrolls().into_iter().max();
 		screen.press("Publish now");
 		screen.settle();
 		assert_eq!([screen.shows(CONFIRM), screen.shows(CLOSED)], [0, 1]);
 		assert_eq!(screen.shows("One thing to fix: Closes."), 1);
-		assert_eq!(screen.scrolls().len(), scrolls + 1);
+		assert!(screen.scrolls().into_iter().max() > asked);
 		assert_eq!(screen.buttons(&WAYS), [0, 0]);
 		assert_eq!(times_sent::<PublishAction>(), 1);
 
@@ -3464,21 +3567,19 @@ pub(super) mod tests {
 	#[test]
 	fn what_the_buttons_said_goes_when_the_action_moved_on_elsewhere() {
 		let l10n = L10n::new(&[]);
-		let save_first = l10n.editor_save_before_publishing();
 		for later in [
 			elsewhere(DraftStatus::Live),
 			rewarded(DraftFunding::AwaitingFunding),
 			rewarded(DraftFunding::Locked),
 		] {
-			let mut screen = Screen::editing(action(DraftStatus::Draft));
-			screen.type_title("Film the river");
-			screen.press(PUBLISH);
+			let mut screen = changed();
+			lose_the_answer(&mut screen);
 			// It can still be saved, so that's still what to do.
 			screen.later(action(DraftStatus::Draft));
-			assert_eq!([screen.shows(CHANGED), screen.shows(save_first)], [0, 1]);
+			assert_eq!([screen.shows(CHANGED), screen.shows(FAILED)], [0, 1]);
 
 			screen.later(later.clone());
-			assert_eq!([screen.shows(CHANGED), screen.shows(save_first)], [1, 0]);
+			assert_eq!([screen.shows(CHANGED), screen.shows(FAILED)], [1, 0]);
 
 			// The form still answers a tap, whenever the action is read again.
 			let app = Finder::aria_role(Role::Checkbox, l10n.do_proof_app());
@@ -3627,11 +3728,24 @@ pub(super) mod tests {
 		screen
 	}
 
-	/// Presses Preview, and the server takes a second to answer the save.
-	fn preview_slowly(screen: &mut Screen, answer: Result<DraftSaved, FnError>) {
+	/// The buttons that save the draft before they go on.
+	const SAVES_FIRST: [&str; 2] = [PREVIEW, PUBLISH];
+
+	/// Presses one of them, and the server takes a second to answer the save.
+	fn press_slowly(screen: &mut Screen, pressed: &str, answer: Result<DraftSaved, FnError>) {
 		server_answers_late::<SaveAction>(answer);
-		screen.press(PREVIEW);
+		screen.press(pressed);
 		screen.settle();
+	}
+
+	/// Whether the one that was `pressed` went on: Preview to the page, or Publish to
+	/// its question.
+	fn went_on(screen: &Screen, pressed: &str) -> bool {
+		let opens = screen.navigation.current() == river_page();
+		let asks = screen.buttons(&["Publish now"]) == [1];
+		let is_preview = pressed == PREVIEW;
+		assert!(!(if is_preview { asks } else { opens }), "{pressed}");
+		if is_preview { opens } else { asks }
 	}
 
 	fn stored_as(revision: i64) -> Result<DraftSaved, FnError> {
@@ -3642,21 +3756,27 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn a_draft_that_is_saved_shows_its_page_at_once() {
-		// The space wouldn't be stored.
-		for typed in [None, Some("Photograph the river ")] {
-			let mut screen = Screen::editing(action(DraftStatus::Draft));
-			screen.settle();
-			if let Some(typed) = typed {
-				screen.type_title(typed);
+	fn a_press_on_a_draft_that_is_saved_goes_on_at_once() {
+		for pressed in SAVES_FIRST {
+			// The space wouldn't be stored.
+			for typed in [None, Some("Photograph the river ")] {
+				let mut screen = Screen::editing(action(DraftStatus::Draft));
+				screen.settle();
+				if let Some(typed) = typed {
+					screen.type_title(typed);
+				}
+				screen.press(pressed);
+				assert!(went_on(&screen, pressed));
+				screen.settle();
+				assert_eq!(times_sent::<SaveAction>(), 0);
+				if pressed == PREVIEW {
+					screen.back();
+				} else {
+					screen.press("Cancel");
+				}
+				assert_eq!(screen.navigation.current(), river_editor());
+				assert_eq!(screen.title(), typed.unwrap_or(PHOTO));
 			}
-			screen.press(PREVIEW);
-			assert_eq!(screen.navigation.current(), river_page());
-			screen.settle();
-			assert_eq!(times_sent::<SaveAction>(), 0);
-			screen.back();
-			assert_eq!(screen.navigation.current(), river_editor());
-			assert_eq!(screen.title(), typed.unwrap_or(PHOTO));
 		}
 	}
 
@@ -3721,37 +3841,39 @@ pub(super) mod tests {
 		}
 	}
 
-	/// The page would throw away what the phone finds.
+	/// The page would throw away what the phone finds, and what goes live would be
+	/// without it.
 	#[test]
-	fn a_page_does_not_open_while_the_phone_looks_for_the_place() {
-		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
-		let mut screen = changed();
-		preview_slowly(&mut screen, stored_as(2));
-		screen.owner.with(|| {
-			let store = use_context::<Store>().expect("a form");
-			locates(&store, "editor.river");
-		});
-		screen.ui.pump();
-		advance(Duration::from_secs(1));
-		screen.ui.pump();
-		screen.settle();
-		assert_eq!(screen.shows(SAVED), 1);
-		assert_eq!(screen.navigation.current(), river_editor());
-		assert!(screen.ui.tap(&button(PREVIEW)).is_err(), "it still looks");
+	fn a_press_does_not_go_on_while_the_phone_looks_for_the_place() {
+		for pressed in SAVES_FIRST {
+			set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+			let mut screen = changed();
+			press_slowly(&mut screen, pressed, stored_as(2));
+			screen.owner.with(|| {
+				let store = use_context::<Store>().expect("a form");
+				locates(&store, "editor.river");
+			});
+			screen.ui.pump();
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			screen.settle();
+			assert_eq!(screen.shows(SAVED), 1, "{pressed}");
+			assert!(!went_on(&screen, pressed));
+			assert!(screen.ui.tap(&button(pressed)).is_err(), "it still looks");
+		}
 	}
 
 	/// Another version would take the place of what the phone finds.
 	#[test]
 	fn a_newer_version_waits_while_the_phone_looks_for_the_place() {
-		for saves in [false, true] {
+		for pressed in [SAVE, PREVIEW, PUBLISH] {
 			set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
 			let mut screen = changed();
-			if saves {
-				preview_slowly(&mut screen, stored_as(2));
-			} else {
-				server_answers::<SaveAction>(stored_as(2));
-				screen.press(SAVE);
+			if pressed == SAVE {
+				save(&mut screen, 2);
 				screen.settle();
+			} else {
+				press_slowly(&mut screen, pressed, stored_as(2));
 			}
 			screen.owner.with(|| {
 				let store = use_context::<Store>().expect("a form");
@@ -3766,36 +3888,76 @@ pub(super) mod tests {
 			advance(Duration::from_secs(1));
 			screen.ui.pump();
 			screen.settle();
-			assert_eq!(screen.title(), FILM, "{saves}");
-			assert_eq!(screen.navigation.current(), river_editor());
-			assert!(screen.ui.tap(&button(PREVIEW)).is_err(), "it still looks");
+			assert_eq!(screen.title(), FILM, "{pressed}");
+			assert!(!went_on(&screen, pressed));
+			assert!(screen.ui.tap(&button(pressed)).is_err(), "it still looks");
 		}
 	}
 
-	/// Nothing else happens after the save, so the page has to ask for that draw.
+	/// Nothing else happens after the save, so the form has to ask for that draw.
 	/// And it's drawn with every step of the press and of the answer before that,
 	/// when the page would still show what was stored earlier.
 	#[test]
-	fn a_browser_shows_the_page_by_itself_once_the_draft_is_saved() {
-		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
-		let page = EditAction {
-			action: "river".into(),
-		};
-		let draft = action(DraftStatus::Draft);
-		let (mut ui, _) = browser_of(page.into(), &query_scope::<GetDraft>(), draft, |_| {});
-		let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
-		ui.enter_text(&title, FILM).unwrap();
-		server_answers_late::<SaveAction>(stored_as(2));
-		ui.tap(&button(PREVIEW)).unwrap();
-		settle();
-		ui.pump();
-		assert_eq!(ui.find_all(&title).len(), 1, "too early");
-		advance(Duration::from_secs(1));
-		ui.pump();
-		assert_eq!(saves(), [edit(FILM, 1)]);
-		let shown = ui.semantics();
-		assert!(shown.contains("Opening the action…"), "{shown}");
-		assert_eq!(ui.find_all(&title).len(), 0);
+	fn a_browser_goes_on_by_itself_once_the_draft_is_saved() {
+		for (pressed, shows) in [
+			(PREVIEW, "Opening the action…"),
+			(PUBLISH, "Publish “Film the river”?"),
+		] {
+			set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+			let page = EditAction {
+				action: "river".into(),
+			};
+			let draft = action(DraftStatus::Draft);
+			let (mut ui, _) = browser_of(page.into(), &query_scope::<GetDraft>(), draft, |_| {});
+			let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
+			ui.enter_text(&title, FILM).unwrap();
+			let before = saves().len();
+			server_answers_late::<SaveAction>(stored_as(2));
+			ui.tap(&button(pressed)).unwrap();
+			settle();
+			ui.pump();
+			assert!(!ui.semantics().contains(shows), "{pressed}: too early");
+			assert_eq!(ui.find_all(&title).len(), 1);
+			advance(Duration::from_secs(1));
+			ui.pump();
+			assert_eq!(saves()[before..], [edit(FILM, 1)]);
+			let shown = ui.semantics();
+			assert!(shown.contains(shows), "{shown}");
+			let is_open = usize::from(pressed == PUBLISH);
+			assert_eq!(ui.find_all(&title).len(), is_open, "{pressed}");
+			if pressed == PUBLISH {
+				let question = ui.find(&Finder::text(shows)).unwrap();
+				assert!(question.props.focus_request.is_some());
+			}
+		}
+	}
+
+	/// Its first save gives the form another address on the way, and a draw while the
+	/// answer is taken in must not send another.
+	#[test]
+	fn a_browser_saves_a_new_action_once_before_it_goes_on() {
+		let fund_first = L10n::new(&[]).editor_fund_first();
+		for (amount, says) in [("", CONFIRM), ("1.25", fund_first)] {
+			set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+			let draft = action(DraftStatus::Draft);
+			let server = query_scope::<GetDraft>();
+			let (mut ui, _) = browser_of(Route::NewAction, &server, draft, |_| {});
+			fill_in(&mut ui, amount);
+			let before = saves().len();
+			server_answers_late::<SaveAction>(stored_as(1));
+			ui.tap(&button(PUBLISH)).unwrap();
+			settle();
+			ui.pump();
+			assert_eq!(ui.find_all(&Finder::text(says)).len(), 0, "too early");
+			for _ in 0..5 {
+				advance(Duration::from_secs(1));
+				ui.pump();
+				assert_eq!(ui.find_all(&Finder::text(says)).len(), 1, "{says}");
+			}
+			assert_eq!(saves()[before..], [first(PHOTO)]);
+			assert_eq!(ui.find_all(&Finder::text("Edit action")).len(), 1);
+		}
+		assert_eq!(times_sent::<PublishAction>(), 0);
 	}
 
 	/// It says the same as after a press on Save, and the focus goes to the same
@@ -3809,9 +3971,14 @@ pub(super) mod tests {
 			(FILM, Some(FnError::Network("offline".into())), FAILED),
 			(FILM, refuses("invalidRequest"), INVALID),
 			(FILM, refuses("unsafeText"), l10n.error_action_unsafe_text()),
+			(
+				FILM,
+				refuses("invalidProofRule"),
+				"One thing to fix: Proof.",
+			),
 			(FILM, Some(refused("revisionConflict")), CHANGED),
 		] {
-			let [saved, previewed] = [SAVE, PREVIEW].map(|pressed| {
+			let [saved, previewed, published] = [SAVE, PREVIEW, PUBLISH].map(|pressed| {
 				let mut screen = changed();
 				screen.type_title(title);
 				let (sent, focus) = (saves().len(), screen.focus());
@@ -3821,27 +3988,210 @@ pub(super) mod tests {
 				screen.press(pressed);
 				screen.settle();
 				assert_eq!(saves().len() - sent, usize::from(answer.is_some()));
-				assert_eq!(screen.navigation.current(), river_editor(), "{says}");
+				assert!(!went_on(&screen, pressed), "{says}");
 				assert_eq!(screen.shows(says), 1, "{says}\n{}", screen.ui.semantics());
 				(screen.ui.semantics(), screen.focus() > focus)
 			});
 			assert_eq!(saved, previewed, "{says}");
+			assert_eq!(saved, published, "{says}");
+		}
+	}
+
+	/// How to fund a reward comes above the buttons once it's saved, and the question
+	/// is taller than they are. So the page follows, unless she has gone on.
+	#[test]
+	fn what_a_press_comes_to_is_in_sight() {
+		for pressed in [SAVE, PUBLISH] {
+			for types in [false, true] {
+				let draft = payable();
+				let mut screen = Screen::editing(draft);
+				screen.settle();
+				screen.type_title(FILM);
+				press_slowly(&mut screen, pressed, stored_as(2));
+				assert!(screen.scrolls().is_empty());
+				if types {
+					screen.type_title("Film the river twice");
+				}
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				assert_eq!(screen.scrolls().is_empty(), types, "{pressed}");
+			}
+		}
+		// A browser stops scrolling to the question once the focus is on it.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.press(PUBLISH);
+		let asked = screen.scrolls();
+		assert_eq!(asked.len(), 1);
+		screen.gets_the_focus();
+		let again = screen.scrolls();
+		assert!(again.len() == 1 && again > asked);
+	}
+
+	/// Whoever has left the form finds it at its top again, as on any other visit.
+	#[test]
+	fn a_save_answered_after_she_left_does_not_scroll_her_later() {
+		for pressed in [SAVE, PREVIEW, PUBLISH] {
+			for leaves in [true, false] {
+				let mut screen = Screen::editing(payable());
+				screen.settle();
+				screen.type_title(FILM);
+				press_slowly(&mut screen, pressed, stored_as(2));
+				if leaves {
+					screen.navigation.navigate(Route::Create);
+					screen.ui.pump();
+				}
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				if !leaves {
+					// Preview leaves by itself.
+					let asked = !screen.scrolls().is_empty();
+					assert_eq!(asked, pressed != PREVIEW, "{pressed}");
+					continue;
+				}
+				screen.back();
+				screen.settle();
+				assert_eq!(screen.title(), FILM);
+				assert!(screen.scrolls().is_empty(), "{pressed}");
+			}
+		}
+		let mut screen = Screen::editing(payable());
+		screen.settle();
+		screen.type_title(FILM);
+		save_answered(2);
+		screen.press(PREVIEW);
+		screen.settle();
+		assert!(went_on(&screen, PREVIEW));
+		screen.back();
+		assert!(screen.scrolls().is_empty());
+	}
+
+	/// Without a connection a save can take hours, and its dates pass meanwhile.
+	#[test]
+	fn a_draft_that_closes_while_it_is_saved_leads_to_its_date() {
+		const CLOSES: &str = "2026-12-26T22:00:00+00:00";
+		let l10n = L10n::new(&[]);
+		for (amount, says) in [("", CLOSED), ("1.25", PASSED)] {
+			let mut draft = payable();
+			draft.reward_amount = amount.into();
+			draft.schedule.as_mut().unwrap().closes_at = Some(CLOSES.into());
+			for passes in [false, true] {
+				let mut screen = Screen::editing(draft.clone());
+				screen.settle();
+				screen.type_title(FILM);
+				let before = saves().len();
+				press_slowly(&mut screen, PUBLISH, stored_as(2));
+				set_clock(at(CLOSES).timestamp_millis() - i64::from(!passes) * 60_000);
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				assert_eq!(saves().len(), before + 1);
+				let shown = [says, "One thing to fix: Closes."].map(|text| screen.shows(text));
+				assert_eq!(shown, [usize::from(passes); 2], "{amount}");
+				let asks = !passes && amount.is_empty();
+				assert_eq!(went_on(&screen, PUBLISH), asks, "{amount}");
+				let funds = !passes && !amount.is_empty();
+				let fund = screen.shows(l10n.editor_fund_first());
+				assert_eq!(fund, usize::from(funds), "{amount}");
+				assert_eq!(screen.shows(SAVED), 0);
+				if passes {
+					// It was saved, and its date can still change.
+					assert_eq!(screen.buttons(&[SAVE, PUBLISH]), [1, 1]);
+					assert!(!screen.scrolls().is_empty());
+				}
+			}
+		}
+		// One that has closed by then isn't saved first.
+		let mut draft = action(DraftStatus::Draft);
+		draft.schedule.as_mut().unwrap().closes_at = Some(CLOSES.into());
+		let mut screen = Screen::editing(draft);
+		screen.settle();
+		screen.type_title(FILM);
+		let before = saves().len();
+		screen.press(PUBLISH);
+		screen.settle();
+		assert_eq!((screen.shows(CLOSED), saves().len()), (1, before));
+		assert_eq!(times_sent::<PublishAction>(), 0);
+	}
+
+	/// What goes live is what's stored, so the page only asks while it shows that.
+	#[test]
+	fn a_changed_form_is_never_published_as_it_was() {
+		let daily = L10n::new(&[]).editor_daily();
+		for changes in ["Photo", daily] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			let focus = screen.focus();
+			// A phone can hand over both before the form is drawn again.
+			screen.press_at_once(&[PUBLISH, changes]);
+			assert!(!went_on(&screen, PUBLISH), "{changes}");
+			assert_eq!(screen.buttons(&[SAVE, PUBLISH]), [1, 1]);
+			assert_eq!((screen.focus(), screen.scrolls()), (focus, Vec::new()));
+			screen.settle();
+			assert!(!went_on(&screen, PUBLISH), "{changes}");
+		}
+		assert!(saves().is_empty());
+
+		// Nothing on the page can change while it asks. If anything does, the answer
+		// was about something else.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.press(PUBLISH);
+		screen.owner.with(|| {
+			remember("editor.river.title", String::new).set(FILM.into());
+		});
+		screen.press_twice("Publish now");
+		screen.settle();
+		assert_eq!(screen.title(), FILM);
+		assert_eq!([screen.shows(CONFIRM), screen.shows(FAILED)], [0, 0]);
+		assert_eq!(times_sent::<PublishAction>(), 0);
+		save_answered(2);
+		screen.press(PUBLISH);
+		screen.settle();
+		screen.press("Publish now");
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1)]);
+		assert_eq!(sent::<PublishAction>().revision, 2);
+	}
+
+	/// A phone can hand over the press and the answer to a read before the form is
+	/// drawn again.
+	#[test]
+	fn publish_asks_nothing_about_what_went_live_elsewhere() {
+		for (status, asks) in [
+			(DraftStatus::Live, false),
+			(DraftStatus::Paused, false),
+			// The form shows this version by the time it asks.
+			(DraftStatus::Draft, true),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			screen.answer_before_the_page_redraws(DraftInput {
+				revision: Some(2),
+				..action(status)
+			});
+			screen.press_at_once(&[PUBLISH]);
+			assert_eq!(went_on(&screen, PUBLISH), asks, "{status:?}");
+			screen.settle();
+			assert_eq!(went_on(&screen, PUBLISH), asks, "{status:?}");
 		}
 	}
 
 	#[test]
-	fn pressing_preview_twice_saves_once() {
-		let mut screen = changed();
-		save_answered(2);
-		screen.press_twice(PREVIEW);
-		screen.settle();
-		assert_eq!(saves(), [edit(FILM, 1)]);
-		assert_eq!(screen.navigation.current(), river_page());
+	fn pressing_twice_saves_once() {
+		for pressed in SAVES_FIRST {
+			let mut screen = changed();
+			let before = saves().len();
+			save_answered(2);
+			screen.press_twice(pressed);
+			screen.settle();
+			assert_eq!(saves()[before..], [edit(FILM, 1)]);
+			assert!(went_on(&screen, pressed));
+		}
 	}
 
-	/// The page would open over what she's doing by then.
+	/// The page would open over what she's doing by then, and the question would take
+	/// the form out of her hands.
 	#[test]
-	fn a_page_does_not_open_once_she_is_doing_something_else() {
+	fn a_press_does_not_go_on_once_she_is_doing_something_else() {
 		type Meanwhile = fn(&mut Screen);
 		let l10n = L10n::new(&[]);
 		let types: Meanwhile = |screen| screen.type_title("Film the river twice");
@@ -3882,9 +4232,12 @@ pub(super) mod tests {
 		.into_iter()
 		.enumerate()
 		{
-			for mut screen in [new_form(), changed()] {
-				let had = screen.title();
-				preview_slowly(&mut screen, stored_as(2));
+			for (pressed, mut screen) in SAVES_FIRST
+				.into_iter()
+				.flat_map(|pressed| [(pressed, new_form_for("")), (pressed, changed())])
+			{
+				let (had, before) = (screen.title(), saves().len());
+				press_slowly(&mut screen, pressed, stored_as(2));
 				meanwhile(&mut screen);
 				let at = screen.navigation.current();
 				advance(Duration::from_secs(1));
@@ -3898,12 +4251,14 @@ pub(super) mod tests {
 					assert_eq!(now, at, "{index}");
 					screen.back();
 				}
-				// Nor does it open when she's back at what she had, or comes back.
+				assert!(!went_on(&screen, pressed), "{index}");
+				// Nor does it go on when she's back at what she had, or comes back.
 				if screen.shows(l10n.editor_title_label()) == 1 {
 					screen.type_title(&had);
 					screen.settle();
 				}
-				assert_ne!(screen.navigation.current(), river_page(), "{index}");
+				assert!(!went_on(&screen, pressed), "{index}");
+				assert_eq!(saves().len(), before + 1, "{index}");
 			}
 		}
 	}
@@ -3911,7 +4266,7 @@ pub(super) mod tests {
 	/// Another version is stored by the time her save is answered. The form says so,
 	/// or shows it when she has let go of her own words.
 	#[test]
-	fn a_page_does_not_open_over_the_news_of_another_version() {
+	fn a_press_does_not_go_on_over_the_news_of_another_version() {
 		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
 		// The words can be her own.
 		let live = DraftInput {
@@ -3919,9 +4274,11 @@ pub(super) mod tests {
 			title: FILM.into(),
 			..action(DraftStatus::Live)
 		};
-		for (loads, is_read_first) in [(false, false), (true, false), (true, true)] {
+		for (pressed, (loads, is_read_first)) in SAVES_FIRST.into_iter().flat_map(|pressed| {
+			[(false, false), (true, false), (true, true)].map(|case| (pressed, case))
+		}) {
 			let mut screen = changed();
-			preview_slowly(&mut screen, stored_as(2));
+			press_slowly(&mut screen, pressed, stored_as(2));
 			advance(Duration::from_millis(1));
 			screen.answer(live.clone());
 			assert_eq!(screen.shows(CHANGED), 1);
@@ -3934,9 +4291,10 @@ pub(super) mod tests {
 			}
 			advance(Duration::from_secs(1));
 			screen.ui.pump();
+			assert!(!went_on(&screen, pressed), "{loads} {is_read_first}");
 			advance(Duration::from_millis(1));
 			screen.answer(live.clone());
-			assert_eq!(screen.navigation.current(), river_editor());
+			assert!(!went_on(&screen, pressed), "{loads} {is_read_first}");
 			// Her words are the ones that are live, so nothing is left to load.
 			assert_eq!([screen.shows(CHANGED), screen.buttons(&[VIEW])[0]], [0, 1]);
 		}
@@ -3945,81 +4303,96 @@ pub(super) mod tests {
 	/// The same, when the other version can still be edited. A read that was there
 	/// before the answer to her save counts, too.
 	#[test]
-	fn a_page_does_not_open_with_somebody_elses_words() {
+	fn a_press_does_not_go_on_with_somebody_elses_words() {
 		const OTHERS: &str = "Photograph the river at noon";
 		let l10n = L10n::new(&[]);
 		let newer = |revision| DraftInput {
 			revision: Some(revision),
 			..elsewhere(DraftStatus::Draft)
 		};
-		for goes_on in [false, true] {
+		for (pressed, types) in [
+			(PREVIEW, false),
+			(PREVIEW, true),
+			(PUBLISH, false),
+			(PUBLISH, true),
+		] {
 			set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
 			let mut screen = changed();
-			preview_slowly(&mut screen, stored_as(2));
+			press_slowly(&mut screen, pressed, stored_as(2));
 			advance(Duration::from_millis(1));
 			screen.answer(newer(3));
 			// Until her save is answered, that can be hers.
 			assert_eq!((screen.shows(CHANGED), screen.title().as_str()), (0, FILM));
-			if goes_on {
+			if types {
 				screen.type_title(PHOTO);
 			}
 			advance(Duration::from_secs(1));
 			screen.ui.pump();
 			screen.ui.pump();
-			assert_eq!(screen.navigation.current(), river_editor());
+			assert!(!went_on(&screen, pressed), "{types}");
 			let shown = screen.shows(l10n.editor_newer_shown());
-			let expected = if goes_on { (0, PHOTO) } else { (1, OTHERS) };
+			let expected = if types { (0, PHOTO) } else { (1, OTHERS) };
 			assert_eq!((shown, screen.title().as_str()), expected);
 		}
 
-		// It's her own that was read, so the page has her words.
-		let mut screen = changed();
-		preview_slowly(&mut screen, stored_as(2));
-		advance(Duration::from_millis(1));
-		screen.answer(stored(FILM));
-		advance(Duration::from_secs(1));
-		screen.ui.pump();
-		assert_eq!(screen.navigation.current(), river_page());
+		// It's her own that was read, so what comes next has her words.
+		for pressed in SAVES_FIRST {
+			let mut screen = changed();
+			press_slowly(&mut screen, pressed, stored_as(2));
+			advance(Duration::from_millis(1));
+			screen.answer(stored(FILM));
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			assert!(went_on(&screen, pressed));
+		}
 	}
 
 	/// A browser draws the form while the answer is still being taken in.
 	#[test]
-	fn a_browser_does_not_open_a_page_with_somebody_elses_words() {
-		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
-		let page = EditAction {
-			action: "river".into(),
-		};
-		let (server, draft) = (query_scope::<GetDraft>(), action(DraftStatus::Draft));
-		let (mut ui, client) = browser_of(page.into(), &server, draft, |_| {});
-		let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
-		ui.enter_text(&title, FILM).unwrap();
-		server_answers_late::<SaveAction>(stored_as(2));
-		ui.tap(&button(PREVIEW)).unwrap();
-		settle();
-		advance(Duration::from_millis(1));
-		let read = GetDraft {
-			action_id: "river".into(),
-		};
-		let newer = DraftInput {
-			revision: Some(3),
-			..elsewhere(DraftStatus::Draft)
-		};
-		client.set_query_data(&server, read.into(), newer.clone());
-		advance(Duration::from_secs(1));
-		ui.pump();
-		let shown = ui.find(&title).unwrap().props.value.clone();
-		assert_eq!(shown, Some(newer.title));
+	fn a_browser_does_not_go_on_with_somebody_elses_words() {
+		for pressed in SAVES_FIRST {
+			set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+			let page = EditAction {
+				action: "river".into(),
+			};
+			let (server, draft) = (query_scope::<GetDraft>(), action(DraftStatus::Draft));
+			let (mut ui, client) = browser_of(page.into(), &server, draft, |_| {});
+			let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
+			ui.enter_text(&title, FILM).unwrap();
+			server_answers_late::<SaveAction>(stored_as(2));
+			ui.tap(&button(pressed)).unwrap();
+			settle();
+			advance(Duration::from_millis(1));
+			let read = GetDraft {
+				action_id: "river".into(),
+			};
+			let newer = DraftInput {
+				revision: Some(3),
+				..elsewhere(DraftStatus::Draft)
+			};
+			client.set_query_data(&server, read.into(), newer.clone());
+			advance(Duration::from_secs(1));
+			ui.pump();
+			let shown = ui.find(&title).unwrap().props.value.clone();
+			assert_eq!(shown, Some(newer.title), "{pressed}");
+			assert_eq!(ui.find_all(&button("Publish now")).len(), 0);
+		}
 	}
 
 	/// She has read by then that it went wrong.
 	#[test]
-	fn a_save_that_turns_out_to_be_stored_later_opens_nothing() {
+	fn a_press_does_not_go_on_once_its_save_turns_out_to_be_stored_later() {
 		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
 		let offline = || Err(FnError::Network("offline".into()));
 		// A read can tell after the answer got lost, or before that.
-		for is_read_first in [false, true] {
+		for (pressed, is_read_first) in [
+			(PREVIEW, false),
+			(PREVIEW, true),
+			(PUBLISH, false),
+			(PUBLISH, true),
+		] {
 			let mut screen = changed();
-			preview_slowly(&mut screen, offline());
+			press_slowly(&mut screen, pressed, offline());
 			if is_read_first {
 				advance(Duration::from_millis(500));
 				screen.answer(stored(FILM));
@@ -4032,11 +4405,11 @@ pub(super) mod tests {
 			}
 			screen.settle();
 			assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [1, 0]);
-			assert_eq!(screen.navigation.current(), river_editor());
-			// The next press opens it, because that's what is stored.
+			assert!(!went_on(&screen, pressed), "{is_read_first}");
+			// The next press goes on at once, because that's what is stored.
 			let before = saves().len();
-			screen.press(PREVIEW);
-			assert_eq!(screen.navigation.current(), river_page());
+			screen.press(pressed);
+			assert!(went_on(&screen, pressed), "{is_read_first}");
 			assert_eq!(saves().len(), before);
 		}
 
@@ -4054,17 +4427,19 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn save_draft_never_opens_the_page() {
-		for mut screen in [new_form(), changed()] {
-			// Not even after a Preview that failed.
-			server_answers::<SaveAction>(Err(FnError::Network("offline".into())));
-			screen.press(PREVIEW);
-			screen.settle();
-			save(&mut screen, 2);
-			screen.settle();
-			screen.settle();
-			assert_eq!(screen.shows(SAVED), 1);
-			assert_eq!(screen.navigation.current(), river_editor());
+	fn save_draft_only_ever_saves() {
+		for pressed in SAVES_FIRST {
+			for mut screen in [new_form_for(""), changed()] {
+				// Not even what was pressed before goes on, if that failed.
+				server_answers::<SaveAction>(Err(FnError::Network("offline".into())));
+				screen.press(pressed);
+				screen.settle();
+				save(&mut screen, 2);
+				screen.settle();
+				screen.settle();
+				assert_eq!(screen.shows(SAVED), 1);
+				assert!(!went_on(&screen, pressed));
+			}
 		}
 	}
 
@@ -4101,7 +4476,7 @@ pub(super) mod tests {
 			ROW.map(|name| ButtonState::of(&screen.ui.find(&button(name)).unwrap()))
 		};
 		let ready = [ButtonState::Ready; 3];
-		for (index, pressed) in [(0, SAVE), (1, PREVIEW)] {
+		for (index, pressed) in ROW.into_iter().enumerate() {
 			let mut screen = changed();
 			assert_eq!(states(&screen), ready);
 			let parts = ROW.map(|name| screen.part(name));
@@ -4126,7 +4501,7 @@ pub(super) mod tests {
 			assert_eq!(ROW.map(|name| screen.part(name)), parts, "{pressed}");
 			assert_eq!(screen.focus(), focus, "{pressed}");
 		}
-		assert_eq!(times_sent::<SaveAction>(), 2);
+		assert_eq!(times_sent::<SaveAction>(), 3);
 	}
 
 	/// First save, then look, then publish. On a phone the last two wrap together.

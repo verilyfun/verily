@@ -562,7 +562,7 @@ pub(super) mod tests {
 	use crate::editor::replace::tests::TEMPLATES;
 	use crate::editor::schedule::dates::tests as dates;
 	use crate::editor::status::tests::{
-		LOAD, PUBLISH, SAVE, Screen, action, server_answers_late, times_sent,
+		LOAD, PREVIEW, PUBLISH, SAVE, Screen, action, server_answers_late, times_sent,
 	};
 	use crate::model::{
 		ActionTemplateItem, DraftInput, DraftRecurrence, DraftStatus, VerilyAppRow,
@@ -589,6 +589,7 @@ pub(super) mod tests {
 		"This date has passed, so nobody could earn the reward. Choose a later one.";
 	pub(in crate::editor) const CLOSED: &str =
 		"Its closing date has passed. Choose a later one before you publish it.";
+	const FUND_FIRST: &str = "Fund the reward to publish this action.";
 	const INCOMPLETE: &str = "Enter an amount and the number of payouts to see the total.";
 
 	/// A draft with nothing left to fix.
@@ -821,6 +822,37 @@ pub(super) mod tests {
 		enter(&mut screen, CHECK, "The river and one bank.");
 		assert_eq!(summary(&screen), None);
 		assert_eq!(screen.shows(EMPTY), 0);
+	}
+
+	/// Preview and Publish save it first. So they ask for what a save needs, also
+	/// when what's stored could still be published.
+	#[test]
+	fn every_button_that_saves_asks_the_same_of_the_form() {
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		let blank = || Screen::open(Route::NewAction);
+		let changed = || {
+			let hurried = paying(Some("2027-02-10T18:00:00+00:00"), None);
+			let mut screen = Screen::editing(hurried);
+			enter(&mut screen, TITLE, "Film the river");
+			screen
+		};
+		for (open, says) in [
+			(
+				&blank as &dyn Fn() -> Screen,
+				"Three things to fix: Title, Where the action happens, What Verily should check under “Take a photo”.",
+			),
+			(&changed, "One thing to fix: Payouts end."),
+		] {
+			let [saved, previewed, published] = [SAVE, PREVIEW, PUBLISH].map(|name| {
+				let mut screen = open();
+				screen.press(name);
+				assert_eq!(summary(&screen).as_deref(), Some(says), "{name}");
+				(screen.ui.semantics(), screen.scrolls().len())
+			});
+			assert_eq!(saved, previewed, "{says}");
+			assert_eq!(saved, published, "{says}");
+		}
+		assert_eq!(times_sent::<SaveAction>(), 0);
 	}
 
 	#[test]
@@ -1752,30 +1784,31 @@ pub(super) mod tests {
 
 	#[test]
 	fn an_earlier_notice_does_not_come_back_once_a_problem_is_fixed() {
-		const SAVE_FIRST: &str = "Save your changes before you publish.";
-		let mut screen = Screen::editing(ready());
-		enter(&mut screen, TITLE, "Film the river");
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		let mut screen = Screen::editing(paying(None, None));
 		screen.press(PUBLISH);
-		assert_eq!(screen.shows(SAVE_FIRST), 1);
+		assert_eq!(screen.shows(FUND_FIRST), 1);
 		enter(&mut screen, PLACE, "");
 		screen.press(SAVE);
-		assert_eq!(screen.shows(SAVE_FIRST), 0);
+		assert_eq!(screen.shows(FUND_FIRST), 0);
 		enter(&mut screen, PLACE, "Westminster Bridge");
 		assert_eq!(summary(&screen), None);
-		assert_eq!(screen.shows(SAVE_FIRST), 0);
+		assert_eq!(screen.shows(FUND_FIRST), 0);
 	}
 
 	#[test]
-	fn a_reminder_to_save_goes_once_nothing_is_left_to_save() {
-		const SAVE_FIRST: &str = "Save your changes before you publish.";
-		let mut screen = Screen::editing(ready());
-		enter(&mut screen, TITLE, "Film the river");
+	fn a_reminder_to_fund_goes_once_nothing_is_left_to_fund() {
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		let mut screen = Screen::editing(paying(None, None));
 		screen.press(PUBLISH);
 		enter(&mut screen, PLACE, "");
 		enter(&mut screen, PLACE, "Westminster Bridge");
-		assert_eq!(screen.shows(SAVE_FIRST), 1);
-		enter(&mut screen, TITLE, "Photograph the river");
-		assert_eq!(screen.shows(SAVE_FIRST), 0);
+		assert_eq!(screen.shows(FUND_FIRST), 1);
+		enter(&mut screen, AMOUNT, "");
+		assert_eq!(screen.shows(FUND_FIRST), 0);
+		// It's read out, so it doesn't come back with the amount.
+		enter(&mut screen, AMOUNT, "2.5");
+		assert_eq!(screen.shows(FUND_FIRST), 0);
 	}
 
 	fn river_template() -> ActionTemplateItem {

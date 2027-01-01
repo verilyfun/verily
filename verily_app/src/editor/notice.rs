@@ -28,8 +28,9 @@ pub(super) fn answer(text: impl Into<String>, reveal: Reveal) -> Element {
 #[derive(Clone, Copy)]
 pub(super) struct Notice {
 	said: RwSignal<Said>,
-	/// Scrolls to what was said. By Save and Publish that's only for the ways
-	/// out, which push down the button that was pressed.
+	/// Scrolls to what was said. By Save and Publish that's only when something
+	/// pushes down the button that was pressed: the ways out, or how to fund a
+	/// reward that was saved.
 	pub reveal: Reveal,
 }
 

@@ -1344,10 +1344,6 @@
   "@editorSaveBeforeFunding": {
     "description": "The wallet can only fund the saved reward terms."
   },
-  "editorSaveBeforePublishing": "Save your changes before you publish.",
-  "@editorSaveBeforePublishing": {
-    "description": "Shown when someone presses Publish with unsaved edits. Only the saved draft can go live."
-  },
   "editorChangedTitle": "This draft was changed somewhere else",
   "@editorChangedTitle": {
     "description": "Title of the card in place of Save and Publish when the draft was edited, funded or published on another device, by an App, or by an agent, while this form has unsaved edits."
@@ -1386,7 +1382,7 @@
   },
   "editorPublish": "Publish",
   "@editorPublish": {
-    "description": "Button that publishes the action."
+    "description": "Button that publishes the action, once its creator has answered a question. On a draft it saves first when something isn't saved yet."
   },
   "editorFundAndPublish": "Fund and publish",
   "@editorFundAndPublish": {

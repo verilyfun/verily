@@ -6,6 +6,7 @@ use leptoskit_skribble::WiredCheckbox;
 
 use super::notice::answer;
 use super::problems::{Problems, Spot};
+use super::rules::Forms;
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
 use crate::model::ProofKind;
@@ -76,10 +77,11 @@ impl Proofs {
 	/// The choices, and right under them why the last one pressed can't join.
 	/// Choosing also ends what `problems` say about the old ones. A form that's
 	/// `fixed` can't change any more.
-	pub fn choices(self, fixed: bool, problems: Problems) -> Element {
+	pub fn choices(self, fixed: bool, rules: Forms, problems: Problems) -> Element {
 		let l10n = use_l10n();
 		let chosen = self.chosen.get();
 		let choose = move |proofs| {
+			rules.stay();
 			self.chosen.set(proofs);
 			self.settle();
 			problems.clear_refused_proofs();
