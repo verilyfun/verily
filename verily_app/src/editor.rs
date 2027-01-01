@@ -1396,6 +1396,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													reward.get(),
 													schedule.locked(),
 													move |next| {
+														schedule.pay(next);
 														reward.set(next.to_owned());
 														if !is_written(next) {
 															problems.clear_refused_reward();

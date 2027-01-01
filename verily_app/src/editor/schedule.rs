@@ -53,6 +53,8 @@ pub(super) struct Schedule {
 	closes: Date,
 	capacity: RwSignal<String>,
 	payouts: RwSignal<String>,
+	/// From the first amount on, the number of payouts is the creator's own.
+	had_amount: RwSignal<bool>,
 	wins: RwSignal<String>,
 	expiry: Date,
 	delay: RwSignal<String>,
@@ -96,6 +98,7 @@ impl Schedule {
 			payouts: remember(&format!("{key}.payouts"), || {
 				defaults.max_payouts.to_string()
 			}),
+			had_amount: remember(&format!("{key}.had_amount"), || false),
 			wins: remember(&format!("{key}.wins"), || {
 				defaults.max_wins_per_account.to_string()
 			}),
@@ -143,6 +146,7 @@ impl Schedule {
 				.unwrap_or_default(),
 		);
 		if !amount.is_empty() {
+			self.had_amount.set(true);
 			self.payouts.set(other.max_payouts.to_string());
 			self.wins.set(other.max_wins_per_account.to_string());
 			self.delay.set(other.refund_delay_days.to_string());
@@ -403,6 +407,18 @@ impl Schedule {
 		)
 	}
 
+	/// Takes in what is paid each time. A new reward starts with a payout for each
+	/// completion, if its creator has said how many there can be.
+	pub fn pay(self, amount: &str) {
+		if amount.trim().is_empty() || self.had_amount.get_untracked() {
+			return;
+		}
+		self.had_amount.set(true);
+		if let Some(most) = positive(&self.capacity.get_untracked(), MAX_PAYOUTS) {
+			self.payouts.set(most.to_string());
+		}
+	}
+
 	/// The terms of a reward of `amount`, and what it costs in total. The
 	/// `notice` by the form's buttons says what a tap here changed elsewhere.
 	pub fn reward(self, amount: &str, notice: Notice, problems: Problems) -> Element {
@@ -596,6 +612,47 @@ mod tests {
 			let stop = screen.ui.find(&button(STOP)).unwrap();
 			assert_eq!(stop.props.aria().description.as_deref(), Some(says));
 		}
+	}
+
+	/// After that the number is the creator's, also when they write another amount
+	/// over the first.
+	#[test]
+	fn a_reward_starts_with_a_payout_for_everybody_who_can_do_it() {
+		let payouts = |screen: &Screen| {
+			let field = screen.ui.find(&input(PAYOUTS)).unwrap();
+			field.props.value.clone().unwrap_or_default()
+		};
+		for (most, starts) in [
+			("25", "25"),
+			(" 2048 ", "2048"),
+			("2049", "10"),
+			("", "10"),
+			("some", "10"),
+		] {
+			let mut screen = Screen::open(Route::NewAction);
+			enter(&mut screen, COMPLETIONS, most);
+			enter(&mut screen, AMOUNT, "2");
+			assert_eq!(payouts(&screen), starts, "{most:?}");
+		}
+		let mut screen = Screen::open(Route::NewAction);
+		enter(&mut screen, COMPLETIONS, "25");
+		enter(&mut screen, AMOUNT, "2");
+		assert_eq!(screen.shows(EITHER) + screen.shows(LAST_PAYOUT), 0);
+		enter(&mut screen, PAYOUTS, "10");
+		for amount in ["", "3"] {
+			enter(&mut screen, AMOUNT, amount);
+		}
+		assert_eq!(payouts(&screen), "10");
+		enter(&mut screen, COMPLETIONS, "30");
+		enter(&mut screen, AMOUNT, "35");
+		assert_eq!(payouts(&screen), "10");
+		// A stored reward has its own number from the start.
+		let mut screen = Screen::editing(paying(None, SOON));
+		enter(&mut screen, COMPLETIONS, "25");
+		for amount in ["", "3"] {
+			enter(&mut screen, AMOUNT, amount);
+		}
+		assert_eq!(payouts(&screen), "20");
 	}
 
 	#[test]

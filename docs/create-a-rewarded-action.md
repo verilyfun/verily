@@ -111,12 +111,13 @@ Each kind you choose opens its own fields further down, under a heading such as
   the proof has to pass, in 10 to 2,000 characters. Participants don't see it,
   so put everything they need in **What people do for it**. A hidden rule only
   gets honest people rejected.
-- **Quick check** looks for a hand gesture, a thing, or a sound. People read
-  what it looks for before they start, such as a thumbs-up, so don't pick the
-  answer to a riddle. Verily checks this on its server after the proof is sent,
-  and nothing guides people while they capture. So say in **What people do for
-  it** how to show it, for example close to the camera. With a quick check,
-  **What Verily should check** is optional.
+- **Quick check (optional)** has everyone show a hand gesture or a thing, or
+  record a sound, that Verily recognises by itself. Nothing is checked until you
+  pick which one. People read it before they start, such as a thumbs-up, so don't
+  pick the answer to a riddle. Verily checks this on its server after the proof
+  is sent, and nothing guides people while they capture. So say in **What people
+  do for it** how to show it, for example close to the camera. With a quick
+  check, **What Verily should check** is optional.
 - **Shortest (seconds)** and **Longest (seconds)** set the length of a
   recording, from 3 to 300. The app stops a recording just before the longest
   length. It doesn't send one that's too short, so people have to make it again.
@@ -269,6 +270,10 @@ is no such field, rewards are off on this server.
 People need at least an hour to earn the reward once the action opens. If you
 chose a date under **Opens**, payouts have to end at least an hour after it. And
 the date under **Closes** can't have passed.
+
+If you already said under **When** how many completions there can be, **Number of
+payouts** starts with the same number, so there's one for each. You can change
+it.
 
 **The total is the amount for one completion times the number of payouts.** You
 lock all of it before the action goes live. Participants can then see that the

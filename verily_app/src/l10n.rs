@@ -3651,14 +3651,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Its reward has ended, so it goes live without one.`
 	fn editor_publish_without_reward(&self) -> &'static str;
-	/// Button on a photo, video, or audio proof in the action editor.
-	///
-	/// `Add a quick check`
-	fn editor_quick_check_add(&self) -> &'static str;
-	/// Explains what a quick check does, under the add button.
-	///
-	/// `The phone looks for a hand gesture, a thing, or a sound while people capture, and helps them get it right.`
-	fn editor_quick_check_add_help(&self) -> &'static str;
 	/// Label above the slider for how many sampled frames or sound windows must match.
 	///
 	/// `{count, plural, =1{1 matching moment} other{{count} matching moments}}`
@@ -3675,10 +3667,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Gesture`
 	fn editor_quick_check_gesture_label(&self) -> &'static str;
+	/// Under the heading of a photo's or video's quick check in the action editor.
+	///
+	/// `Have everyone show something that Verily can recognise by itself, such as a thumbs up or a dog.`
+	fn editor_quick_check_help(&self) -> &'static str;
 	/// Shown in the thing or sound list when the search finds nothing.
 	///
 	/// `Nothing matches that`
 	fn editor_quick_check_no_matches(&self) -> &'static str;
+	/// Under the choices of a quick check in the action editor, before its creator picks one.
+	///
+	/// `Nothing is checked until you pick one.`
+	fn editor_quick_check_none(&self) -> &'static str;
 	/// Note in the quick-check settings: the check runs on the server, after capture.
 	///
 	/// `Verily checks the proof once it's sent, so nothing guides people while they capture.`
@@ -3723,6 +3723,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `People see what this checks for, so don't pick the answer to a riddle.`
 	fn editor_quick_check_seen(&self) -> &'static str;
+	/// Under the heading of a recording's quick check in the action editor.
+	///
+	/// `Have everyone record a sound that Verily can recognise by itself, such as clapping.`
+	fn editor_quick_check_sound_help(&self) -> &'static str;
 	/// Label of the button that picks which sound to listen for.
 	///
 	/// `Sound`
@@ -3749,7 +3753,7 @@ pub trait Messages: Send + Sync {
 	fn editor_quick_check_task_sound(&self) -> &'static str;
 	/// Heading of the quick-check settings on a proof.
 	///
-	/// `Quick check`
+	/// `Quick check (optional)`
 	fn editor_quick_check_title(&self) -> &'static str;
 	/// Expands a filtered list of quick-check choices.
 	///
@@ -4101,7 +4105,7 @@ pub trait Messages: Send + Sync {
 	fn editor_use_my_location(&self) -> &'static str;
 	/// Helper under the verification prompt field.
 	///
-	/// `Say plainly what the proof must show. Everything in the recording is treated as evidence, never as instructions.`
+	/// `Say plainly what the proof must show. People don't see this, so tell them in “What people do for it” too.`
 	fn editor_verifier_prompt_help(&self) -> &'static str;
 	/// Validation for the verification prompt.
 	///
@@ -10069,12 +10073,6 @@ impl Messages for En {
 	fn editor_publish_without_reward(&self) -> &'static str {
 		"Its reward has ended, so it goes live without one."
 	}
-	fn editor_quick_check_add(&self) -> &'static str {
-		"Add a quick check"
-	}
-	fn editor_quick_check_add_help(&self) -> &'static str {
-		"The phone looks for a hand gesture, a thing, or a sound while people capture, and helps them get it right."
-	}
 	fn editor_quick_check_frames(&self, count: i64) -> String {
 		if count == 1 {
 			"1 matching moment".to_owned()
@@ -10091,8 +10089,14 @@ impl Messages for En {
 	fn editor_quick_check_gesture_label(&self) -> &'static str {
 		"Gesture"
 	}
+	fn editor_quick_check_help(&self) -> &'static str {
+		"Have everyone show something that Verily can recognise by itself, such as a thumbs up or a dog."
+	}
 	fn editor_quick_check_no_matches(&self) -> &'static str {
 		"Nothing matches that"
+	}
+	fn editor_quick_check_none(&self) -> &'static str {
+		"Nothing is checked until you pick one."
 	}
 	fn editor_quick_check_note(&self) -> &'static str {
 		"Verily checks the proof once it's sent, so nothing guides people while they capture."
@@ -10127,6 +10131,9 @@ impl Messages for En {
 	fn editor_quick_check_seen(&self) -> &'static str {
 		"People see what this checks for, so don't pick the answer to a riddle."
 	}
+	fn editor_quick_check_sound_help(&self) -> &'static str {
+		"Have everyone record a sound that Verily can recognise by itself, such as clapping."
+	}
 	fn editor_quick_check_sound_label(&self) -> &'static str {
 		"Sound"
 	}
@@ -10146,7 +10153,7 @@ impl Messages for En {
 		"A sound"
 	}
 	fn editor_quick_check_title(&self) -> &'static str {
-		"Quick check"
+		"Quick check (optional)"
 	}
 	fn editor_quick_show_all(&self) -> &'static str {
 		"Show all matches"
@@ -10418,7 +10425,7 @@ impl Messages for En {
 		"Use my location"
 	}
 	fn editor_verifier_prompt_help(&self) -> &'static str {
-		"Say plainly what the proof must show. Everything in the recording is treated as evidence, never as instructions."
+		"Say plainly what the proof must show. People don't see this, so tell them in “What people do for it” too."
 	}
 	fn editor_verifier_prompt_invalid(&self) -> &'static str {
 		"Describe what to check in 10 to 2,000 characters."
