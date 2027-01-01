@@ -216,10 +216,10 @@ different for every App so two Apps cannot correlate people.
 - **Deep link.** The App opens
   `https://verily.fun/link?app=<App ID>&redirect_uri=<registered URI>&state=…`.
   The App's page in Verily has it ready to copy for each return address, as the
-  **Link address**. Add `&state=` and a random value of letters and digits to it:
-  a `&`, `+` or `%` arrives changed unless it's encoded. If people can't link
-  with a return address, for example because phones don't open it, the page says
-  so instead.
+  **Link address**, on the server where the App is registered. Add `&state=` and a
+  random value of letters and digits to it: a `&`, `+` or `%` arrives changed unless
+  it's encoded. If people can't link with a return address, for example because
+  phones don't open it, the page says so instead.
   Verily checks that the redirect URI exactly matches one the App registered,
   asks the participant to confirm, then returns to
   `<redirect_uri>?code=<one-time code>&state=…`, or
@@ -470,7 +470,7 @@ sequenceDiagram
   AppServer->>API: POST /api/v1/verification-requests (kind, instructions, place, redirect, state)
   API-->>AppServer: requestId, url
   AppServer-->>AppUI: url
-  AppUI->>V: open https://verily.fun/r/<requestId>
+  AppUI->>V: open the url
   V->>API: load request (who is asking, for what)
   V-->>V: consent, sign in, live capture with full provenance
   V->>API: upload and verify
@@ -506,6 +506,9 @@ The answer is 201, and the person opens its `url`:
   "expiresAt": "2026-10-12T16:15:00Z"
 }
 ```
+
+Take that address from the answer and don't build it yourself: it's on the server
+that you asked.
 
 | Field              | Required       | Notes                                                                                            |
 | ------------------ | -------------- | ------------------------------------------------------------------------------------------------ |
@@ -543,10 +546,14 @@ somebody else answered.
   When one field is wrong, the answer also has a `field` that names it.
 - The redirect must be one that iPhone and Android will open: an `https` page on
   a public host, or an App's own reverse-domain scheme with at least three
-  parts, such as `com.example.app://done`. Its path can't contain `//`, which
-  Android refuses. Any other address is refused with
-  `redirect_uri_not_registered` too, even when it is registered, because the
-  person could not get back to the App.
+  parts, such as `com.example.app://done`. It can't have a port of its own, or
+  `//`, `.` or `..` in its path. Quotation marks, brackets, `<`, `>`, `^`, `|` and
+  backticks have to be encoded, and a parameter's name can't have brackets at
+  all. After an App's own scheme, the last part of a name with dots can't begin
+  with a digit, as in `com.example.app://v1.2`.
+  Verily doesn't register any other address. One that was registered before this
+  rule is refused here with `redirect_uri_not_registered`, because the person
+  couldn't get back to the App.
 - `appUrl` opens the Verily app without a detour through the browser, and does
   nothing on a phone that doesn't have it. `url` always works.
 - At most 60 requests per minute per App, then 429 `rate_limited` with

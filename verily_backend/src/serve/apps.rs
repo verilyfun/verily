@@ -440,7 +440,8 @@ pub async fn add_app_redirect_uri(
 ) -> rpc::Result<VerilyAppDto> {
 	let app = editable_app(cx, &app_id).await?;
 	let uri = uri.trim().to_owned();
-	if !safe_callback(&uri) {
+	// Nobody would ever come back to an address that phones don't open.
+	if !safe_callback(&uri) || !verily_shared::return_address::phones_open(&uri) {
 		return Err(rpc::Error::invalid("invalidRedirectUri"));
 	}
 	if VerilyAppRedirectUriRow::query()

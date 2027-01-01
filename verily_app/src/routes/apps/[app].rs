@@ -1244,15 +1244,14 @@ fn proof_example(app: &VerilyAppRow) -> Option<Element> {
 	)
 }
 
-/// The documented verification request, for `bash` and `zsh`. The address may
-/// have quotation marks: first JSON's are escaped, then the shell's. Phones open
-/// none with a backslash or a control character. Each run makes a new `state`.
+/// The documented verification request, for `bash` and `zsh`. Both replace what
+/// follows a `$` in it. Phones open no address with a quotation mark, a backtick or
+/// a backslash, so nothing else in one is special here or in JSON. Each run makes a
+/// new `state`.
 fn proof_request(origin: &str, uri: &str) -> String {
-	let uri = uri.replace('"', r#"\""#).replace('\'', r"'\''");
+	let uri = uri.replace('$', r"\$");
 	format!(
 		r#"VERILY_APP_KEY='your-app-key'
-VERILY_INSTRUCTIONS='Show a pen and a piece of paper.'
-VERILY_RETURN='{uri}'
 curl --include '{origin}/api/v1/verification-requests' \
   --header "Authorization: Bearer $VERILY_APP_KEY" \
   --header "Verily-Timestamp: $(date +%s)" \
@@ -1260,10 +1259,10 @@ curl --include '{origin}/api/v1/verification-requests' \
   --data @- <<EOF
 {{
   "kind": "photo",
-  "instructions": "$VERILY_INSTRUCTIONS",
+  "instructions": "Show a pen and a piece of paper.",
   "check": "content",
   "shareEvidence": false,
-  "redirectUri": "$VERILY_RETURN",
+  "redirectUri": "{uri}",
   "expiresInSeconds": 900,
   "state": "$(openssl rand -hex 16)"
 }}
@@ -2251,7 +2250,7 @@ mod tests {
 	const RETURN: &str = "https://hiker.example/verily";
 	const GENERIC: &str = "Something went wrong. Try again in a moment.";
 	const SAVING: &str = "Saving…";
-	const BAD_ADDRESS: &str = "Use an exact https address or your app's own scheme, such as com.example.app://verily. Wildcards, #fragments, plain http, and verily: addresses aren't allowed.";
+	const BAD_ADDRESS: &str = "Use an exact https address on a public host, or your app's own scheme with at least two dots, such as com.example.app://verily. Phones don't open others. Wildcards, #fragments, quotation marks and brackets aren't allowed.";
 	const KEY_LIMIT: &str = "An App can have two working keys. Revoke one to make another.";
 
 	/// Every button that changes [`hooked`], from the top down.
@@ -4997,8 +4996,6 @@ EOF"#
 		assert_eq!(
 			request,
 			r#"VERILY_APP_KEY='your-app-key'
-VERILY_INSTRUCTIONS='Show a pen and a piece of paper.'
-VERILY_RETURN='https://hiker.example/verily?from=a%2Fb&next=c+d'
 curl --include 'https://verily.example/api/v1/verification-requests' \
   --header "Authorization: Bearer $VERILY_APP_KEY" \
   --header "Verily-Timestamp: $(date +%s)" \
@@ -5006,10 +5003,10 @@ curl --include 'https://verily.example/api/v1/verification-requests' \
   --data @- <<EOF
 {
   "kind": "photo",
-  "instructions": "$VERILY_INSTRUCTIONS",
+  "instructions": "Show a pen and a piece of paper.",
   "check": "content",
   "shareEvidence": false,
-  "redirectUri": "$VERILY_RETURN",
+  "redirectUri": "https://hiker.example/verily?from=a%2Fb&next=c+d",
   "expiresInSeconds": 900,
   "state": "$(openssl rand -hex 16)"
 }
@@ -5020,13 +5017,15 @@ EOF"#
 		assert!(!request.contains("vly_"));
 	}
 
-	/// The line of the copied request that holds the return address.
+	/// The return address in the copied request, as the shell reads it.
 	fn proof_returns(page: &mut Visit) -> String {
 		let request = copy(page, COPY_PROOF);
 		let line = request
 			.lines()
-			.find(|line| line.starts_with("VERILY_RETURN="));
-		line.unwrap().to_owned()
+			.find_map(|line| line.strip_prefix(r#"  "redirectUri": ""#));
+		line.and_then(|line| line.strip_suffix("\","))
+			.unwrap()
+			.to_owned()
 	}
 
 	#[test]
@@ -5048,8 +5047,7 @@ EOF"#
 		] {
 			let mut page = page_returning(uris, true);
 			page.press(SHOW_PROOF, 0);
-			let line = format!("VERILY_RETURN='{named}'");
-			assert_eq!(proof_returns(&mut page), line, "{uris:?}");
+			assert_eq!(proof_returns(&mut page), named, "{uris:?}");
 		}
 		for uris in [&[][..], &[demo], &[id], &[status], &UNUSABLE] {
 			let page = page_returning(uris, true);
@@ -5058,16 +5056,23 @@ EOF"#
 	}
 
 	#[test]
-	fn an_address_is_escaped_for_json_and_the_shell() {
-		const NASTY: &str = r#"https://hiker.example/o'hara?a="$HOME"&b=`id`&c=$(id)&d=!!'"#;
+	fn nothing_in_an_address_means_anything_to_the_shell() {
+		const NASTY: &str = "https://hiker.example/o'hara?a=$HOME&c=$(id)&d=!!'";
 		serve_from("https://verily.example");
 		let mut page = page_returning(&[NASTY], true);
 		page.press(SHOW_PROOF, 0);
-		// JSON's quotation marks are escaped first, then the shell's.
 		assert_eq!(
 			proof_returns(&mut page),
-			r#"VERILY_RETURN='https://hiker.example/o'\''hara?a=\"$HOME\"&b=`id`&c=$(id)&d=!!'\'''"#
+			r"https://hiker.example/o'hara?a=\$HOME&c=\$(id)&d=!!'"
 		);
+		// These could do more, but phones don't open them either.
+		for uri in [
+			"https://hiker.example/?a=`id`",
+			r"https://hiker.example/?a=\$(id)",
+			r#"https://hiker.example/?a=","check":""#,
+		] {
+			assert_eq!(proofs(&page_returning(&[uri], true)), [1, 0, 0, 1], "{uri}");
+		}
 	}
 
 	#[test]
@@ -5097,14 +5102,14 @@ EOF"#
 			list_apps(&page.client);
 			page.ui.pump();
 		};
-		assert_eq!(proof_returns(&mut page), format!("VERILY_RETURN='{OLD}'"));
+		assert_eq!(proof_returns(&mut page), OLD);
 		list(&mut page, &[NEW]);
-		assert_eq!(proof_returns(&mut page), format!("VERILY_RETURN='{NEW}'"));
+		assert_eq!(proof_returns(&mut page), NEW);
 		list(&mut page, &[]);
 		assert_eq!(proofs(&page), [1, 0, 0, 1]);
 		list(&mut page, &[OLD]);
 		assert_eq!(proofs(&page), [1, 0, 1, 0]);
-		assert_eq!(proof_returns(&mut page), format!("VERILY_RETURN='{OLD}'"));
+		assert_eq!(proof_returns(&mut page), OLD);
 	}
 
 	#[test]

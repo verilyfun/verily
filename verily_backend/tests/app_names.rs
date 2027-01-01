@@ -107,6 +107,45 @@ async fn a_name_without_a_latin_letter_registers() {
 }
 
 #[tokio::test]
+async fn an_app_only_gets_return_addresses_that_phones_open() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = create(&world, &owner, "Hiker", "hiker").await.unwrap();
+	let add = async |uri: &str| {
+		let add = AddAppRedirectUri {
+			app_id: app.id.clone(),
+			uri: uri.into(),
+		};
+		world.call(&owner.identity, add).await
+	};
+	for uri in [
+		"hiker://verily",
+		"https://localhost/verily",
+		"https://hiker.example:8443/verily",
+		"https://hiker.example//verily",
+		"https://hiker.example/verily%2F..",
+		"https://hiker.example/verily?note=\"hi\"",
+		"https://hiker.example/verily?ids[]=1",
+		"com.example.hiker://verily/{id}",
+		"com.example.hiker://v1.2",
+		// Phones open it, but it has a `code` before Verily adds one.
+		"https://hiker.example/verily?code=1",
+	] {
+		let refused = add(uri).await;
+		assert!(refused.is_err(), "{uri}");
+		assert_invalid(refused, "invalidRedirectUri");
+	}
+	let taken = [
+		"com.example.hiker://verily",
+		"https://hiker.example/verily?note=%22hi%22",
+	];
+	for uri in taken {
+		add(uri).await.unwrap();
+	}
+	assert_eq!(apps(&world, &owner).await[0].redirect_uris, taken);
+}
+
+#[tokio::test]
 async fn two_creators_may_use_one_name() {
 	let world = world().await;
 	let ada = world.person("ada@example.test").await;
