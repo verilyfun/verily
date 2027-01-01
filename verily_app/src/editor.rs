@@ -128,22 +128,23 @@ enum Starter {
 	Templates,
 }
 
-/// What a press goes on to once it has saved the draft.
+/// What a press goes on to once what the form says is stored.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Next {
 	Preview,
 	Publish,
 }
 
-/// How far such a press is. A browser draws the form after every write, also
-/// halfway through a press, so only the answer to the save says that it can go on.
+/// How far a press that needs the form to be stored is. A browser draws the form
+/// after every write, also halfway through a press, so only the answer to the save
+/// says that it can go on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
 	/// The save is on its way.
 	Saves,
 	/// It's still on its way, but the form is in use again.
 	Stays,
-	/// It went through, so the press goes on.
+	/// It went through, or nothing had to be saved, so the press goes on.
 	Stored,
 }
 
@@ -205,8 +206,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let at_button = remember(&format!("{key}.at_button"), || None);
 	// What was typed when the form was last sent.
 	let sent_form = remember(&format!("{key}.sent_form"), || None::<(Written, Beside)>);
-	// The press on Preview or Publish whose save is on its way, and how far it is.
-	let pressed = remember(&format!("{key}.pressed"), || None);
+	// The press whose save is on its way, what it goes on to, and how far it is.
+	let pressed = remember(&format!("{key}.pressed"), || None::<(Option<Next>, Step)>);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let reread = remember(&format!("{key}.reread"), || None::<i64>);
@@ -509,6 +510,25 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let unfunded = move || !reward.get().trim().is_empty() && !schedule.funding.get().was_funded();
 	let ended_unfunded = move || unfunded() && schedule.has_ended();
 	let closed_unfunded = move || unfunded() && schedule.has_closed();
+	// A confirmation asks about the form as it is, so it holds still too.
+	let asked_or_published = move || confirming.get() || !status.get().is_draft();
+	let can_change = move || !asked_or_published() && !schedule.locked();
+	let show_closed = move || problems.show(vec![Problem::new(Spot::Closes, Issue::ClosesPassed)]);
+	// Whether it can't go live because it has closed. Then that's said at the date,
+	// which can still change.
+	let refuses_closed = move || {
+		if closed_unfunded() && !schedule.locked() {
+			show_closed();
+		} else if schedule.has_closed() && can_change() {
+			// Saving allows it, so this shows like a refusal by the server, which no
+			// check of the form settles.
+			problems.refuse(problems::refused("draftClosed", None));
+		} else {
+			return false;
+		}
+		notice.set(String::new());
+		true
+	};
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
@@ -523,6 +543,14 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let publish_stored = {
 		let (funding, client) = (funding.clone(), use_query_client());
 		move || {
+			// A save can take hours without a connection, so it can have closed since.
+			if refuses_closed() {
+				return;
+			}
+			// How to fund a reward takes room above the buttons once it's saved.
+			if unfunded() {
+				notice.reveal.request();
+			}
 			if funding.is_checking() {
 				notice.set(l10n.escrow_checking().to_owned());
 			} else if funding.is_mismatched() {
@@ -555,7 +583,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// A press goes on from here and not from the answer to the save: whoever has left
 	// the form doesn't get here, and a new draft has the address by now that "Edit"
 	// and Back lead to. Whoever does something else on the form meanwhile stays, also
-	// when that's undone again.
+	// when that's undone again. On a phone that can also be right after the press,
+	// before the form is drawn.
 	let is_in_use = move || sent_form.get() != Some(typed()) || pin.locating();
 	match pressed.get() {
 		Some((next, Step::Saves)) if is_in_use() => pressed.set(Some((next, Step::Stays))),
@@ -564,12 +593,14 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			// Another version can be stored by now. The form tells, or shows it.
 			if !outdated.get() && last_read <= revision.get() && !is_in_use() {
 				match next {
-					Next::Preview => {
+					Some(Next::Preview) => {
 						if let Some(preview) = &preview {
 							preview();
 						}
 					}
-					Next::Publish => publish_stored(),
+					Some(Next::Publish) => publish_stored(),
+					// A reward that was saved can be funded now, above the buttons.
+					None => notice.reveal.request(),
 				}
 			}
 		}
@@ -621,9 +652,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	problems.settle(|| compose(true).err().unwrap_or_default());
 	notice.settle();
 	started.settle();
-	// A confirmation asks about the form as it is, so it holds still too.
-	let asked_or_published = move || confirming.get() || !status.get().is_draft();
-	let can_change = move || !asked_or_published() && !schedule.locked();
 	let fixed = !can_change();
 	// Locked reward terms already dim their own fields.
 	let dim_terms = asked_or_published() && !schedule.locked();
@@ -907,10 +935,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			let stored = keep(args.variables.draft, args.data);
 			if stored {
 				notice.set_while(l10n.editor_saved(), is_saved);
-				// A reward can be funded now, and how takes room above the buttons.
-				if !is_in_use() {
-					notice.reveal.request();
-				}
 			}
 			status::refresh(&args.client);
 			// Last, because the press goes on right here in a browser.
@@ -964,7 +988,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
-	let show_closed = move || problems.show(vec![Problem::new(Spot::Closes, Issue::ClosesPassed)]);
 	let show_ended = move || problems.show(vec![Problem::new(Spot::Ends, Issue::EndsTooSoon)]);
 
 	let action = saved_id.get().unwrap_or_default();
@@ -1017,6 +1040,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					// It closed while the page asked.
 					cancel();
 					show_over();
+				} else if status.get().is_draft() && !schedule.locked() && !is_saved() {
+					// It asked about something else than what would go live.
+					cancel();
 				} else if !publishing()
 					&& let Some((action_id, revision)) = saved_id.get().zip(revision.get())
 				{
@@ -1047,7 +1073,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 						schedule.send(terms);
 					}
 					sent_form.set(Some(typed()));
-					pressed.set(next.map(|next| (next, Step::Saves)));
+					pressed.set(Some((next, Step::Saves)));
 					save.mutate(SaveAction {
 						draft,
 						new_id: new_id.and_then(|id| id.get()),
@@ -1078,23 +1104,21 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			problems.show(Vec::new());
 			match compose(false) {
 				Err(found) if !schedule.locked() => problems.show(found),
-				_ if closed_unfunded() && !schedule.locked() => show_closed(),
-				// Saving allows it, so this shows like a refusal by the server, which
-				// no check of the form settles.
-				_ if schedule.has_closed() && can_change() => {
-					problems.refuse(problems::refused("draftClosed", None));
-				}
+				_ if refuses_closed() => {}
 				Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
 					submit(Some(Next::Publish));
 				}
-				_ => publish_stored(),
+				_ => {
+					sent_form.set(Some(typed()));
+					pressed.set(Some((Some(Next::Publish), Step::Stored)));
+				}
 			}
 		};
 		// A funded draft has nothing left to save, so publishing comes next. The
 		// buttons keep their places, and with them the keyboard's focus.
 		let (saving, going_live) = (l10n.editor_save(), l10n.editor_publish());
 		let funded = schedule.funding.get().was_funded();
-		let waits = |button| is_saving && pressed.get().map(|(next, _)| next) == button;
+		let waits = |button| is_saving && pressed.get().and_then(|(next, _)| next) == button;
 		let saver = if waits(None) {
 			chrome::Waiting(saving, !funded)
 		} else if funded {

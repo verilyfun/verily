@@ -4023,6 +4023,131 @@ pub(super) mod tests {
 		assert!(again.len() == 1 && again > asked);
 	}
 
+	/// Whoever has left the form finds it at its top again, as on any other visit.
+	#[test]
+	fn a_save_answered_after_she_left_does_not_scroll_her_later() {
+		for pressed in [SAVE, PREVIEW, PUBLISH] {
+			for leaves in [true, false] {
+				let mut screen = Screen::editing(payable());
+				screen.settle();
+				screen.type_title(FILM);
+				press_slowly(&mut screen, pressed, stored_as(2));
+				if leaves {
+					screen.navigation.navigate(Route::Create);
+					screen.ui.pump();
+				}
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				if !leaves {
+					// Preview leaves by itself.
+					let asked = !screen.scrolls().is_empty();
+					assert_eq!(asked, pressed != PREVIEW, "{pressed}");
+					continue;
+				}
+				screen.back();
+				screen.settle();
+				assert_eq!(screen.title(), FILM);
+				assert!(screen.scrolls().is_empty(), "{pressed}");
+			}
+		}
+		let mut screen = Screen::editing(payable());
+		screen.settle();
+		screen.type_title(FILM);
+		save_answered(2);
+		screen.press(PREVIEW);
+		screen.settle();
+		assert!(went_on(&screen, PREVIEW));
+		screen.back();
+		assert!(screen.scrolls().is_empty());
+	}
+
+	/// Without a connection a save can take hours, and its dates pass meanwhile.
+	#[test]
+	fn a_draft_that_closes_while_it_is_saved_leads_to_its_date() {
+		const CLOSES: &str = "2026-12-26T22:00:00+00:00";
+		let l10n = L10n::new(&[]);
+		for (amount, says) in [("", CLOSED), ("1.25", PASSED)] {
+			let mut draft = payable();
+			draft.reward_amount = amount.into();
+			draft.schedule.as_mut().unwrap().closes_at = Some(CLOSES.into());
+			for passes in [false, true] {
+				let mut screen = Screen::editing(draft.clone());
+				screen.settle();
+				screen.type_title(FILM);
+				let before = saves().len();
+				press_slowly(&mut screen, PUBLISH, stored_as(2));
+				set_clock(at(CLOSES).timestamp_millis() - i64::from(!passes) * 60_000);
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				assert_eq!(saves().len(), before + 1);
+				let shown = [says, "One thing to fix: Closes."].map(|text| screen.shows(text));
+				assert_eq!(shown, [usize::from(passes); 2], "{amount}");
+				let asks = !passes && amount.is_empty();
+				assert_eq!(went_on(&screen, PUBLISH), asks, "{amount}");
+				let funds = !passes && !amount.is_empty();
+				let fund = screen.shows(l10n.editor_fund_first());
+				assert_eq!(fund, usize::from(funds), "{amount}");
+				assert_eq!(screen.shows(SAVED), 0);
+				if passes {
+					// It was saved, and its date can still change.
+					assert_eq!(screen.buttons(&[SAVE, PUBLISH]), [1, 1]);
+					assert!(!screen.scrolls().is_empty());
+				}
+			}
+		}
+		// One that has closed by then isn't saved first.
+		let mut draft = action(DraftStatus::Draft);
+		draft.schedule.as_mut().unwrap().closes_at = Some(CLOSES.into());
+		let mut screen = Screen::editing(draft);
+		screen.settle();
+		screen.type_title(FILM);
+		let before = saves().len();
+		screen.press(PUBLISH);
+		screen.settle();
+		assert_eq!((screen.shows(CLOSED), saves().len()), (1, before));
+		assert_eq!(times_sent::<PublishAction>(), 0);
+	}
+
+	/// What goes live is what's stored, so the page only asks while it shows that.
+	#[test]
+	fn a_changed_form_is_never_published_as_it_was() {
+		let daily = L10n::new(&[]).editor_daily();
+		for changes in ["Photo", daily] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			let focus = screen.focus();
+			// A phone can hand over both before the form is drawn again.
+			screen.press_at_once(&[PUBLISH, changes]);
+			assert!(!went_on(&screen, PUBLISH), "{changes}");
+			assert_eq!(screen.buttons(&[SAVE, PUBLISH]), [1, 1]);
+			assert_eq!((screen.focus(), screen.scrolls()), (focus, Vec::new()));
+			screen.settle();
+			assert!(!went_on(&screen, PUBLISH), "{changes}");
+		}
+		assert!(saves().is_empty());
+
+		// Nothing on the page can change while it asks. If anything does, the answer
+		// was about something else.
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.press(PUBLISH);
+		screen.owner.with(|| {
+			remember("editor.river.title", String::new).set(FILM.into());
+		});
+		screen.press_twice("Publish now");
+		screen.settle();
+		assert_eq!(screen.title(), FILM);
+		assert_eq!([screen.shows(CONFIRM), screen.shows(FAILED)], [0, 0]);
+		assert_eq!(times_sent::<PublishAction>(), 0);
+		save_answered(2);
+		screen.press(PUBLISH);
+		screen.settle();
+		screen.press("Publish now");
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1)]);
+		assert_eq!(sent::<PublishAction>().revision, 2);
+	}
+
 	#[test]
 	fn pressing_twice_saves_once() {
 		for pressed in SAVES_FIRST {
