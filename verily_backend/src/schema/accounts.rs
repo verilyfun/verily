@@ -32,9 +32,9 @@ pub struct Account {
 	/// Whether Verily emails them about appeals that wait for their answer.
 	#[db(private, live = skip, default = true)]
 	pub emails_about_appeals: bool,
-	/// When it last did.
+	/// When the last of these emails goes out, or went out.
 	#[db(private, live = skip)]
-	pub appeals_emailed_at: Option<Timestamp>,
+	pub appeals_email_at: Option<Timestamp>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
@@ -54,7 +54,7 @@ impl OnSignUp for Account {
 			id: account,
 			display_name,
 			emails_about_appeals: true,
-			appeals_emailed_at: None,
+			appeals_email_at: None,
 		}
 		.insert(tx)
 		.await?;

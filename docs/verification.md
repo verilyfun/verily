@@ -801,14 +801,15 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     the reviewers. One that nobody can accept counts too, because the person who
     sent it still waits.
   - The creator also gets an email that says how many wait, and nothing about
-    them or whoever sent them (`verily_backend/src/jobs/appeal_mail.rs`). Each
-    appeal queues a job for 10 minutes later, so several at once become one
-    email, and there are at least 24 hours between two. An appeal that comes
-    sooner waits until then. An email counts as sent before it goes out, so a
-    crash can lose one but never sends it twice. None is sent when all that
-    wait are for the reviewers. The creator turns these emails off and on at
-    the end of the page (`set_appeal_emails`). Nobody else is emailed, and the
-    participant isn't told of the answer that way.
+    them or whoever sent them (`verily_backend/src/jobs/appeal_mail.rs`). An
+    appeal queues it for 10 minutes later, or for 24 hours after the one before.
+    The appeals that come until then are in the same email. The job tries again
+    when an email wasn't sent, for a few hours. So the same email can come twice
+    when Resend took the first one and its answer got lost, or when the server
+    stopped right then. None is sent when all that wait are for the reviewers.
+    The creator turns these emails off and on at the end of the page
+    (`set_appeal_emails`). Nobody else is emailed, and the participant isn't told
+    of the answer that way.
   - Each appeal says when it was sent. In the last two weeks before the
     recording is deleted, it also says when that happens. The job that deletes
     it asks the same function (`appealed_proof_until`).
