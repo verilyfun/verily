@@ -249,6 +249,13 @@ pub struct ProofNeed {
 	/// proof without it is refused.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub quick_check: Option<QuickCheckFor>,
+	/// How long a video or a sound recording may be.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recording: Option<RecordingLimits>,
+	/// People say a word that Verily gives them while they record. They have to
+	/// know before they start, because not every place is one to speak in.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub spoken_word: bool,
 }
 
 /// What a quick check looks or listens for, without how it decides.

@@ -79,8 +79,8 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 				.to_owned()
 		}
 		"invalidScheduleDate" => {
-			"Write dates as RFC 3339, such as 2027-01-31T18:00:00Z. A reward needs \
-			 schedule.expires_at."
+			"Write dates as RFC 3339, such as 2027-01-31T18:00:00Z. schedule.closes_at and \
+			 schedule.expires_at must be in the future, and a reward needs schedule.expires_at."
 				.to_owned()
 		}
 		"invalidTimeZone" => {

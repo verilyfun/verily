@@ -123,7 +123,9 @@ Each kind you choose opens its own fields further down, under a heading such as
   recording, from 3 to 300. The app stops a recording just before the longest
   length. It doesn't send one that's too short, so people have to make it again.
 - **Ask for a spoken word** gives each person a new word to say while they
-  record. That makes an old or generated clip hard to pass off as new.
+  record. That makes an old or generated clip hard to pass off as new. It's on
+  until you turn it off. People read before they start that there's a word to
+  say, and how long to record if you changed the lengths.
 
 Two kinds together are often stronger than one. A location shows that someone
 was there, and a photo shows what they did. But every kind you add is one more

@@ -14,6 +14,7 @@ use crate::editor::movement_name;
 use crate::editor::quick_name;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::live::motion_target;
 use crate::model::AgentChange;
 use crate::model::ConfirmationMode;
 use crate::model::DraftFunding;
@@ -229,7 +230,7 @@ fn proof(
 	match &rule.check {
 		ProofCheck::Standard {} => {
 			if rule.kind == ProofKind::Movement {
-				lines.extend(motion.map(|motion| motion_name(motion, &l10n)));
+				lines.extend(motion.map(motion_target));
 			}
 		}
 		ProofCheck::Media {
@@ -296,19 +297,6 @@ fn kind_name(kind: ProofKind, l10n: &L10n) -> &'static str {
 		ProofKind::VenueCode => l10n.review_kind_qr_code(),
 		ProofKind::App => l10n.review_kind_external_app(),
 		ProofKind::Note => l10n.review_kind_note(),
-	}
-}
-
-fn motion_name(motion: PhoneMotion, l10n: &L10n) -> String {
-	match motion {
-		PhoneMotion::Rotation { repetitions } => l10n
-			.capture_motion_target_rotation(i64::from(repetitions), l10n.capture_motion_axis_yaw()),
-		PhoneMotion::Shake { repetitions } => {
-			l10n.capture_motion_target_shake(i64::from(repetitions))
-		}
-		PhoneMotion::Stillness { seconds } => {
-			l10n.capture_motion_target_stillness(i64::from(seconds))
-		}
 	}
 }
 

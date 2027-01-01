@@ -16,12 +16,13 @@ use crate::model::CaptureWindow;
 use crate::model::PhoneMotion;
 use crate::model::ProofKind;
 
-/// Show the same target when choosing the rule and performing it.
+/// The same words when choosing the rule, approving it and performing it.
 pub(crate) fn motion_target(target: PhoneMotion) -> String {
 	let l10n = crate::l10n::use_l10n();
 	match target {
-		PhoneMotion::Rotation { repetitions } => l10n
-			.capture_motion_target_rotation(i64::from(repetitions), l10n.capture_motion_axis_yaw()),
+		PhoneMotion::Rotation { repetitions } => {
+			l10n.capture_motion_target_rotation(i64::from(repetitions))
+		}
 		PhoneMotion::Shake { repetitions } => {
 			l10n.capture_motion_target_shake(i64::from(repetitions))
 		}

@@ -4124,15 +4124,12 @@
   "@captureMotionTargetToss": {
     "description": "Motion capture (phone sensors): target toss."
   },
-  "captureMotionTargetRotation": "{count, plural, =1{1 complete {axis} rotation} other{{count} complete {axis} rotations}}",
+  "captureMotionTargetRotation": "{count, plural, =1{Turn the phone one full circle, like a steering wheel} other{Turn the phone {count} full circles, like a steering wheel}}",
   "@captureMotionTargetRotation": {
-    "description": "Motion capture (phone sensors): target rotation.",
+    "description": "Motion capture (phone sensors): target rotation, around the line out of the screen.",
     "placeholders": {
       "count": {
         "type": "int"
-      },
-      "axis": {
-        "type": "String"
       }
     }
   },
@@ -4173,22 +4170,6 @@
   "captureMotionTypeStillness": "Hold still",
   "@captureMotionTypeStillness": {
     "description": "Motion capture (phone sensors): type stillness."
-  },
-  "captureMotionAxisYaw": "steering-wheel",
-  "@captureMotionAxisYaw": {
-    "description": "Motion capture (phone sensors): axis yaw."
-  },
-  "captureMotionAxisPitch": "forward-flip",
-  "@captureMotionAxisPitch": {
-    "description": "Motion capture (phone sensors): axis pitch."
-  },
-  "captureMotionAxisRoll": "sideways",
-  "@captureMotionAxisRoll": {
-    "description": "Motion capture (phone sensors): axis roll."
-  },
-  "captureMotionAxisAny": "any axis",
-  "@captureMotionAxisAny": {
-    "description": "Motion capture (phone sensors): axis any."
   },
   "captureReviewDeviceCount": "{count, plural, =0{Your phone didn't count any repetitions. The recording is still checked after you submit.} =1{Your phone counted 1 repetition. The recording is checked after you submit.} other{Your phone counted {count} repetitions. The recording is checked after you submit.}}",
   "@captureReviewDeviceCount": {
@@ -4289,9 +4270,34 @@
       }
     }
   },
+  "stepSpokenWord": "Verily gives you a word to say while you record",
+  "@stepSpokenWord": {
+    "description": "One line of a step, on the action's page and right before recording: the spoken challenge, before the person knows the word."
+  },
+  "stepRecordAtMost": "{seconds, plural, =1{Record at most 1 second} other{Record at most {seconds} seconds}}",
+  "@stepRecordAtMost": {
+    "description": "One line of a step: the longest recording the creator takes. The sibling for the shortest is captureMinimumHint.",
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "stepRecordBetween": "Record {shortest} to {longest} seconds",
+  "@stepRecordBetween": {
+    "description": "One line of a step: the shortest and the longest recording the creator takes.",
+    "placeholders": {
+      "shortest": {
+        "type": "int"
+      },
+      "longest": {
+        "type": "int"
+      }
+    }
+  },
   "captureMinimumHint": "{seconds, plural, =1{Record at least 1 second} other{Record at least {seconds} seconds}}",
   "@captureMinimumHint": {
-    "description": "Shown while a recording is shorter than the action allows.",
+    "description": "Shown while a recording is shorter than the action allows, and before it as one line of a step.",
     "placeholders": {
       "seconds": {
         "type": "int"

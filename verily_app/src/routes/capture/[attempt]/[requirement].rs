@@ -2943,24 +2943,35 @@ mod tests {
 					target_repetitions: movement.map(|_| 10),
 					motion: None,
 					quick_check: None,
+					recording: Some(RecordingLimits {
+						min_seconds: 20,
+						max_seconds: 60,
+					}),
+					spoken_word: true,
 				},
 			);
 			let store = crate::state::Store::default();
 			render_capture(&store, &client, phase, "video", None, None).0
 		};
-		let creator = ["Down by the river", "Wear a hat.", "Face the bridge."];
+		let always = [
+			"Down by the river",
+			"Wear a hat.",
+			"Face the bridge.",
+			"Record 20 to 60 seconds",
+			"Verily gives you a word to say while you record",
+		];
 		let counted = [
 			"10 squats",
 			"Side view · keep your hips, knees and ankles in frame",
 		];
 		for phase in [Phase::Ready, Phase::Failed] {
 			let ui = step(phase.clone(), Some("squats"));
-			for text in creator.iter().chain(&counted) {
+			for text in always.iter().chain(&counted) {
 				assert!(ui.find(&Finder::text(*text)).is_ok(), "{}", ui.tree());
 			}
 			// One that this build doesn't know is still a video to record.
 			let ui = step(phase, Some("cartwheels"));
-			for text in creator {
+			for text in always {
 				assert!(ui.find(&Finder::text(text)).is_ok(), "{}", ui.tree());
 			}
 			assert!(!ui.tree().contains("Side view"));
@@ -3006,6 +3017,8 @@ mod tests {
 					target_repetitions: movement.map(|_| 10),
 					motion: None,
 					quick_check: None,
+					recording: None,
+					spoken_word: false,
 				},
 			);
 			let store = crate::state::Store::default();

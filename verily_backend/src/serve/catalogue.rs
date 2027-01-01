@@ -396,8 +396,9 @@ async fn proof_needs(
 }
 
 /// What one proof asks a person to do: the creator's words to people, a
-/// movement's target, and what a quick check looks for. How those are measured,
-/// and the prompt a model gets, never leave the server.
+/// movement's target, what a quick check looks for, how long to record and
+/// whether to say a word. How those are measured, and the prompt a model gets,
+/// never leave the server.
 fn proof_need(requirement: &ActionRequirementView, sent: bool) -> ProofNeed {
 	let kind = proof_kind(requirement.kind);
 	let (movement_kind, target_repetitions) = video_target(requirement);
@@ -420,6 +421,8 @@ fn proof_need(requirement: &ActionRequirementView, sent: bool) -> ProofNeed {
 				task: quick_task(check.task),
 				label: check.label.clone(),
 			}),
+		recording: super::attempts::recording_limits(requirement),
+		spoken_word: requirement.spoken_challenge_required,
 	}
 }
 

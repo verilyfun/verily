@@ -34,6 +34,7 @@ use verily_api::ProofKind;
 use verily_api::ProofRule;
 use verily_api::QuickCheck;
 use verily_api::QuickTask;
+use verily_api::RecordingRule;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetDraft;
@@ -343,6 +344,44 @@ async fn a_step_says_how_to_move_the_phone() {
 
 /// A card names each kind of proof, and tells only the person themselves how
 /// far they got. Counting reps on camera is movement too.
+/// Somebody who can't speak aloud where they are has to know it before they
+/// start, and so does somebody whose recording would be too short.
+#[tokio::test]
+async fn a_step_says_how_long_to_record_and_whether_to_speak() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let recorded = |kind, min_seconds, max_seconds, spoken_word| {
+		let mut rule = ProofRule::new(kind, "Say hello", "Say hello to the river.");
+		rule.check = ProofCheck::Media {
+			prompt: "Somebody says hello.".to_owned(),
+			local_check: None,
+		};
+		rule.recording = Some(RecordingRule {
+			min_seconds,
+			max_seconds,
+			spoken_word,
+		});
+		rule
+	};
+	let mut input = draft("Say hello to the river");
+	input.proofs = vec![ProofKind::Video, ProofKind::Audio];
+	input.proof_rules = vec![
+		recorded(ProofKind::Video, 20, 60, false),
+		recorded(ProofKind::Audio, 3, 300, true),
+	];
+	let action_id = live(&world, &ada, input).await;
+	let detail = world
+		.call(&bea.identity, GetAction { action_id })
+		.await
+		.unwrap();
+	let told = detail.proofs.iter().map(|proof| {
+		let limits = proof.recording.unwrap();
+		(limits.min_seconds, limits.max_seconds, proof.spoken_word)
+	});
+	assert_eq!(told.collect::<Vec<_>>(), [(20, 60, false), (3, 300, true)]);
+}
+
 #[tokio::test]
 async fn a_card_says_what_proof_it_asks_for_and_how_far_the_viewer_got() {
 	let world = world().await;
