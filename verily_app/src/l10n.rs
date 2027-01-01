@@ -5203,6 +5203,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Whoever decides your appeal can open your proof until it's decided.`
 	fn me_appeal_proof_shared(&self) -> &'static str;
+	/// Under the appeal reason field, after a press on Send appeal while it was empty.
+	///
+	/// `Write what your proof shows, then send it.`
+	fn me_appeal_reason_empty(&self) -> &'static str;
 	/// Explains the appeal reason's maximum length.
 	///
 	/// `Up to 1,000 characters.`
@@ -6139,10 +6143,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Note for the record`
 	fn review_note_label(&self) -> &'static str;
-	/// Shown when the words someone wrote with a decision on proof, an appeal or a report are too long to save.
+	/// Shown when the server refuses the words someone wrote with a decision on proof, an appeal or a report, for a reason this app didn't see.
 	///
-	/// `That's too long. Use up to 500 characters.`
-	fn review_note_too_long(&self) -> &'static str;
+	/// `We couldn't save that note. Change it and try again.`
+	fn review_note_refused(&self) -> &'static str;
 	/// Pauses evidence media.
 	///
 	/// `Pause`
@@ -6779,6 +6783,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Me`
 	fn tab_me(&self) -> &'static str;
+	/// Under a field for an appeal, the answer to one, or the note on proof or a report: it holds an invisible control character, usually from a paste.
+	///
+	/// `Part of that text can't be sent. Type it yourself instead of pasting it.`
+	fn text_unsendable(&self) -> &'static str;
 	/// Trust label for actions a third-party App confirms. Verily does not check the act itself.
 	///
 	/// `Confirmed by {appName}`
@@ -11281,6 +11289,9 @@ impl Messages for En {
 	fn me_appeal_proof_shared(&self) -> &'static str {
 		"Whoever decides your appeal can open your proof until it's decided."
 	}
+	fn me_appeal_reason_empty(&self) -> &'static str {
+		"Write what your proof shows, then send it."
+	}
 	fn me_appeal_reason_helper(&self) -> &'static str {
 		"Up to 1,000 characters."
 	}
@@ -12088,8 +12099,8 @@ impl Messages for En {
 	fn review_note_label(&self) -> &'static str {
 		"Note for the record"
 	}
-	fn review_note_too_long(&self) -> &'static str {
-		"That's too long. Use up to 500 characters."
+	fn review_note_refused(&self) -> &'static str {
+		"We couldn't save that note. Change it and try again."
 	}
 	fn review_pause(&self) -> &'static str {
 		"Pause"
@@ -12591,6 +12602,9 @@ impl Messages for En {
 	}
 	fn tab_me(&self) -> &'static str {
 		"Me"
+	}
+	fn text_unsendable(&self) -> &'static str {
+		"Part of that text can't be sent. Type it yourself instead of pasting it."
 	}
 	fn trust_confirmed_by_app(&self, app_name: &str) -> String {
 		format!("Confirmed by {app_name}")

@@ -406,7 +406,10 @@ mod tests {
 					.is_empty()
 			);
 		}
-		let mut tester = tile(row(AppealStatus::Available));
+		// The form keeps what a press said as the app's screens do.
+		let mut tester = crate::partner_test::tester(|| {
+			AttemptTile(Navigation::new(Route::Me), row(AppealStatus::Available))
+		});
 		assert!(tester.find(&button("Appeal")).is_ok());
 		assert!(
 			tester
@@ -421,10 +424,10 @@ mod tests {
 				.is_ok()
 		);
 		assert!(!tester.tree().contains("private-attempt-id"));
-		assert!(
-			tester.tap(&button("Send appeal")).is_err(),
-			"blank appeal is disabled"
-		);
+		tester.tap(&button("Send appeal")).unwrap();
+		tester.pump();
+		let said = Finder::text("Write what your proof shows, then send it.");
+		assert!(tester.find(&said).is_ok(), "a blank appeal says why");
 	}
 
 	#[test]

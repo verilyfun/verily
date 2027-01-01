@@ -3442,6 +3442,8 @@ async fn a_new_arbiter_is_a_mismatch_only_once_there_is_an_escrow() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let asked = asked(&db, &rewards()).await;
 	let rotated = rewards().with_arbiter(Address::from_bytes([5; 32]));
+	// Its chain has a clock of its own, which would show the real time.
+	chain(&rotated).set_time(ASKED_AT);
 	assert_eq!(
 		refusal(asked.confirm(&db, &rotated).await),
 		RewardProblem::EscrowNotFound

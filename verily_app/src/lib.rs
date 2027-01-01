@@ -48,6 +48,7 @@ mod street_map;
 #[cfg(test)]
 mod test_runtime;
 mod wallet;
+mod written;
 mod zone;
 
 use std::sync::Arc;

@@ -590,9 +590,6 @@ pub async fn resolve_appeal(
 	}
 	let note = verily_verification::review::review_note(&note)
 		.map_err(|_| rpc::Error::invalid("reviewNote"))?;
-	if !verily_api::valid_appeal_reason(note) {
-		return Err(rpc::Error::invalid("reviewNote"));
-	}
 	let decision = if overturn { "overturned" } else { "upheld" };
 	// Claim this authorized row inside the serializable RPC transaction. Any
 	// later refusal rolls back the claim, decisions, reservation and outbox.
@@ -1552,9 +1549,6 @@ pub async fn review_moderation_case(
 	}
 	let note = verily_verification::review::review_note(&note)
 		.map_err(|_| rpc::Error::invalid("reviewNote"))?;
-	if note.is_empty() {
-		return Err(rpc::Error::invalid("reviewNote"));
-	}
 	let mut case = moderation_case(tx, &case_id).await?;
 	require_independent(&case, moderator)?;
 	// First, so that whoever has an old page gets the report as it is now.

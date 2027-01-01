@@ -3,9 +3,7 @@
 //! is caught beside its field, but the server still has the last word.
 
 use leptoskit::native::Live;
-use leptoskit::prelude::{
-	Element, FocusRequest, Gesture, Get, Reveal, RwSignal, ScrollAlign, Set, TextArea, View,
-};
+use leptoskit::prelude::{Element, FocusRequest, Get, Reveal, RwSignal, ScrollAlign, Set, View};
 use verily_api::DraftSchedule;
 
 use super::rules;
@@ -13,7 +11,6 @@ use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
 use crate::model::ProofKind;
 use crate::state::remember;
-use crate::theme;
 
 /// Everything on the form that can have a problem. Adding one doesn't compile
 /// until it has a name for the summary.
@@ -299,9 +296,6 @@ pub(super) struct Problems {
 	focus: FocusRequest,
 }
 
-/// Room for two lines of text. `app.css` sets a browser's own by this name.
-const TWO_LINES: &str = "min-h-14";
-
 #[derive(Clone, Default)]
 struct Shown {
 	problems: Vec<Problem>,
@@ -483,36 +477,26 @@ impl Problems {
 
 	/// The field at `spot` with room for several lines, and for more as they are
 	/// written. Its whole frame takes the focus. A proof has two of these, which
-	/// mostly say one sentence, so they start with [`TWO_LINES`].
+	/// mostly say one sentence, so they start with two lines.
 	pub fn text_area(
 		self,
 		spot: Spot,
 		value: String,
 		on_change: impl Fn(&str) + Send + Sync + 'static,
 	) -> Element {
-		let tapped = FocusRequest::new();
-		let focus = self.focus_at(spot).unwrap_or(tapped);
-		let height = match spot {
-			Spot::Proof(..) => TWO_LINES,
-			_ => "min-h-28",
-		};
 		self.found(
 			spot,
-			chrome::framed(
-				spot.label(&use_l10n()).to_owned(),
-				View().gesture(Gesture::tap().on_end(move |_| focus.request())),
-				TextArea()
-					.focus_on(focus)
-					.class(theme::INPUT)
-					.class(format!("{height} leading-[1.45]"))
-					.class(theme::ink())
-					.value(value)
-					.on_change(move |next: &str| {
-						self.clear(spot);
-						on_change(next);
-					}),
-				self.at(spot),
-			),
+			chrome::LongField::builder()
+				.label(spot.label(&use_l10n()))
+				.value(value)
+				.error(self.at(spot))
+				.focus(self.focus_at(spot))
+				.short(matches!(spot, Spot::Proof(..)))
+				.on_change(move |next| {
+					self.clear(spot);
+					on_change(next);
+				})
+				.build(),
 		)
 	}
 
@@ -703,15 +687,16 @@ pub(super) mod tests {
 	/// A browser that can't let a field grow keeps the room it had.
 	#[test]
 	fn a_browser_starts_with_two_lines_only_where_a_field_grows() {
+		let two_lines = chrome::TWO_LINES;
 		let ours = include_str!("../../../assets/app.css");
 		let grows = "\tfield-sizing: content;\n\tmin-height: 8rem;\n";
 		let small = format!(
-			"\n@supports (field-sizing: content) {{\n\t[data-lk-root] textarea.{TWO_LINES} \
+			"\n@supports (field-sizing: content) {{\n\t[data-lk-root] textarea.{two_lines} \
 			 {{\n\t\tmin-height: 4.5rem;\n"
 		);
 		let (before, _) = ours.split_once(&small).expect(&small);
 		assert!(before.contains(grows));
-		assert_eq!(ours.matches(TWO_LINES).count(), 1);
+		assert_eq!(ours.matches(two_lines).count(), 1);
 	}
 
 	/// Around it, typing would do nothing, and a screen reader wouldn't say which

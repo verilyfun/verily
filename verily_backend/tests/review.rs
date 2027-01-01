@@ -505,7 +505,7 @@ async fn a_person_accepting_every_proof_verifies_and_reserves_the_payout() {
 	pending_attempt(&world, &ada, "Westminster").await;
 	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
 
-	for bad in ["", "   ", &"a".repeat(501)] {
+	for bad in ["", "   ", "invalid\0note", &"a".repeat(501)] {
 		assert_invalid(
 			world
 				.call(&rex.identity, review(&queue[0].id, true, bad))

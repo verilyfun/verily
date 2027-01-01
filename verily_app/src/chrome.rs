@@ -19,6 +19,7 @@ use leptoskit::prelude::Children;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::Fragment;
+use leptoskit::prelude::Gesture;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::Heading as NativeHeading;
@@ -26,6 +27,7 @@ use leptoskit::prelude::Pressable;
 use leptoskit::prelude::ScrollView;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
+use leptoskit::prelude::TextArea;
 use leptoskit::prelude::TextInput;
 use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
@@ -566,6 +568,44 @@ pub fn Field(
 	)
 }
 
+/// Room for two lines of text. `app.css` sets a browser's own by this name.
+pub(crate) const TWO_LINES: &str = "min-h-14";
+
+/// A [`Field`] for text that is longer than a line. It has room for several
+/// lines, and for more as they are written. A `short` one is mostly a sentence,
+/// so it starts with [`TWO_LINES`]. Its whole frame takes the focus.
+#[component]
+pub fn LongField(
+	label: impl Into<String>,
+	value: impl Into<String>,
+	on_change: impl Fn(&str) + Send + Sync + 'static,
+	#[prop(optional, into)] placeholder: Option<String>,
+	#[prop(optional)] disabled: bool,
+	#[prop(optional)] short: bool,
+	#[prop(optional_no_strip)] error: Option<FieldError>,
+	#[prop(optional_no_strip)] focus: Option<FocusRequest>,
+) -> Element {
+	// For a tap on the frame, while nothing else leads the focus here.
+	let tapped = FocusRequest::new();
+	let focus = focus.unwrap_or(tapped);
+	let input = TextArea()
+		.focus_on(focus)
+		.class(theme::INPUT)
+		.class(if short { TWO_LINES } else { "min-h-28" })
+		.class("leading-[1.45]")
+		.class(theme::ink())
+		.value(value)
+		.placeholder(placeholder.unwrap_or_default())
+		.enabled(!disabled)
+		.on_change(on_change);
+	let frame = if disabled {
+		View().class("opacity-70")
+	} else {
+		View().gesture(Gesture::tap().on_end(move |_| focus.request()))
+	};
+	framed(label.into(), frame, input, error)
+}
+
 /// What's wrong with a field. The id lets its input point at the words, so a
 /// screen reader reads them with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -600,12 +640,7 @@ impl FieldError {
 }
 
 /// An `input` inside the keyline `frame`, its label above and its error below.
-pub(crate) fn framed(
-	label: String,
-	frame: Element,
-	input: Element,
-	error: Option<FieldError>,
-) -> Element {
+fn framed(label: String, frame: Element, input: Element, error: Option<FieldError>) -> Element {
 	let input = input.aria_label(label.clone());
 	let frame = frame.class(theme::FRAME);
 	let (frame, input) = match &error {

@@ -4945,6 +4945,14 @@
   "@meAppealReasonHelper": {
     "description": "Explains the appeal reason's maximum length."
   },
+  "meAppealReasonEmpty": "Write what your proof shows, then send it.",
+  "@meAppealReasonEmpty": {
+    "description": "Under the appeal reason field, after a press on Send appeal while it was empty."
+  },
+  "textUnsendable": "Part of that text can't be sent. Type it yourself instead of pasting it.",
+  "@textUnsendable": {
+    "description": "Under a field for an appeal, the answer to one, or the note on proof or a report: it holds an invisible control character, usually from a paste."
+  },
   "meAppealCancel": "Cancel",
   "@meAppealCancel": {
     "description": "Close the appeal form and keep its draft."
@@ -5428,9 +5436,9 @@
   "@reviewSaveFailed": {
     "description": "Shown when a review decision fails."
   },
-  "reviewNoteTooLong": "That's too long. Use up to 500 characters.",
-  "@reviewNoteTooLong": {
-    "description": "Shown when the words someone wrote with a decision on proof, an appeal or a report are too long to save."
+  "reviewNoteRefused": "We couldn't save that note. Change it and try again.",
+  "@reviewNoteRefused": {
+    "description": "Shown when the server refuses the words someone wrote with a decision on proof, an appeal or a report, for a reason this app didn't see."
   },
   "reviewVerifiedFirst": "This attempt was verified in the meantime, so your decision wasn't saved.",
   "@reviewVerifiedFirst": {

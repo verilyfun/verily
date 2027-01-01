@@ -25,6 +25,7 @@ use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
 
 use crate::chrome;
+use crate::follow::Follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ModerationCaseDetail;
@@ -38,6 +39,7 @@ use crate::state::remember;
 use crate::state::row_options;
 use crate::theme;
 use crate::theme::Role;
+use crate::written::Written;
 
 /// One report that waits for a decision. The buttons come with the reported
 /// item and the owner's appeal, so nobody decides without seeing them.
@@ -153,6 +155,7 @@ fn case_card(
 	let note = remember(&format!("{key}.note"), String::new);
 	let feedback = remember(&format!("{key}.feedback"), String::new);
 	let decided = Decided::of(REPORTS);
+	let written = Written::note(&key, note, Follow::of(&key));
 	let decide = mutation(
 		&format!("{key}.decision"),
 		scope
@@ -164,7 +167,7 @@ fn case_card(
 				match args.error.message() {
 					"caseChanged" | "alreadyResolved" => {}
 					"reviewNote" => {
-						feedback.set(l10n.review_note_too_long().to_owned());
+						feedback.set(l10n.review_note_refused().to_owned());
 						return;
 					}
 					_ => {
@@ -221,8 +224,8 @@ fn case_card(
 						.class(theme::STACK)
 						.children(detail.data().map(|detail| {
 							let seen = detail.case.status.clone();
-							decision(&detail, note, sent, seed, move |new_status: &str| {
-								if !decide.is_pending() {
+							decision(&detail, written, sent, seed, move |new_status: &str| {
+								if !decide.is_pending() && written.sends() {
 									decide.mutate(ReviewModerationCase {
 										case_id: id.clone(),
 										seen_status: seen.clone(),
@@ -303,7 +306,7 @@ struct Sent {
 /// The reported item, every step since the report, and the ways to decide.
 fn decision(
 	detail: &ModerationCaseDetail,
-	note: RwSignal<String>,
+	written: Written,
 	sent: Option<Sent>,
 	seed: i64,
 	decide: impl Fn(&str) + Clone + Send + Sync + 'static,
@@ -331,7 +334,7 @@ fn decision(
 		chrome::Muted(l10n.moderation_another_reviewer())
 	} else {
 		let waits = sent.is_some();
-		let disabled = waits || note.get().trim().is_empty();
+		let disabled = waits || written.says_nothing();
 		let buttons = ways(&l10n, detail)
 			.into_iter()
 			.zip(3..)
@@ -351,15 +354,13 @@ fn decision(
 			});
 		View()
 			.class(theme::STACK)
-			.child(
-				chrome::Field::builder()
-					.label(l10n.review_note_label())
-					.value(note.get())
-					.placeholder(l10n.review_note_hint())
-					.on_change(Decided::of(REPORTS).write(note, move || waits))
-					.seed(seed + 2)
-					.build(),
-			)
+			.child(written.field(
+				&detail.case.id,
+				l10n.review_note_label(),
+				l10n.review_note_hint(),
+				false,
+				Decided::of(REPORTS).write(written.text(), move || waits),
+			))
 			.child(
 				View()
 					.class("flex flex-row flex-wrap items-center justify-end gap-3")
@@ -414,11 +415,13 @@ mod tests {
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
+	use crate::follow::tests::Led;
 	use crate::model::ModerationAuditItem;
 	use crate::model::ReportedContent;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
 	use crate::state::use_rpc_query;
+	use crate::test_runtime::settle;
 
 	const APPEAL: &str = "The council reopened this crossing last week.";
 
@@ -471,7 +474,8 @@ mod tests {
 		let ui = tester(move || {
 			let seen = seen.clone();
 			let note = remember("note", String::new);
-			decision(&detail, note, None, 1, move |status| {
+			let written = Written::note("case", note, Follow::of("case"));
+			decision(&detail, written, None, 1, move |status| {
 				seen.lock().unwrap().push(status.to_owned());
 			})
 		});
@@ -528,11 +532,14 @@ mod tests {
 		assert!(name.x >= 0.0 && name.x + name.width <= 390.0, "{name:?}");
 	}
 
-	/// Opens a report whose owner has appealed, and lifts the decision, which
-	/// the server refuses with `code`. The report leaves the queue then, unless
-	/// it `waits`. The queue's row is older than the report that was opened from
-	/// it.
-	fn refused(code: &'static str, waits: bool) -> (WidgetTester, Vec<ReviewModerationCase>) {
+	/// Opens a report whose owner has appealed, with the decisions that go out.
+	/// The server refuses each with `code`. The report leaves the queue then,
+	/// unless it `waits`. The queue's row is older than the report that was opened
+	/// from it.
+	fn opened(
+		code: &'static str,
+		waits: bool,
+	) -> (WidgetTester, Arc<Mutex<Vec<ReviewModerationCase>>>) {
 		let l10n = L10n::new(&[]);
 		let row = detail("open", &[]).case;
 		let sent = Arc::new(Mutex::new(Vec::new()));
@@ -580,6 +587,13 @@ mod tests {
 			)
 		});
 		ui.tap(&button(l10n.moderation_open())).unwrap();
+		(ui, sent)
+	}
+
+	/// Lifts the decision on an [`opened`] report, and waits for the refusal.
+	fn refused(code: &'static str, waits: bool) -> (WidgetTester, Vec<ReviewModerationCase>) {
+		let l10n = L10n::new(&[]);
+		let (mut ui, sent) = opened(code, waits);
 		ui.enter_text(
 			&Finder::aria_role(AriaRole::TextBox, l10n.review_note_label()),
 			"The signal is back.",
@@ -611,16 +625,44 @@ mod tests {
 	}
 
 	#[test]
-	fn a_note_that_is_too_long_says_how_long_it_can_be() {
+	fn a_note_that_another_server_refuses_says_so() {
 		let l10n = L10n::new(&[]);
 		let (ui, _) = refused("reviewNote", true);
 		let shown = [
-			l10n.review_note_too_long(),
+			l10n.review_note_refused(),
 			l10n.review_save_failed(),
 			l10n.moderation_changed(),
 		]
 		.map(|words| ui.find_all(&Finder::text(words)).len());
 		assert_eq!(shown, [1, 0, 0]);
+	}
+
+	#[test]
+	fn a_note_that_is_too_long_says_so_and_decides_nothing() {
+		let l10n = L10n::new(&[]);
+		let (mut ui, sent) = opened("reviewNote", true);
+		let note = Finder::aria_role(AriaRole::TextBox, l10n.review_note_label());
+		let said = Finder::text("Too long by 2 characters.");
+		ui.enter_text(&note, "a".repeat(502)).unwrap();
+		let mut led = Led::default();
+		for way in [l10n.moderation_lift(), l10n.moderation_uphold()] {
+			ui.tap(&button(way)).unwrap();
+			settle();
+			ui.pump();
+			assert_eq!(ui.find_all(&said).len(), 1, "{way}: {}", ui.tree());
+			assert!(sent.lock().unwrap().is_empty(), "{way}");
+			led.to(&ui);
+			let field = ui.find(&note).unwrap();
+			assert_eq!(field.props.focus_request, Some(led.0), "{way}");
+		}
+		ui.enter_text(&note, "The signal is back.").unwrap();
+		ui.pump();
+		assert!(ui.find_all(&said).is_empty());
+		ui.tap(&button(l10n.moderation_lift())).unwrap();
+		settle();
+		let sent = sent.lock().unwrap();
+		let sent = sent.iter().map(|sent| sent.new_status.as_str());
+		assert_eq!(sent.collect::<Vec<_>>(), ["cleared"]);
 	}
 
 	/// Its card is gone, and with it everything that the card could say.

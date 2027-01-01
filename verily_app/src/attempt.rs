@@ -42,6 +42,7 @@ use crate::state::query_scope;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
+use crate::written::Written;
 
 /// `3 January, 09:00` in the person's own time, or nothing without a date.
 pub(crate) fn dated(instant: Option<&str>, l10n: &L10n) -> Option<String> {
@@ -332,32 +333,29 @@ fn appeal_form(
 			.child(follow.at(At::Button, button))
 			.on_focus(move || follow.here());
 	}
+	let written = Written::appeal(&key, reason, follow);
 	let pending = submit.is_pending();
 	// Asking again can't change that the time to appeal has passed.
 	let closed = submit
 		.error()
 		.is_some_and(|error| error.message() == "appealClosed");
-	let ready = !closed && crate::model::valid_appeal_reason(&reason.get());
 	let too_late = closed.then(|| follow.at(At::Answer, chrome::Body(l10n.me_appeal_closed())));
 	let failed = (submit.is_error() && !closed).then(|| chrome::Body(l10n.me_appeal_failed()));
 	View()
 		.class(theme::STACK)
 		.child(follow.at(At::Form, chrome::Title(l10n.me_appeal_title())))
 		.child(chrome::Muted(l10n.me_appeal_body()))
-		.child(
-			chrome::Field::builder()
-				.label(l10n.me_appeal_reason_label())
-				.placeholder(l10n.me_appeal_reason_hint())
-				.value(reason.get())
-				.seed(205)
-				.disabled(pending)
-				.on_change(move |next: &str| {
-					if !submit.is_pending() {
-						reason.set(next.to_owned());
-					}
-				})
-				.build(),
-		)
+		.child(written.field(
+			&attempt_id,
+			l10n.me_appeal_reason_label(),
+			l10n.me_appeal_reason_hint(),
+			pending,
+			move |next| {
+				if !submit.is_pending() {
+					reason.set(next.to_owned());
+				}
+			},
+		))
 		.child(chrome::Muted(l10n.me_appeal_reason_helper()))
 		.child(chrome::Muted(l10n.me_appeal_proof_shared()))
 		.child(
@@ -369,11 +367,9 @@ fn appeal_form(
 					chrome::Primary::builder()
 						.label(l10n.me_appeal_send())
 						.seed(207)
-						.disabled(!ready)
+						.disabled(closed)
 						.on_press(move || {
-							if submit.is_pending()
-								|| !crate::model::valid_appeal_reason(&reason.get())
-							{
+							if submit.is_pending() || !written.sends() {
 								return;
 							}
 							follow.here();
@@ -694,6 +690,143 @@ mod tests {
 			assert_eq!(led.to(&ui), said, "{code}");
 			assert!(ui.find(&button("Send appeal")).is_err(), "{code}");
 		}
+	}
+
+	const REASON: &str = "What should they know?";
+
+	/// The open appeal form, and the reasons that it has sent.
+	fn written_form() -> (WidgetTester, Arc<Mutex<Vec<String>>>) {
+		let sent = Arc::new(Mutex::new(Vec::new()));
+		let seen = sent.clone();
+		let scope = MutationScope::new(move |input: SubmitAppeal| {
+			seen.lock().unwrap().push(input.reason);
+			std::future::ready(Ok::<_, FnError>(AppealReceipt {
+				id: "stored".into(),
+			}))
+		});
+		let mut ui = tester(move || appeal_form("attempt".into(), scope.clone()));
+		ui.tap(&button("Appeal")).unwrap();
+		ui.pump();
+		(ui, sent)
+	}
+
+	fn write(ui: &mut WidgetTester, text: &str) {
+		ui.enter_text(&Finder::label(REASON), text).unwrap();
+		ui.pump();
+	}
+
+	fn send(ui: &mut WidgetTester) {
+		ui.tap(&button("Send appeal")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+	}
+
+	/// What the reason's field says is wrong with it.
+	fn wrong(ui: &WidgetTester) -> Option<String> {
+		let field = ui.find(&Finder::label(REASON)).unwrap();
+		let said = field.props.aria().description.clone();
+		if let Some(said) = &said {
+			assert_eq!(ui.find_all(&Finder::text(said.as_str())).len(), 1);
+		}
+		said
+	}
+
+	#[test]
+	fn a_press_on_a_reason_that_cannot_be_sent_says_why_at_the_field() {
+		const EMPTY: &str = "Write what your proof shows, then send it.";
+		const TOO_LONG: &str = "Too long by 2 characters.";
+		const UNSENDABLE: &str =
+			"Part of that text can't be sent. Type it yourself instead of pasting it.";
+		let long = "é".repeat(1002);
+		for (text, said) in [
+			("", EMPTY),
+			(" \n ", EMPTY),
+			(long.as_str(), TOO_LONG),
+			("Look\0again.", UNSENDABLE),
+		] {
+			let (mut ui, sent) = written_form();
+			write(&mut ui, text);
+			assert_eq!(wrong(&ui), None, "nothing before a press");
+			let mut led = Led::default();
+			assert_eq!(led.to(&ui), "Appeal this decision");
+			send(&mut ui);
+			assert_eq!(wrong(&ui).as_deref(), Some(said), "{text:?}");
+			assert!(sent.lock().unwrap().is_empty(), "{said}");
+			// The field takes the focus and reads it, so nothing else does.
+			led.to(&ui);
+			let field = ui.find(&Finder::label(REASON)).unwrap();
+			assert_eq!(field.props.focus_request, Some(led.0), "{said}");
+			assert_eq!(announced(&ui), [""], "{said}");
+			let alert = Finder::aria_role(leptoskit::native::Role::Alert, said);
+			assert!(ui.find_all(&alert).is_empty(), "{said}");
+
+			write(&mut ui, " All ten are there. ");
+			assert_eq!(wrong(&ui), None, "{said}");
+			send(&mut ui);
+			assert_eq!(*sent.lock().unwrap(), ["All ten are there."], "{said}");
+		}
+	}
+
+	#[test]
+	fn what_a_press_said_lasts_while_it_is_still_what_is_wrong() {
+		let (mut ui, _) = written_form();
+		write(&mut ui, &"a".repeat(1002));
+		send(&mut ui);
+		write(&mut ui, &"a".repeat(1001));
+		assert_eq!(wrong(&ui).as_deref(), Some("Too long by 1 character."));
+		// Something else is wrong now, which the next press says.
+		write(&mut ui, "");
+		assert_eq!(wrong(&ui), None);
+		write(&mut ui, &"a".repeat(1001));
+		assert_eq!(wrong(&ui), None);
+
+		send(&mut ui);
+		assert!(wrong(&ui).is_some());
+		ui.tap(&button("Cancel")).unwrap();
+		ui.pump();
+		ui.tap(&button("Appeal")).unwrap();
+		ui.pump();
+		assert_eq!(wrong(&ui), None);
+	}
+
+	#[test]
+	fn what_a_press_said_goes_with_the_visit() {
+		let open = leptoskit::prelude::RwSignal::new(true);
+		let scope = MutationScope::new(|_: SubmitAppeal| {
+			std::future::pending::<Result<AppealReceipt, FnError>>()
+		});
+		let mut ui = tester(move || {
+			if open.get() {
+				appeal_form("attempt".into(), scope.clone())
+			} else {
+				View()
+			}
+		});
+		ui.tap(&button("Appeal")).unwrap();
+		ui.pump();
+		send(&mut ui);
+		assert!(wrong(&ui).is_some());
+		for visit in [false, true] {
+			open.set(visit);
+			ui.pump();
+		}
+		assert_eq!(wrong(&ui), None);
+	}
+
+	#[test]
+	fn a_reason_of_several_lines_and_every_character_allowed_goes() {
+		let (mut ui, sent) = written_form();
+		let height = |ui: &WidgetTester| ui.find(&Finder::label(REASON)).unwrap().frame.height;
+		write(&mut ui, "One line.");
+		let short = height(&ui);
+		let lines = format!("{}{}", "a\n".repeat(20), "é".repeat(960));
+		assert_eq!(lines.chars().count(), 1000);
+		write(&mut ui, &lines);
+		let field = ui.find(&Finder::label(REASON)).unwrap();
+		assert_eq!(field.kind, leptoskit::native::NativeKind::TextArea);
+		assert!(height(&ui) > short);
+		send(&mut ui);
+		assert_eq!(*sent.lock().unwrap(), [lines]);
 	}
 
 	fn write_appeal(ui: &mut WidgetTester) {
