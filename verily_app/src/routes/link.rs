@@ -20,6 +20,8 @@ use leptoskit::rpc::client::call_with;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::follow::At;
+use crate::follow::Follow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppLinkView;
@@ -113,7 +115,7 @@ fn invalid() -> Element {
 		Role::Review,
 		857,
 		Fragment::new()
-			.with(chrome::Title(l10n.app_link_invalid_title()))
+			.with(title(l10n.app_link_invalid_title()))
 			.with(chrome::Body(l10n.app_link_invalid_body())),
 	)
 }
@@ -156,6 +158,12 @@ impl Decision {
 			self,
 			Self::Ready | Self::Failed | Self::Changed | Self::OpenFailed
 		)
+	}
+
+	/// Whether this page can send `approve`. Once the App was asked to open, that is
+	/// only the same answer again.
+	fn takes(self, approve: bool) -> bool {
+		self.is_open() || self == Self::Returned(approve)
 	}
 
 	/// What to know before choosing again.
@@ -202,6 +210,16 @@ fn turned_down(error: &FnError) -> Element {
 
 fn decision() -> leptoskit::prelude::RwSignal<Decision> {
 	remember("link.decision", || Decision::Ready)
+}
+
+fn follow() -> Follow {
+	Follow::of("link")
+}
+
+/// A title that takes the focus when an answer puts it there. The button that was
+/// pressed is gone by then.
+fn title(text: impl Into<String>) -> Element {
+	follow().at(At::Answer, chrome::Title(text))
 }
 
 fn consent(
@@ -252,23 +270,19 @@ fn consent(
 	{
 		return invalid();
 	}
-	if let Some(outcome) = outcome(status.get(), &view.app_name) {
-		return outcome;
-	}
-	let notice = status.get().notice(&view.app_name, &l10n);
+	let follow = follow();
 	let nav = navigation.clone();
 	let expected = Route::Link(route.clone());
 	let shown = view.clone();
-	// Until the new name is there, the buttons would answer for the old one.
-	let renaming = status.get() == Decision::Changed && details.is_fetching();
-	let choices = choices(&view, renaming, move |approve| {
+	let answer = move |approve| {
 		if visit.try_get() != Some(true)
 			|| nav.current() != expected
-			|| !status.try_get().is_some_and(Decision::is_open)
+			|| !status.try_get().is_some_and(|now| now.takes(approve))
 			|| !partner_return::current(&client, Some(&shown.session_id))
 		{
 			return;
 		}
+		follow.here();
 		status.set(Decision::Pending);
 		// No mutation cache, offline replay, or server idempotency receipt:
 		// the one-time code only lives between this call and navigation.
@@ -313,19 +327,32 @@ fn consent(
 			};
 			if active() {
 				status.set(next);
+				follow.answered(At::Answer);
 			}
 		});
-	});
+	};
+	if let Some(outcome) = outcome(status.get(), &view.app_name, answer.clone()) {
+		return outcome;
+	}
+	let notice = status.get().notice(&view.app_name, &l10n);
+	// Until the new name is there, the buttons would answer for the old one.
+	let renaming = status.get() == Decision::Changed && details.is_fetching();
+	let choices = choices(&view, renaming, answer);
 	View()
 		.class(theme::STACK)
 		.children(notice.map(|message| chrome::Body(message).role(AriaRole::Alert)))
 		.child(choices)
 }
 
-/// What an answer came to, once there is nothing left to choose.
-fn outcome(decision: Decision, app: &str) -> Option<Element> {
+/// What an answer came to, once there is nothing left to choose. Nothing says whether
+/// the App opened, so there's a way to open it `again`, with the same answer.
+fn outcome(
+	decision: Decision,
+	app: &str,
+	again: impl Fn(bool) + Send + Sync + 'static,
+) -> Option<Element> {
 	let l10n = use_l10n();
-	let (title, body) = match decision {
+	let (name, body) = match decision {
 		// The App still has to finish the link, so this doesn't say it's done.
 		Decision::Returned(true) => (l10n.verify_request_returning_title(app), None),
 		Decision::Returned(false) => (
@@ -342,11 +369,23 @@ fn outcome(decision: Decision, app: &str) -> Option<Element> {
 		),
 		_ => return None,
 	};
+	let way_back = if let Decision::Returned(approve) = decision {
+		let open = chrome::Quiet(
+			l10n.verify_request_open_app(app),
+			move || again(approve),
+			false,
+			859,
+		);
+		vec![chrome::Body(l10n.verify_request_not_open(app)), open]
+	} else {
+		Vec::new()
+	};
 	Some(chrome::Card(
 		857,
 		Fragment::new()
-			.with(chrome::Title(title))
-			.with(body.map(chrome::Body)),
+			.with(title(name))
+			.with(body.map(chrome::Body))
+			.with(way_back),
 	))
 }
 
@@ -363,7 +402,7 @@ fn choices(
 		Fragment::new().with(
 			View()
 				.class(theme::STACK)
-				.child(chrome::Title(l10n.app_link_asks(name)))
+				.child(title(l10n.app_link_asks(name)))
 				.child(chrome::Body(if view.already_linked {
 					l10n.app_link_already_linked(name)
 				} else {
@@ -396,6 +435,7 @@ mod tests {
 	use std::sync::Mutex;
 
 	use super::*;
+	use crate::follow::tests::Led;
 	use crate::initial_route;
 	use crate::partner_test::{button, tester};
 	use leptoskit_testing::Finder;
@@ -510,8 +550,10 @@ mod tests {
 			(refused("appInactive"), "Hiker isn't available"),
 		] {
 			assert!(!decision.is_open(), "{words}");
-			let ui = tester(move || outcome(decision, "Hiker").unwrap());
+			let ui = tester(move || outcome(decision, "Hiker", |_| {}).unwrap());
 			assert!(ui.tree().contains(words), "{words}");
+			let went = matches!(decision, Decision::Returned(_));
+			assert_eq!(ui.find(&button("Open Hiker")).is_ok(), went, "{words}");
 			assert!(!ui.tree().contains("is linked"));
 		}
 		let _ui = tester(move || {
@@ -530,7 +572,7 @@ mod tests {
 					Some("Hiker didn't open. Switch back to it yourself to carry on."),
 				),
 			] {
-				assert!(outcome(decision, "Hiker").is_none());
+				assert!(outcome(decision, "Hiker", |_| {}).is_none());
 				assert!(decision.is_open(), "{words:?}");
 				let notice = decision.notice("Hiker", &use_l10n());
 				assert_eq!(notice.as_deref(), words);
@@ -631,6 +673,80 @@ mod tests {
 		ui.pump();
 		for name in ["Link Walker", "Don't link"] {
 			assert_eq!(state(&ui, name), ButtonState::Ready, "{name}");
+		}
+	}
+
+	/// Nothing says whether the App opened, so it can be opened again. That sends the
+	/// same answer, and the focus goes to what comes of it.
+	#[test]
+	fn someone_whose_app_did_not_open_can_open_it_again() {
+		const ID: &str = "00000000-0000-4000-8000-000000000001";
+		for (reached, press) in [
+			(Decision::Ready, "Link Hiker"),
+			(Decision::Returned(true), "Open Hiker"),
+			(Decision::Returned(false), "Open Hiker"),
+		] {
+			crate::test_runtime::install();
+			crate::test_runtime::set_clock(1_000);
+			let link = Link {
+				app: vec!["hiker".into()],
+				redirect_uri: vec!["https://hiker.example/return".into()],
+				state: Vec::new(),
+			};
+			let server = QueryScope::new(|args: Args<DescribeAppLink>| {
+				std::future::ready(Ok::<_, FnError>(AppLinkView {
+					already_linked: false,
+					app_id: "private-app-id".into(),
+					app_name: "Hiker".into(),
+					redirect_uri: args.into_inner().redirect_uri,
+					state: None,
+					session_id: ID.into(),
+				}))
+			})
+			.with_name("link.again");
+			let request = link.request().unwrap();
+			let nav = Navigation::new(Route::Link(link.clone()));
+			let mut first = Some(reached);
+			let mut ui = tester(move || {
+				let client = leptoskit::query::use_query_client();
+				if let Some(reached) = first.take() {
+					let person = crate::session_tests::signed_in(ID);
+					let session = leptoskit::auth::client::session();
+					client.set_query_data(&session, (), Some(person));
+					decision().set(reached);
+				}
+				let (server, args) = (server.clone(), request.clone());
+				let _ = remember("link.details", || {
+					let args = move || Args::new(args.clone());
+					use_query_in(client, server, args, QueryObserverOptions::default())
+				});
+				consent(&link, &nav, request.clone(), ID)
+			});
+			crate::test_runtime::settle();
+			ui.pump();
+			let mut led = Led::default();
+			// Nobody who only opens the page is led anywhere.
+			assert!(led.stays(&ui), "{press}");
+			let waits = "If Hiker doesn't open, switch back to it yourself.";
+			assert_eq!(ui.tree().contains(waits), reached != Decision::Ready);
+			ui.tap(&button(press)).unwrap();
+			ui.pump();
+			assert!(ui.tree().contains("Returning to the app"), "{press}");
+			// No call leaves a test, so the server never hears this one.
+			crate::test_runtime::settle();
+			ui.pump();
+			assert!(ui.tree().contains("Something went wrong"), "{press}");
+			assert_eq!(
+				led.to(&ui),
+				L10n::new(&[]).app_link_asks("Hiker"),
+				"{press}"
+			);
+		}
+		// It never sends another answer than the one the App was opened with.
+		for approve in [true, false] {
+			assert!(Decision::Returned(approve).takes(approve));
+			assert!(!Decision::Returned(approve).takes(!approve));
+			assert!(!Decision::Pending.takes(approve));
 		}
 	}
 

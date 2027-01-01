@@ -29,6 +29,8 @@ use leptoskit::rpc::client::call_with;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::follow::At;
+use crate::follow::Follow;
 use crate::handoff;
 use crate::l10n::use_l10n;
 use crate::model::VerificationRequestAnswer;
@@ -251,24 +253,18 @@ fn answer(
 	if out_of_time(item) {
 		return ended(item, VerificationRequestState::Expired);
 	}
-	let state = remember("request.answer", || Answer::Ready);
+	let state = reply();
 	let app = &item.app_name;
+	let choose = chooser(route, navigation, item, state);
 	let notice = match state.get() {
 		Answer::Ready => None,
 		Answer::Sending => return chrome::Loading(l10n.verify_request_sending()),
-		Answer::Returned => {
-			return chrome::Card(
-				883,
-				Fragment::new()
-					.with(chrome::Title(l10n.verify_request_returning_title(app)))
-					.with(chrome::Body(progress(item))),
-			);
-		}
+		Answer::Returned => return returning(item, choose),
 		Answer::RateLimited => {
 			return chrome::Card(
 				883,
 				Fragment::new()
-					.with(chrome::Title(l10n.verify_request_rate_limited_title()))
+					.with(title(l10n.verify_request_rate_limited_title()))
 					.with(chrome::Body(l10n.verify_request_rate_limited_body(app))),
 			);
 		}
@@ -279,11 +275,49 @@ fn answer(
 	View()
 		.class(theme::STACK)
 		.children(notice.map(|message| chrome::Body(message).role(AriaRole::Alert)))
-		.child(choices(
-			item,
-			chooser(route, navigation, item, state),
-			capturer(route, navigation, item),
-		))
+		.child(choices(item, choose, capturer(route, navigation, item)))
+}
+
+fn reply() -> RwSignal<Answer> {
+	remember("request.answer", || Answer::Ready)
+}
+
+fn follow() -> Follow {
+	Follow::of("request")
+}
+
+/// A title that takes the focus when an answer puts it there. The button that was
+/// pressed is gone by then.
+fn title(text: impl Into<String>) -> Element {
+	follow().at(At::Answer, chrome::Title(text))
+}
+
+/// The App was asked to open. Nothing says whether it did, so this keeps a way to
+/// open it again. Each time brings the App its own code, or the same no.
+fn returning(
+	item: &VerificationRequestView,
+	choose: impl Fn(Choice) + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let app = &item.app_name;
+	let again = if item.state == VerificationRequestState::Declined {
+		Choice::Decline
+	} else {
+		Choice::Return
+	};
+	chrome::Card(
+		883,
+		Fragment::new()
+			.with(title(l10n.verify_request_returning_title(app)))
+			.with(chrome::Body(progress(item)))
+			.with(chrome::Body(l10n.verify_request_not_open(app)))
+			.with(chrome::Quiet(
+				l10n.verify_request_open_app(app),
+				move || choose(again),
+				false,
+				885,
+			)),
+	)
 }
 
 /// Sends an answer. Only the visit that asked, for the same person, hears back.
@@ -299,19 +333,31 @@ fn chooser(
 	let item = item.clone();
 	let client = use_query_client();
 	let session = partner_return::session_id(&client);
+	let follow = follow();
 	move |choice| {
 		if visit.try_get() != Some(true)
 			|| nav.current() != expected
 			|| !matches!(
 				state.try_get(),
-				Some(Answer::Ready | Answer::Failed | Answer::ProofMissing | Answer::OpenFailed)
+				Some(
+					Answer::Ready
+						| Answer::Failed
+						| Answer::ProofMissing
+						| Answer::OpenFailed
+						| Answer::Returned
+				)
 			)
 			|| !partner_return::current(&client, session.as_deref())
 		{
 			return;
 		}
+		follow.here();
+		let answered = move |answer| {
+			state.set(answer);
+			follow.answered(At::Answer);
+		};
 		if out_of_time(&item) {
-			state.set(Answer::Failed);
+			answered(Answer::Failed);
 			return;
 		}
 		state.set(Answer::Sending);
@@ -336,19 +382,19 @@ fn chooser(
 			}
 			let reply = match result {
 				Ok(reply) if reply.view.id == expected_id => reply,
-				Ok(_) => return state.set(Answer::Failed),
+				Ok(_) => return answered(Answer::Failed),
 				Err(error) => {
 					// Someone else may have answered, or it ran out of time.
 					client.invalidate_scope(&requests()).await;
 					if active() {
-						state.set(Answer::refused(&error));
+						answered(Answer::refused(&error));
 					}
 					return;
 				}
 			};
 			client.set_query_data(&requests(), expected_id.clone(), reply.view);
 			if choice == Choice::Accept {
-				state.set(Answer::Ready);
+				answered(Answer::Ready);
 				return;
 			}
 			// The address may hold a one-time code. Open it once, and keep nothing.
@@ -360,7 +406,7 @@ fn chooser(
 				None => false,
 			};
 			if active() {
-				state.set(if opened {
+				answered(if opened {
 					Answer::Returned
 				} else {
 					Answer::OpenFailed
@@ -446,7 +492,7 @@ fn choices(
 		(VerificationRequestState::Open, _) => consent(item, choose),
 		(VerificationRequestState::Accepted, Some(steps)) => View()
 			.class("gap-6")
-			.child(chrome::Title(l10n.verify_request_proof_title(app)))
+			.child(title(l10n.verify_request_proof_title(app)))
 			.child(if handoff::captures() {
 				next_step(item, steps, capture)
 			} else {
@@ -472,7 +518,7 @@ fn choices(
 						(item.state == VerificationRequestState::Verified)
 							.then(|| sketches::stamp(88.0, seed + 1)),
 					)
-					.with(chrome::Title(l10n.verify_request_proof_in()))
+					.with(title(l10n.verify_request_proof_in()))
 					.with(chrome::Body(progress(item))),
 			))
 			.child(chrome::Primary(
@@ -499,7 +545,7 @@ fn choices(
 fn ended(item: &VerificationRequestView, state: VerificationRequestState) -> Element {
 	let l10n = use_l10n();
 	let app = &item.app_name;
-	let (title, body) = match state {
+	let (name, body) = match state {
 		VerificationRequestState::Expired => (
 			l10n.verify_request_expired_title(),
 			l10n.verify_request_expired_body(app),
@@ -519,9 +565,7 @@ fn ended(item: &VerificationRequestView, state: VerificationRequestState) -> Ele
 	};
 	chrome::Card(
 		chrome::seed_for(&item.id),
-		Fragment::new()
-			.with(chrome::Title(title))
-			.with(chrome::Body(body)),
+		Fragment::new().with(title(name)).with(chrome::Body(body)),
 	)
 }
 
@@ -580,7 +624,7 @@ fn consent(
 			View()
 				.class("gap-1")
 				.child(chrome::Label(l10n.verify_request_from(app)))
-				.child(chrome::Title(l10n.verify_request_asks(kind, app))),
+				.child(title(l10n.verify_request_asks(kind, app))),
 		)
 		// The App's own words, quoted so they never read as Verily's.
 		.children(item.instructions.as_deref().map(|words| {
@@ -699,6 +743,7 @@ fn next_step(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::follow::tests::Led;
 	use crate::handoff::Device;
 	use crate::handoff::Phone;
 	use crate::partner_test::{button, tester};
@@ -887,6 +932,120 @@ mod tests {
 			assert_eq!(ui.find(&button("Return to Hiker")).is_ok(), back, "{label}");
 			assert!(ui.find(&button("Accept and start")).is_err());
 			assert!(ui.find(&button("Decline")).is_err());
+		}
+	}
+
+	/// The page of somebody who is signed in, once its last answer came to `reached`.
+	fn page(state: VerificationRequestState, reached: Answer) -> leptoskit_testing::WidgetTester {
+		crate::test_runtime::install();
+		crate::test_runtime::set_clock(1_000);
+		let item = view(state);
+		let request = VerifyRequest {
+			request: item.id.clone(),
+		};
+		let nav = Navigation::new(request.clone());
+		let mut reached = Some(reached);
+		tester(move || {
+			if let Some(reached) = reached.take() {
+				let person =
+					crate::session_tests::signed_in("00000000-0000-4000-8000-000000000001");
+				let session = leptoskit::auth::client::session();
+				use_query_client().set_query_data(&session, (), Some(person));
+				reply().set(reached);
+			}
+			answer(&request, &nav, &item)
+		})
+	}
+
+	/// Nothing says whether the App opened, so there's always a way to open it again.
+	#[test]
+	fn someone_whose_app_did_not_open_can_open_it_again() {
+		use VerificationRequestState as State;
+		for (state, again, says) in [
+			(
+				State::Declined,
+				Choice::Decline,
+				"Nothing was shared. Hiker will be told you declined.",
+			),
+			(
+				State::Checking,
+				Choice::Return,
+				"Verily is still checking your proof. Hiker will get the result.",
+			),
+			(
+				State::Verified,
+				Choice::Return,
+				"Verily checked your proof and it passed.",
+			),
+			(
+				State::Rejected,
+				Choice::Return,
+				"Your proof didn't pass. Hiker will be told.",
+			),
+		] {
+			let item = view(state);
+			let (send, sent) = std::sync::mpsc::channel();
+			let mut ui = tester(move || {
+				let send = send.clone();
+				returning(&item, move |choice| send.send(choice).unwrap())
+			});
+			shows(
+				&ui,
+				&[
+					"Returning you to Hiker",
+					says,
+					"If Hiker doesn't open, switch back to it yourself.",
+				],
+			);
+			ui.tap(&button("Open Hiker")).unwrap();
+			assert!(sent.try_iter().eq([again]), "{says}");
+		}
+	}
+
+	/// The buttons are gone while an answer is on its way, and the focus with them.
+	#[test]
+	fn every_answer_takes_the_focus_to_what_it_says() {
+		use VerificationRequestState as State;
+		const WRONG: &str = "Something went wrong. Try again in a moment.";
+		for (state, reached, press, title) in [
+			(
+				State::Open,
+				Answer::Ready,
+				"Decline",
+				"Hiker wants a live video",
+			),
+			(
+				State::Declined,
+				Answer::Returned,
+				"Open Hiker",
+				"You declined this request",
+			),
+			(
+				State::Verified,
+				Answer::Returned,
+				"Open Hiker",
+				"Your proof is in",
+			),
+			(
+				State::Verified,
+				Answer::OpenFailed,
+				"Return to Hiker",
+				"Your proof is in",
+			),
+		] {
+			let mut ui = page(state, reached);
+			let mut led = Led::default();
+			// Nobody who only opens the page is led anywhere.
+			assert!(led.stays(&ui), "{press}");
+			ui.tap(&button(press)).unwrap();
+			ui.pump();
+			shows(&ui, &["Sending your answer"]);
+			assert!(ui.find(&button(press)).is_err());
+			// No call leaves a test, so the server never hears this one.
+			crate::test_runtime::settle();
+			ui.pump();
+			shows(&ui, &[WRONG]);
+			assert_eq!(led.to(&ui), title, "{press}");
 		}
 	}
 

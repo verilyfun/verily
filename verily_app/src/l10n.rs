@@ -6951,6 +6951,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't find this request`
 	fn verify_request_not_found_title(&self) -> &'static str;
+	/// Under “Returning you to …”. The App was asked to open, and nothing says whether it did.
+	///
+	/// `If {app} doesn't open, switch back to it yourself.`
+	fn verify_request_not_open(&self, app: &str) -> String;
 	/// Opens the App again.
 	///
 	/// `Open {app}`
@@ -12752,6 +12756,9 @@ impl Messages for En {
 	}
 	fn verify_request_not_found_title(&self) -> &'static str {
 		"We couldn't find this request"
+	}
+	fn verify_request_not_open(&self, app: &str) -> String {
+		format!("If {app} doesn't open, switch back to it yourself.")
 	}
 	fn verify_request_open_app(&self, app: &str) -> String {
 		format!("Open {app}")

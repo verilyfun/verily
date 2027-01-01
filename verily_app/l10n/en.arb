@@ -7046,6 +7046,16 @@
       }
     }
   },
+  "verifyRequestNotOpen": "If {app} doesn't open, switch back to it yourself.",
+  "@verifyRequestNotOpen": {
+    "description": "Under “Returning you to …”. The App was asked to open, and nothing says whether it did.",
+    "placeholders": {
+      "app": {
+        "type": "String",
+        "example": "Slopper"
+      }
+    }
+  },
   "verifyRequestOpenApp": "Open {app}",
   "@verifyRequestOpenApp": {
     "description": "Opens the App again.",
