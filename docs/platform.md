@@ -530,6 +530,10 @@ If `url` opens in a browser instead, the person can read the request and decline
 it there. To accept it they go on in the Verily app: the page has a button that
 opens it on the same phone, or a code to scan on a computer.
 
+The page on a computer notices within seconds what the phone did, and has the way
+back to your App as well. So a website gets people back in the browser they came
+from, where it still knows their `state`.
+
 - Combinations are checked: `location` is refused with `content`, with
   `spokenWord`, and with `shareEvidence` set to `true`, and `photo` with
   `spokenWord`. Leave out an optional field instead of sending null.
@@ -575,7 +579,9 @@ who opens it is told someone already answered.
 
 ### When the person comes back
 
-The phone opens your `redirectUri` with the answer behind it:
+The phone opens your `redirectUri` with the answer behind it. So does the browser
+on the computer, if the page with the code is still open there. Somebody who does
+both comes back twice, each time with a `code` of its own:
 
 ```text
 com.example.bakery://verily?request_id=01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071&state=Jq3vT0c8mWzR&code=<code>

@@ -26,7 +26,7 @@ pub(crate) use rules::quick_name;
 pub(crate) use status::preview;
 pub(crate) use status::refresh;
 #[cfg(test)]
-pub(crate) use status::tests::{mutation_scope, server_answers};
+pub(crate) use status::tests::{call, mutation_scope, server_answers, server_answers_late};
 pub(crate) use venue_code::drawing as qr_drawing;
 
 use leptoskit::component;

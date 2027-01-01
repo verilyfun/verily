@@ -3,9 +3,13 @@
 //! The page says who is asking, for what, and exactly what they will get,
 //! before anything is captured. Accepting runs the normal live capture on the
 //! request's own attempt. Declining or finishing hands the person back to the
-//! App.
+//! App. A browser can't capture, so there the page goes along with what the
+//! phone does.
+
+use std::time::Duration;
 
 use leptoskit::component;
+use leptoskit::native::Live;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
@@ -14,23 +18,33 @@ use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::QueryScope;
 use leptoskit::query::Retry;
+use leptoskit::query::try_sleep;
 use leptoskit::query::use_query_client;
 use leptoskit::query::{QueryFilter, QueryObserverOptions, use_query_in};
 use leptoskit::reactive::Executor;
 use leptoskit::reactive::PinnedLocalFuture;
+use leptoskit::reactive::Track;
 use leptoskit::reactive::provide_context;
 use leptoskit::reactive::use_context;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::CallOptions;
+#[cfg(not(test))]
 use leptoskit::rpc::client::call;
+#[cfg(not(test))]
 use leptoskit::rpc::client::call_with;
 use verily_ink::sketches;
 
+#[cfg(test)]
+use self::tests::call_with;
 use crate::chrome;
+#[cfg(test)]
+use crate::editor::call;
 use crate::follow::At;
 use crate::follow::Follow;
+use crate::follow::elsewhere;
 use crate::handoff;
 use crate::l10n::use_l10n;
 use crate::model::VerificationRequestAnswer;
@@ -49,6 +63,9 @@ use crate::routes::Route;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
+
+/// How soon the page notices what the phone did, or that its proof was checked.
+const WATCH: Duration = Duration::from_secs(5);
 
 #[derive(leptoskit_router::Route, Clone, Debug, PartialEq)]
 pub struct VerifyRequest {
@@ -160,7 +177,7 @@ pub fn Page(route: &VerifyRequest, navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
 	let back = navigation.clone();
 	let content = if route.valid() {
-		load(route, navigation)
+		load(requests(), route, navigation)
 	} else {
 		unavailable()
 	};
@@ -175,12 +192,15 @@ pub fn Page(route: &VerifyRequest, navigation: &Navigation) -> Element {
 						.child(sketches::underline(144.0, 881, Role::Review.tone())),
 				)
 				.child(content)
-				.child(chrome::Quiet(
-					l10n.verify_request_back_to_verily(),
-					move || back.replace(Route::Do),
-					false,
-					867,
-				)),
+				.child(
+					chrome::Quiet(
+						l10n.verify_request_back_to_verily(),
+						move || back.replace(Route::Do),
+						false,
+						867,
+					)
+					.on_focus(elsewhere()),
+				),
 		),
 	)
 }
@@ -195,53 +215,111 @@ fn unavailable() -> Element {
 	)
 }
 
-fn load(route: &VerifyRequest, navigation: &Navigation) -> Element {
+fn load(
+	scope: QueryScope<String, VerificationRequestView, FnError>,
+	route: &VerifyRequest,
+	navigation: &Navigation,
+) -> Element {
 	let l10n = use_l10n();
 	let client = use_query_client();
 	let id = route.request.clone();
 	// A new visit (including Back from capture) needs a fresh answer. An
 	// earlier preview may already have been claimed or expired.
+	let watch = remember("request.watch", || true);
 	let request = remember("request.details", || {
-		client.remove_queries(QueryFilter::key(&requests(), &id));
-		use_query_in(
-			client,
-			requests(),
-			move || id.clone(),
-			QueryObserverOptions::default(),
-		)
+		client.remove_queries(QueryFilter::key(&scope, &id));
+		let options = QueryObserverOptions::default()
+			.with_enabled(move || watch.get())
+			.with_refetch_interval(WATCH);
+		use_query_in(client, scope, move || id.clone(), options)
 	})
 	.get();
-	if let Some(error) = request.error() {
-		if is_missing(&error) {
-			return unavailable();
-		}
-		return chrome::failed(
+	let (data, error) = (request.data(), request.error());
+	let missing = error.as_ref().is_some_and(is_missing);
+	let goes_on = !missing
+		&& data
+			.as_ref()
+			.map_or(error.is_none(), |item| goes_on(item.state));
+	if watch.get_untracked() != goes_on {
+		watch.set(goes_on);
+	}
+	match data {
+		_ if missing => unavailable(),
+		// What's known stays when it can't be read again.
+		Some(item) if item.id == route.request => answer(route, navigation, &item),
+		Some(_) => unavailable(),
+		None if error.is_none() => chrome::Loading(l10n.verify_request_loading()),
+		None => chrome::failed(
 			title(l10n.verify_request_load_failed_title()),
 			l10n.dialog_retry(),
 			move || {
 				request.refetch();
 			},
-		);
-	}
-	match request.data() {
-		Some(item) if item.id == route.request => answer(route, navigation, &item),
-		Some(_) => unavailable(),
-		None => chrome::Loading(l10n.verify_request_loading()),
+		),
 	}
 }
 
-fn expired(expires_at: i64) -> bool {
-	u64::try_from(expires_at)
-		.ok()
-		.is_none_or(|limit| limit <= leptoskit::query::now_ms() / 1000)
+/// Whether the phone, or the check of its proof, can still change this.
+const fn goes_on(state: VerificationRequestState) -> bool {
+	matches!(
+		state,
+		VerificationRequestState::Open
+			| VerificationRequestState::Accepted
+			| VerificationRequestState::Checking
+	)
+}
+
+/// The whole minutes until then, at least one as long as it isn't over.
+fn minutes_left(expires_at: i64) -> Option<u64> {
+	let left = u64::try_from(expires_at)
+		.unwrap_or_default()
+		.saturating_sub(leptoskit::query::now_ms() / 1000);
+	(left > 0).then(|| (left / 60).max(1))
+}
+
+/// Whether this ends by the clock. A proof that is in doesn't.
+const fn can_run_out(state: VerificationRequestState) -> bool {
+	matches!(
+		state,
+		VerificationRequestState::Open | VerificationRequestState::Accepted
+	)
 }
 
 /// Whether the clock has ended a request the server last called live.
 fn out_of_time(item: &VerificationRequestView) -> bool {
-	matches!(
-		item.state,
-		VerificationRequestState::Open | VerificationRequestState::Accepted
-	) && expired(item.expires_at_unix)
+	can_run_out(item.state) && minutes_left(item.expires_at_unix).is_none()
+}
+
+/// Draws the page again as its minutes go by, and once they are over.
+fn count_down(item: &VerificationRequestView) {
+	// Timers stop while a phone sleeps, so look at its clock this often.
+	const LOOK: Duration = Duration::from_secs(5);
+
+	if !can_run_out(item.state) {
+		return;
+	}
+	let expires_at = item.expires_at_unix;
+	let counting = remember_keyed(&expires_at, || false);
+	let left = remember_keyed(&expires_at, || minutes_left(expires_at));
+	left.track();
+	if counting.get_untracked() {
+		return;
+	}
+	counting.set(true);
+	Executor::spawn_local(async move {
+		while try_sleep(LOOK).await.is_ok() {
+			let now = minutes_left(expires_at);
+			// The signal goes when the page does.
+			match left.try_get_untracked() {
+				None => return,
+				Some(before) if before != now => left.set(now),
+				Some(_) => {}
+			}
+			if now.is_none() {
+				return;
+			}
+		}
+	});
 }
 
 fn answer(
@@ -250,10 +328,31 @@ fn answer(
 	item: &VerificationRequestView,
 ) -> Element {
 	let l10n = use_l10n();
-	if out_of_time(item) {
-		return ended(item, VerificationRequestState::Expired);
+	count_down(item);
+	let mut item = item.clone();
+	if out_of_time(&item) {
+		// As the server calls it from now on, so the page stays the same then.
+		item.state = VerificationRequestState::Expired;
 	}
-	let state = reply();
+	let item = &item;
+	let (follow, state) = (follow(), reply());
+	let step = match item.state {
+		// The same button is there from when the proof is in.
+		VerificationRequestState::Verified | VerificationRequestState::Rejected => {
+			VerificationRequestState::Checking
+		}
+		state => state,
+	};
+	let before = remember("request.step", || step);
+	if before.get_untracked() != step {
+		before.set(step);
+		// This takes away the button that somebody is on here, and with it what
+		// went wrong when they pressed it.
+		if !matches!(state.get_untracked(), Answer::Sending | Answer::Returned) {
+			state.set(Answer::Ready);
+		}
+		follow.answered(At::Answer);
+	}
 	let app = &item.app_name;
 	let choose = chooser(route, navigation, item, state);
 	let notice = match state.get() {
@@ -276,6 +375,7 @@ fn answer(
 		.class(theme::STACK)
 		.children(notice.map(|message| chrome::Body(message).role(AriaRole::Alert)))
 		.child(choices(item, choose, capturer(route, navigation, item)))
+		.on_focus(move || follow.here())
 }
 
 fn reply() -> RwSignal<Answer> {
@@ -392,6 +492,8 @@ fn chooser(
 					return;
 				}
 			};
+			// A read that began before the answer can still bring what was before it.
+			client.cancel_queries(QueryFilter::key(&requests(), &expected_id));
 			client.set_query_data(&requests(), expected_id.clone(), reply.view);
 			if choice == Choice::Accept {
 				answered(Answer::Ready);
@@ -511,16 +613,20 @@ fn choices(
 			_,
 		) => View()
 			.class("gap-6")
-			.child(chrome::Card(
-				seed,
-				Fragment::new()
-					.with(
-						(item.state == VerificationRequestState::Verified)
-							.then(|| sketches::stamp(88.0, seed + 1)),
-					)
-					.with(title(l10n.verify_request_proof_in()))
-					.with(chrome::Body(progress(item))),
-			))
+			.child(
+				chrome::Card(
+					seed,
+					Fragment::new()
+						.with(
+							(item.state == VerificationRequestState::Verified)
+								.then(|| sketches::stamp(88.0, seed + 1)),
+						)
+						// It keeps the focus when the stamp arrives above it.
+						.with(title(l10n.verify_request_proof_in()).key("title"))
+						.with(chrome::Body(progress(item))),
+				)
+				.aria_live(Live::Polite),
+			)
 			.child(chrome::Primary(
 				l10n.verify_request_return(app),
 				move || choose(Choice::Return),
@@ -567,6 +673,7 @@ fn ended(item: &VerificationRequestView, state: VerificationRequestState) -> Ele
 		chrome::seed_for(&item.id),
 		Fragment::new().with(title(name)).with(chrome::Body(body)),
 	)
+	.aria_live(Live::Polite)
 }
 
 /// Who is asking, for what, and exactly what they will get.
@@ -580,10 +687,7 @@ fn consent(
 	let kind = item.kind.as_str();
 	let media = item.kind != VerificationRequestKind::Location;
 	let accept = choose.clone();
-	let left = u64::try_from(item.expires_at_unix)
-		.unwrap_or_default()
-		.saturating_sub(leptoskit::query::now_ms() / 1000)
-		/ 60;
+	let left = minutes_left(item.expires_at_unix).unwrap_or(1);
 	let how = [
 		Some(l10n.verify_request_how_capture(kind)),
 		item.spoken_word
@@ -649,7 +753,7 @@ fn consent(
 				.with(lines(shared)),
 		))
 		.child(chrome::Muted(l10n.verify_request_time_left(
-			i64::try_from(left.max(1)).unwrap_or(i64::MAX),
+			i64::try_from(left).unwrap_or(i64::MAX),
 		)))
 		// Nobody else can answer once someone accepts, so that waits for the app.
 		.child(if handoff::captures() {
@@ -672,9 +776,17 @@ fn consent(
 
 /// The same request, where its proof can be captured.
 fn in_the_app(item: &VerificationRequestView) -> Element {
-	handoff::LiveProof(Route::VerifyRequest(VerifyRequest {
+	let way = handoff::LiveProof(Route::VerifyRequest(VerifyRequest {
 		request: item.id.clone(),
-	}))
+	}));
+	if handoff::in_a_phones_browser() {
+		return way;
+	}
+	let l10n = use_l10n();
+	View()
+		.class(theme::STACK)
+		.child(way)
+		.child(chrome::Muted(l10n.verify_request_follows(&item.app_name)))
 }
 
 /// What to capture now. The optional check-in comes first, because the
@@ -742,12 +854,32 @@ fn next_step(
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+	use std::sync::Mutex;
+	use std::sync::atomic::AtomicUsize;
+	use std::sync::atomic::Ordering;
+
+	use leptoskit::reactive::{Owner, RenderEffect};
+	use leptoskit::remember::ScreenState;
+
 	use super::*;
+	use crate::editor::{server_answers, server_answers_late};
 	use crate::follow::tests::Led;
+	use crate::follow::tests::go_to;
 	use crate::follow::tests::led_by_answer;
 	use crate::handoff::Device;
 	use crate::handoff::Phone;
-	use crate::partner_test::{button, tester};
+	use crate::partner_test::{button, tester, tester_with_height};
+
+	pub(super) fn call_with<M>(
+		op: M,
+		_options: CallOptions,
+	) -> impl Future<Output = Result<M::Output, FnError>> + Send
+	where
+		M: leptoskit::rpc::Operation + Clone,
+	{
+		call(op)
+	}
 
 	fn view(state: VerificationRequestState) -> VerificationRequestView {
 		VerificationRequestView {
@@ -862,7 +994,7 @@ mod tests {
 
 	#[test]
 	fn the_optional_check_in_comes_first_and_can_be_skipped() {
-		let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let opened = Arc::new(Mutex::new(Vec::new()));
 		let seen = opened.clone();
 		let item = view(VerificationRequestState::Accepted);
 		let mut ui = tester(move || {
@@ -897,7 +1029,7 @@ mod tests {
 
 	#[test]
 	fn a_location_request_captures_its_place_as_the_proof() {
-		let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let opened = Arc::new(Mutex::new(Vec::new()));
 		let seen = opened.clone();
 		let mut item = view(VerificationRequestState::Accepted);
 		item.kind = VerificationRequestKind::Location;
@@ -1063,18 +1195,49 @@ mod tests {
 				"Returning you to Hiker"
 			);
 		}
+		for (state, title) in [
+			(VerificationRequestState::Open, "Hiker wants a live video"),
+			(VerificationRequestState::Accepted, "Your proof for Hiker"),
+			(VerificationRequestState::Checking, "Your proof is in"),
+			(
+				VerificationRequestState::Declined,
+				"You declined this request",
+			),
+			(
+				VerificationRequestState::Expired,
+				"This request has expired",
+			),
+			(
+				VerificationRequestState::Taken,
+				"Someone else answered this request",
+			),
+		] {
+			let item = view(state);
+			assert_eq!(
+				led_by_answer(follow, move || choices(&item, |_| {}, |_| {})),
+				title
+			);
+		}
 		assert_eq!(
 			led_by_answer(follow, unavailable),
 			"We couldn't find this request"
 		);
-		// The connection that lost an answer can't bring the request again either.
 		crate::test_runtime::install();
 		let request = VerifyRequest {
 			request: "request-7".into(),
 		};
 		let nav = Navigation::new(request.clone());
+		let (asked, here) = (request.clone(), nav.clone());
 		assert_eq!(
-			led_by_answer(follow, move || load(&request, &nav)),
+			led_by_answer(follow, move || {
+				let _ = remember("request.answer", || Answer::RateLimited);
+				answer(&asked, &here, &view(VerificationRequestState::Open))
+			}),
+			"That's a lot of requests for now"
+		);
+		assert_eq!(
+			// The connection that lost an answer can't bring the request again either.
+			led_by_answer(follow, move || load(requests(), &request, &nav)),
 			"We couldn't load this request"
 		);
 	}
@@ -1099,8 +1262,14 @@ mod tests {
 				request: item.id.clone(),
 			};
 			let nav = Navigation::new(request.clone());
+			let mut told = item.clone();
+			told.state = VerificationRequestState::Expired;
+			let (link, back) = (request.clone(), nav.clone());
 			let ui = tester(move || answer(&request, &nav, &item));
 			shows(&ui, &["This request has expired"]);
+			// Nothing moves once the server says so too, or the focus would be lost.
+			let said = tester(move || answer(&link, &back, &told));
+			assert_eq!(ui.tree(), said.tree());
 			for label in [
 				"Accept and start",
 				"Decline",
@@ -1152,15 +1321,309 @@ mod tests {
 		});
 	}
 
+	type Answers = Vec<Result<VerificationRequestView, FnError>>;
+
+	/// The page on `device`, which reads these `answers` from the first to the last, and
+	/// how many it has read.
+	fn read(
+		device: Device,
+		answers: Answers,
+	) -> (leptoskit_testing::WidgetTester, Arc<AtomicUsize>, impl Drop) {
+		let on = handoff::on(device);
+		crate::test_runtime::install();
+		crate::test_runtime::set_clock(1_000);
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		let scope = QueryScope::new(move |_: String| {
+			let at = count.fetch_add(1, Ordering::Relaxed);
+			std::future::ready(answers[at.min(answers.len() - 1)].clone())
+		})
+		.with_name("request.read")
+		.with_retry(Retry::decide(|_, _: &FnError| false));
+		let route = VerifyRequest {
+			request: "request-7".into(),
+		};
+		let nav = Navigation::new(route.clone());
+		let mut ui = tester(move || load(scope.clone(), &route, &nav));
+		crate::test_runtime::settle();
+		ui.pump();
+		(ui, asked, on)
+	}
+
+	fn later(ui: &mut leptoskit_testing::WidgetTester) {
+		crate::test_runtime::advance(WATCH);
+		ui.pump();
+	}
+
+	/// A computer learns what the phone did, and the app that its proof was checked.
+	#[test]
+	fn the_page_goes_along_with_what_happens_elsewhere() {
+		use VerificationRequestState as State;
+		let states = [
+			(State::Open, "Hiker wants a live video"),
+			(State::Accepted, "Your proof for Hiker"),
+			(State::Checking, "Verily is still checking your proof"),
+			(State::Verified, "Verily checked your proof and it passed"),
+		];
+		for device in [Device::Browser, Device::Phone] {
+			let answers = states.map(|(state, _)| Ok(view(state))).to_vec();
+			let (mut ui, asked, _on) = read(device, answers);
+			for (read, (_, says)) in (1..).zip(states) {
+				shows(&ui, &[says]);
+				assert_eq!(asked.load(Ordering::Relaxed), read);
+				later(&mut ui);
+			}
+			ui.find(&button("Return to Hiker")).unwrap();
+			for _ in 0..9 {
+				later(&mut ui);
+			}
+			assert_eq!(asked.load(Ordering::Relaxed), 4);
+		}
+	}
+
+	#[test]
+	fn the_minutes_go_by_while_the_page_is_open() {
+		use VerificationRequestState as State;
+		const OVER: &str = "This request has expired";
+		for state in [State::Open, State::Accepted, State::Checking] {
+			let item = VerificationRequestView {
+				expires_at_unix: 1 + 125,
+				..view(state)
+			};
+			let (mut ui, _asked, _on) = read(Device::Phone, vec![Ok(item)]);
+			for (passed, left) in [
+				(0, "Answer within 2 minutes"),
+				(5, "Answer within 2 minutes"),
+				(10, "Answer within 1 minute"),
+				(120, "Answer within 1 minute"),
+			] {
+				while leptoskit::query::now_ms() / 1000 < 1 + passed {
+					later(&mut ui);
+				}
+				let shown = ui.tree().contains(left);
+				assert_eq!(shown, state == State::Open, "{state:?} after {passed}");
+				assert!(!ui.tree().contains(OVER), "{state:?} after {passed}");
+			}
+			later(&mut ui);
+			// A proof that came in time is still checked.
+			let over = state != State::Checking;
+			assert_eq!(ui.tree().contains(OVER), over, "{state:?}");
+		}
+	}
+
+	/// A page is drawn again only for a reason.
+	#[test]
+	fn a_page_is_drawn_again_for_each_minute_and_for_the_end() {
+		use VerificationRequestState as State;
+		for (state, draws) in [
+			(State::Open, vec![Some(2), Some(1), None]),
+			(State::Accepted, vec![Some(2), Some(1), None]),
+			(State::Checking, vec![Some(2)]),
+		] {
+			crate::test_runtime::install();
+			crate::test_runtime::set_clock(1_000);
+			let item = VerificationRequestView {
+				expires_at_unix: 1 + 125,
+				..view(state)
+			};
+			let route = VerifyRequest {
+				request: "request-7".into(),
+			};
+			let nav = Navigation::new(route.clone());
+			let drawn = Arc::new(Mutex::new(Vec::new()));
+			let draw = drawn.clone();
+			let (shared, remembered) = (crate::Shared::new(), ScreenState::new());
+			let visit = Owner::new();
+			visit.with(|| {
+				RenderEffect::new(move |_| {
+					shared.provide();
+					remembered.provide();
+					drop(remembered.build(|| answer(&route, &nav, &item)));
+					let left = minutes_left(item.expires_at_unix);
+					draw.lock().unwrap().push(left);
+				})
+			});
+			for _ in 0..40 {
+				crate::test_runtime::advance(Duration::from_secs(5));
+			}
+			assert_eq!(*drawn.lock().unwrap(), draws, "{state:?}");
+		}
+	}
+
+	/// The whole page for somebody who is signed in. The server gives these `answers`.
+	fn visit(answers: Answers) -> leptoskit_testing::WidgetTester {
+		crate::test_runtime::install();
+		crate::test_runtime::set_clock(1_000);
+		for answer in answers {
+			server_answers::<GetVerificationRequest>(answer);
+		}
+		let route = VerifyRequest {
+			request: "request-7".into(),
+		};
+		let nav = Navigation::new(route.clone());
+		let mut person = Some(crate::session_tests::signed_in(
+			"00000000-0000-4000-8000-000000000001",
+		));
+		let page = move || {
+			if let Some(person) = person.take() {
+				let session = leptoskit::auth::client::session();
+				use_query_client().set_query_data(&session, (), Some(person));
+			}
+			Page(&route, &nav)
+		};
+		let mut ui = tester_with_height(page, 1400.0);
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	#[test]
+	fn a_read_from_before_the_answer_does_not_undo_it() {
+		use VerificationRequestState as State;
+		let _browser = handoff::on(Device::Browser);
+		let mut ui = visit(vec![Ok(view(State::Open))]);
+		shows(&ui, &["Hiker wants a live video"]);
+
+		server_answers_late::<GetVerificationRequest>(Ok(view(State::Open)));
+		later(&mut ui);
+		server_answers::<DeclineVerificationRequest>(Ok(VerificationRequestAnswer {
+			view: view(State::Declined),
+			redirect_to: None,
+		}));
+		ui.tap(&button("Decline")).unwrap();
+		for _ in 0..3 {
+			crate::test_runtime::settle();
+			ui.pump();
+			shows(&ui, &["You declined this request"]);
+			crate::test_runtime::advance(Duration::from_secs(1));
+		}
+	}
+
+	#[test]
+	fn what_went_wrong_goes_with_the_button_it_was_about() {
+		use VerificationRequestState as State;
+		const WRONG: &str = "Something went wrong. Try again in a moment.";
+		let _browser = handoff::on(Device::Browser);
+		let states = [State::Open, State::Open, State::Open, State::Accepted];
+		let mut ui = visit(states.map(|state| Ok(view(state))).to_vec());
+		// Nobody answers this one, so it fails, and the request is read again.
+		ui.tap(&button("Decline")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		shows(&ui, &["Hiker wants a live video", WRONG]);
+		later(&mut ui);
+		shows(&ui, &["Hiker wants a live video", WRONG]);
+		later(&mut ui);
+		shows(&ui, &["Your proof for Hiker"]);
+		assert!(!ui.tree().contains(WRONG));
+	}
+
+	#[test]
+	fn a_page_without_a_connection_keeps_what_it_shows() {
+		use VerificationRequestState as State;
+		let (title, gone) = ("Hiker wants a live video", "We couldn't find this request");
+		let (mut ui, asked, _on) = read(
+			Device::Browser,
+			vec![
+				Ok(view(State::Open)),
+				Err(FnError::Network("offline".into())),
+				Ok(view(State::Accepted)),
+				Err(FnError::Server("notFound".into())),
+			],
+		);
+		later(&mut ui);
+		shows(&ui, &[title]);
+		later(&mut ui);
+		shows(&ui, &["Your proof for Hiker"]);
+		// An App that was revoked meanwhile has no request any more.
+		for _ in 0..9 {
+			later(&mut ui);
+		}
+		shows(&ui, &[gone]);
+		assert_eq!(asked.load(Ordering::Relaxed), 4);
+
+		// Nothing is known yet, so this asks only when somebody tries again.
+		let offline = Err(FnError::Network("offline".into()));
+		let (mut ui, asked, _on) = read(Device::Browser, vec![offline, Ok(view(State::Open))]);
+		for _ in 0..9 {
+			later(&mut ui);
+		}
+		assert_eq!(asked.load(Ordering::Relaxed), 1);
+		ui.tap(&button("Try again")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		shows(&ui, &[title]);
+		later(&mut ui);
+		assert!(asked.load(Ordering::Relaxed) > 2);
+	}
+
+	/// The phone takes the button away that somebody is on, and a browser would put the
+	/// focus back at the top of the page.
+	#[test]
+	fn what_the_phone_did_takes_the_focus_from_the_button_it_takes_away() {
+		use VerificationRequestState as State;
+		let _browser = handoff::on(Device::Browser);
+		for (place, leads) in [
+			(None, false),
+			(Some("Decline"), true),
+			(Some("Back to Verily"), false),
+		] {
+			crate::test_runtime::install();
+			crate::test_runtime::set_clock(1_000);
+			let route = VerifyRequest {
+				request: "request-7".into(),
+			};
+			let nav = Navigation::new(route.clone());
+			let client = Arc::new(Mutex::new(None));
+			let known = client.clone();
+			let mut ui = tester(move || {
+				*known.lock().unwrap() = Some(use_query_client());
+				Page(&route, &nav)
+			});
+			let client = client.lock().unwrap().clone().unwrap();
+			let becomes = |ui: &mut leptoskit_testing::WidgetTester, state| {
+				client.set_query_data(&requests(), "request-7".to_owned(), view(state));
+				ui.pump();
+			};
+			becomes(&mut ui, State::Open);
+			// Somebody can have been on it before they went on to the other one.
+			for place in place.map(|place| ["Decline", place]).into_iter().flatten() {
+				go_to(&mut ui, place);
+			}
+			let mut led = Led::default();
+			assert!(led.stays(&ui), "{place:?}");
+			becomes(&mut ui, State::Accepted);
+			shows(&ui, &["Your proof for Hiker"]);
+			if leads {
+				assert_eq!(led.to(&ui), "Your proof for Hiker");
+			}
+			assert!(led.stays(&ui), "{place:?}");
+			if leads {
+				go_to(&mut ui, "Cancel this request");
+			}
+			becomes(&mut ui, State::Checking);
+			if leads {
+				assert_eq!(led.to(&ui), "Your proof is in");
+				go_to(&mut ui, "Return to Hiker");
+			}
+			// The button is still there once the proof was checked.
+			becomes(&mut ui, State::Verified);
+			shows(&ui, &["Verily checked your proof and it passed."]);
+			assert!(led.stays(&ui), "{place:?}");
+		}
+	}
+
 	#[test]
 	fn a_browser_leads_to_the_app_and_still_takes_a_no() {
-		let _browser = handoff::on_phone(Phone::Android, Device::Browser);
+		const OPEN: &str =
+			"Keep this page open. When you're done on your phone, it leads you back to Hiker.";
+		let phone = handoff::on_phone(Phone::Android, Device::Browser);
 		for (state, refuse) in [
 			(VerificationRequestState::Open, "Decline"),
 			(VerificationRequestState::Accepted, "Cancel this request"),
 		] {
 			let item = view(state);
-			let answers = std::sync::Arc::new(std::sync::Mutex::new(0));
+			let answers = Arc::new(Mutex::new(0));
 			let sent = answers.clone();
 			let mut ui = tester(move || {
 				let sent = sent.clone();
@@ -1177,6 +1640,8 @@ mod tests {
 				&ui,
 				&["You take the proof live, in the Verily app on your phone."],
 			);
+			// The app takes over from here.
+			assert!(!ui.tree().contains(OPEN));
 			for label in [
 				"Accept and start",
 				"Share my location",
@@ -1189,6 +1654,17 @@ mod tests {
 			assert_eq!(*answers.lock().unwrap(), 0);
 			ui.tap(&button(refuse)).unwrap();
 			assert_eq!(*answers.lock().unwrap(), 1);
+		}
+		drop(phone);
+		let _computer = handoff::on(Device::Browser);
+		for (state, goes_on) in [
+			(VerificationRequestState::Open, true),
+			(VerificationRequestState::Accepted, true),
+			(VerificationRequestState::Checking, false),
+		] {
+			let item = view(state);
+			let ui = tester(move || choices(&item, |_| {}, |_| {}));
+			assert_eq!(ui.tree().contains(OPEN), goes_on, "{state:?}");
 		}
 	}
 }

@@ -244,8 +244,10 @@ pub(crate) mod tests {
 				.child(what())
 		});
 		// Whatever `what` has to wait for.
-		crate::test_runtime::advance(Duration::from_secs(60));
-		ui.pump();
+		for _ in 0..60 {
+			crate::test_runtime::advance(Duration::from_secs(1));
+			ui.pump();
+		}
 		let mut led = Led::default();
 		assert!(led.stays(&ui));
 		ui.tap(&button("Answer it")).unwrap();

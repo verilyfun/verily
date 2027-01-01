@@ -527,9 +527,7 @@ pub(super) mod tests {
 
 	/// Sends what a page sends, unless [`server_answers`] it. Calls can't
 	/// leave a unit test, so every other one fails.
-	pub(in crate::editor) fn call<M>(
-		op: M,
-	) -> impl Future<Output = Result<M::Output, FnError>> + Send
+	pub(crate) fn call<M>(op: M) -> impl Future<Output = Result<M::Output, FnError>> + Send
 	where
 		M: Operation + Clone,
 	{
@@ -559,7 +557,7 @@ pub(super) mod tests {
 	}
 
 	/// The server takes a second for this one, until [`advance`] lets it pass.
-	pub(in crate::editor) fn server_answers_late<M: Operation>(answer: Result<M::Output, FnError>) {
+	pub(crate) fn server_answers_late<M: Operation>(answer: Result<M::Output, FnError>) {
 		answers_with::<M>(Box::pin(async {
 			try_sleep(Duration::from_secs(1)).await.unwrap();
 			answer
