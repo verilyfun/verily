@@ -434,7 +434,11 @@ fn review_card(
 						false,
 						decided.write(note, move || resolve.is_pending()),
 					))
-					.child(chrome::Muted(l10n.appeals_note_hint())),
+					.child(chrome::Muted(if proof.waits_for_a_look() {
+						l10n.appeals_note_hint_look()
+					} else {
+						l10n.appeals_note_hint()
+					})),
 			)
 			.with((!item.accept_blocked).then(|| match &item.reward_label {
 				Some(reward) => chrome::Body(l10n.appeals_accept_reward(reward)),
@@ -837,6 +841,10 @@ mod tests {
 	#[test]
 	fn an_appeal_says_that_it_needs_an_answer_before_it_can_be_decided() {
 		const HINT: &str = "You can decide once you've said why, in a sentence. They'll read it.";
+		// The proof of this one isn't read yet, so it may have no recording.
+		let mut page = visit(vec![appeal("river")]);
+		page.ui.pump();
+		assert_eq!(page.shows(HINT), 1);
 		let mut page = visit(vec![appeal("bridge")]);
 		page.ui.pump();
 		assert_eq!(page.shows(HINT), 1);
