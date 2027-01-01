@@ -210,6 +210,8 @@ pub(crate) const APP_GUIDE: &str = "https://github.com/verilyfun/verily/blob/mai
 /// The reference for App developers: every call, limit and error code.
 pub(crate) const APP_REFERENCE: &str =
 	"https://github.com/verilyfun/verily/blob/main/docs/platform.md";
+/// The part of [`APP_REFERENCE`] about asking somebody for a proof.
+pub(crate) const PROOF_REFERENCE: &str = "https://github.com/verilyfun/verily/blob/main/docs/platform.md#2-verify-with-verily-deep-links";
 
 /// An underlined link that leaves Verily. A browser opens it in a new tab, so
 /// the screen stays as it was.
@@ -882,6 +884,7 @@ pub(crate) mod tests {
 			(CREATOR_GUIDE, None),
 			(APP_GUIDE, Some("Do it through the API")),
 			(APP_REFERENCE, None),
+			(PROOF_REFERENCE, Some("2. Verify with Verily (deep links)")),
 		] {
 			let path = address
 				.strip_prefix("https://github.com/verilyfun/verily/blob/main/")

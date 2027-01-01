@@ -71,7 +71,7 @@ use crate::ops::RotateAppKey;
 use crate::ops::RotateAppWebhookSecret;
 use crate::ops::SendWebhookTest;
 use crate::ops::UpdateApp;
-use crate::partner_return::safe_destination;
+use crate::partner_return::{returnable, safe_destination};
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
@@ -374,6 +374,7 @@ where
 		// Every App that confirms people sends these, and only some have a webhook.
 		// A test already says its result beside its button.
 		.child(confirmations(app.id.clone()))
+		.children(app.active.then(|| proof_example(app)).flatten())
 		.child(deliveries(app))
 }
 
@@ -1209,6 +1210,65 @@ fn confirmations(app_id: String) -> Element {
 		seed: 787,
 	}
 	.show(rows, |row| row.id.clone(), ConfirmationCard)
+}
+
+/// How the App's server asks somebody for a proof, as a request that runs as it
+/// is. It names the first return address that it may.
+fn proof_example(app: &VerilyAppRow) -> Option<Element> {
+	let l10n = use_l10n();
+	let origin = page_origin()?;
+	let open = remember("app_detail.proof_example", || false);
+	let body = section(l10n.apps_ask_heading(), 797).child(chrome::Muted(l10n.apps_ask_body()));
+	let reference = chrome::OutsideLink(l10n.apps_ask_reference(), chrome::PROOF_REFERENCE);
+	let Some(uri) = app.redirect_uris.iter().find(|uri| returnable(uri)) else {
+		return Some(
+			body.child(chrome::Body(l10n.apps_ask_address()))
+				.child(reference),
+		);
+	};
+	if !open.get() {
+		let show = chrome::Quiet(l10n.apps_ask_show(), move || open.set(true), false, 799);
+		return Some(body.child(show).child(reference));
+	}
+	Some(
+		body.child(chrome::Body(l10n.apps_ask_values()))
+			.child(copyable_code(
+				proof_request(&origin, uri),
+				l10n.apps_ask_heading(),
+				l10n.apps_ask_copy(),
+				801,
+			))
+			.child(chrome::Body(l10n.apps_ask_answer()))
+			.child(chrome::Body(l10n.apps_ask_return()))
+			.child(reference),
+	)
+}
+
+/// The documented verification request, for `bash` and `zsh`. The address may
+/// have quotation marks: first JSON's are escaped, then the shell's. Phones open
+/// none with a backslash or a control character. Each run makes a new `state`.
+fn proof_request(origin: &str, uri: &str) -> String {
+	let uri = uri.replace('"', r#"\""#).replace('\'', r"'\''");
+	format!(
+		r#"VERILY_APP_KEY='your-app-key'
+VERILY_INSTRUCTIONS='Show a pen and a piece of paper.'
+VERILY_RETURN='{uri}'
+curl --include '{origin}/api/v1/verification-requests' \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --header 'Content-Type: application/json' \
+  --data @- <<EOF
+{{
+  "kind": "photo",
+  "instructions": "$VERILY_INSTRUCTIONS",
+  "check": "content",
+  "shareEvidence": false,
+  "redirectUri": "$VERILY_RETURN",
+  "expiresInSeconds": 900,
+  "state": "$(openssl rand -hex 16)"
+}}
+EOF"#
+	)
 }
 
 fn deliveries(app: &VerilyAppRow) -> Element {
@@ -4516,8 +4576,16 @@ mod tests {
 			assert!(order.iter().map(at).is_sorted(), "{lines:?}");
 			// A revoked App can't send anything.
 			assert_eq!(page.shows(EXAMPLE), usize::from(active));
+			assert_eq!(page.shows(PROOF), usize::from(active));
 			if active {
-				let order = ["Return addresses", ACTIONS, EXAMPLE, "Confirmations"];
+				let order = [
+					"Return addresses",
+					ACTIONS,
+					EXAMPLE,
+					"Confirmations",
+					PROOF,
+					"Webhook calls",
+				];
 				assert!(order.iter().map(at).is_sorted(), "{lines:?}");
 			}
 		}
@@ -4902,6 +4970,154 @@ EOF"#
 		assert_eq!(links(&page_returning(&[RETURN], true)), [1; 3]);
 		assert_eq!(links(&page_returning(&[RETURN], false)), [0; 3]);
 		assert_eq!(links(&page_returning(&[], true)), [0; 3]);
+	}
+
+	const PROOF: &str = "Ask for a proof";
+	const SHOW_PROOF: &str = "Show a request";
+	const COPY_PROOF: &str = "Copy request";
+	const NO_PROOF: &str = "To bring people back, you need a return address like https://example.com/verily or com.example.app://verily. Add one above first.";
+
+	/// How often the page has the example request for a proof, the button that
+	/// shows it, the one that copies it, and what it says instead of them.
+	fn proofs(page: &Visit) -> [usize; 4] {
+		let [show, copy] = [SHOW_PROOF, COPY_PROOF].map(|name| page.state(name).len());
+		[page.shows(PROOF), show, copy, page.shows(NO_PROOF)]
+	}
+
+	#[test]
+	fn the_request_for_a_proof_is_the_documented_one_and_holds_no_key() {
+		serve_from("https://verily.example");
+		let mut page = page_returning(&["https://hiker.example/verily?from=a%2Fb&next=c+d"], true);
+		assert_eq!(proofs(&page), [1, 1, 0, 0]);
+		page.press(SHOW_PROOF, 0);
+		assert_eq!(proofs(&page), [1, 0, 1, 0]);
+		let request = copy(&mut page, COPY_PROOF);
+		// What is shown is what is copied.
+		assert_eq!(credential_count(&page.ui, PROOF, &request), 1);
+		assert_eq!(
+			request,
+			r#"VERILY_APP_KEY='your-app-key'
+VERILY_INSTRUCTIONS='Show a pen and a piece of paper.'
+VERILY_RETURN='https://hiker.example/verily?from=a%2Fb&next=c+d'
+curl --include 'https://verily.example/api/v1/verification-requests' \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --header 'Content-Type: application/json' \
+  --data @- <<EOF
+{
+  "kind": "photo",
+  "instructions": "$VERILY_INSTRUCTIONS",
+  "check": "content",
+  "shareEvidence": false,
+  "redirectUri": "$VERILY_RETURN",
+  "expiresInSeconds": 900,
+  "state": "$(openssl rand -hex 16)"
+}
+EOF"#
+		);
+		// This App's keys start like this.
+		assert!(app(true).key_prefix.starts_with("vly_"));
+		assert!(!request.contains("vly_"));
+	}
+
+	/// The line of the copied request that holds the return address.
+	fn proof_returns(page: &mut Visit) -> String {
+		let request = copy(page, COPY_PROOF);
+		let line = request
+			.lines()
+			.find(|line| line.starts_with("VERILY_RETURN="));
+		line.unwrap().to_owned()
+	}
+
+	#[test]
+	fn a_request_for_a_proof_names_the_first_address_it_may() {
+		const PAGE: &str = "https://hiker.example/verily";
+		const SCHEME: &str = "com.example.hiker://verily";
+		// Phones don't open the first, and Verily adds the others' names itself.
+		const UNUSABLE: [&str; 3] = [
+			"demo://return",
+			"https://hiker.example/verily?request_id=1",
+			"https://hiker.example/verily?Status=new",
+		];
+		serve_from("https://verily.example");
+		let [demo, id, status] = UNUSABLE;
+		for (uris, named) in [
+			(&[PAGE, SCHEME][..], PAGE),
+			(&[SCHEME, PAGE], SCHEME),
+			(&[demo, id, status, SCHEME, PAGE], SCHEME),
+		] {
+			let mut page = page_returning(uris, true);
+			page.press(SHOW_PROOF, 0);
+			let line = format!("VERILY_RETURN='{named}'");
+			assert_eq!(proof_returns(&mut page), line, "{uris:?}");
+		}
+		for uris in [&[][..], &[demo], &[id], &[status], &UNUSABLE] {
+			let page = page_returning(uris, true);
+			assert_eq!(proofs(&page), [1, 0, 0, 1], "{uris:?}");
+		}
+	}
+
+	#[test]
+	fn an_address_is_escaped_for_json_and_the_shell() {
+		const NASTY: &str = r#"https://hiker.example/o'hara?a="$HOME"&b=`id`&c=$(id)&d=!!'"#;
+		serve_from("https://verily.example");
+		let mut page = page_returning(&[NASTY], true);
+		page.press(SHOW_PROOF, 0);
+		// JSON's quotation marks are escaped first, then the shell's.
+		assert_eq!(
+			proof_returns(&mut page),
+			r#"VERILY_RETURN='https://hiker.example/o'\''hara?a=\"$HOME\"&b=`id`&c=$(id)&d=!!'\'''"#
+		);
+	}
+
+	#[test]
+	fn there_is_no_request_for_a_proof_without_a_working_app_and_a_server() {
+		const RETURN: &str = "https://hiker.example/verily";
+		for uris in [&[RETURN][..], &[]] {
+			assert_eq!(proofs(&page_returning(uris, true)), [0; 4], "{uris:?}");
+		}
+		serve_from("https://verily.example");
+		for uris in [&[RETURN][..], &[]] {
+			assert_eq!(proofs(&page_returning(uris, false)), [0; 4], "{uris:?}");
+		}
+	}
+
+	#[test]
+	fn an_open_request_for_a_proof_follows_the_return_addresses() {
+		const OLD: &str = "https://hiker.example/old";
+		const NEW: &str = "com.example.hiker://new";
+		serve_from("https://verily.example");
+		let mut page = page_returning(&[OLD, NEW], true);
+		page.press(SHOW_PROOF, 0);
+		let list = |page: &mut Visit, uris: &[&str]| {
+			LISTED.set(vec![VerilyAppRow {
+				redirect_uris: uris.iter().copied().map(Into::into).collect(),
+				..app(true)
+			}]);
+			list_apps(&page.client);
+			page.ui.pump();
+		};
+		assert_eq!(proof_returns(&mut page), format!("VERILY_RETURN='{OLD}'"));
+		list(&mut page, &[NEW]);
+		assert_eq!(proof_returns(&mut page), format!("VERILY_RETURN='{NEW}'"));
+		list(&mut page, &[]);
+		assert_eq!(proofs(&page), [1, 0, 0, 1]);
+		list(&mut page, &[OLD]);
+		assert_eq!(proofs(&page), [1, 0, 1, 0]);
+		assert_eq!(proof_returns(&mut page), format!("VERILY_RETURN='{OLD}'"));
+	}
+
+	#[test]
+	fn the_request_for_a_proof_leads_to_its_reference_in_every_state() {
+		const WORDS: &str = "Every step, from the request to the receipt";
+		serve_from("https://verily.example");
+		let page = page_returning(&[], true);
+		assert_link(&page.ui, WORDS, chrome::PROOF_REFERENCE);
+		let mut page = page_returning(&["https://hiker.example/verily"], true);
+		assert_link(&page.ui, WORDS, chrome::PROOF_REFERENCE);
+		page.press(SHOW_PROOF, 0);
+		assert_eq!(proofs(&page), [1, 0, 1, 0]);
+		assert_link(&page.ui, WORDS, chrome::PROOF_REFERENCE);
 	}
 
 	#[test]

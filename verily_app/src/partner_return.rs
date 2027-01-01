@@ -100,13 +100,8 @@ fn verification_destination(url: &str, request_id: &str, declined: bool) -> bool
 	};
 	if request_id.is_empty()
 		|| base.ends_with('&') != registered.contains('?')
-		|| !safe_destination(registered)
-		|| RouteUrl::parse(registered).query().iter().any(|(key, _)| {
-			matches!(
-				key.trim().to_ascii_lowercase().as_str(),
-				"status" | "request_id"
-			)
-		}) {
+		|| !returnable(registered)
+	{
 		return false;
 	}
 	let outcome = match fields.split_once('&') {
@@ -174,6 +169,18 @@ pub(crate) fn safe_destination(base: &str) -> bool {
 					key.as_str(),
 					"code" | "state" | "error" | "error_uri" | "error_description"
 				)
+		})
+}
+
+/// Whether a verification request may name this registered address: the
+/// server's rule of the same name. What Verily adds to it can't be there yet.
+pub(crate) fn returnable(uri: &str) -> bool {
+	safe_destination(uri)
+		&& !RouteUrl::parse(uri).query().iter().any(|(key, _)| {
+			matches!(
+				key.trim().to_ascii_lowercase().as_str(),
+				"status" | "request_id"
+			)
 		})
 }
 
@@ -292,6 +299,39 @@ mod tests {
 			"",
 			false,
 		));
+	}
+
+	/// The cases of the server's test for its own rule, and some that it refuses
+	/// to register.
+	#[test]
+	fn a_request_may_name_the_addresses_that_the_server_returns_to() {
+		for uri in [
+			"https://example.test/done?order=7",
+			"com.example.app://verified",
+			"com.example.app:/return",
+		] {
+			assert!(returnable(uri), "{uri}");
+		}
+		for uri in [
+			"https://verily.fun/done",
+			"https://localhost/done",
+			"https://10.0.0.1/done",
+			"https://example.test:8443/done",
+			"https://example.test./done",
+			"https://exämple.test/done",
+			"https://example.test/done?status=verified",
+			"https://example.test/done?x=1&Request_ID=7",
+			"https://example.test/done?+%73tatus+=1",
+			"https://example.test/done?code=1",
+			"https://example.test/done?state=2",
+			"com.example.app://verified?status=declined",
+			"hiker://verified",
+			"com.apple.hiker://verified",
+			"com.example.app://verified:8080",
+			"com.example.app:verified",
+		] {
+			assert!(!returnable(uri), "{uri}");
+		}
 	}
 
 	#[test]

@@ -1283,6 +1283,42 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{count, plural, =0{No active keys} =1{1 active key} other{{count} active keys}}`
 	fn apps_active_keys(&self, count: i64) -> String;
+	/// Shown in place of the example request while the App has no return address that it may name: none at all, or only ones that phones don't open or that have a field Verily adds itself. Return addresses are further up on the same page.
+	///
+	/// `To bring people back, you need a return address like https://example.com/verily or com.example.app://verily. Add one above first.`
+	fn apps_ask_address(&self) -> &'static str;
+	/// Says what Verily answers to the example request for a proof when it worked, and how to try it. url is a name in that answer, so keep it as it is.
+	///
+	/// `If it worked, Verily answers HTTP 201. Open its “url” on a phone to see what people see. You can answer it yourself.`
+	fn apps_ask_answer(&self) -> &'static str;
+	/// Explains what an App can ask for, besides confirming people itself.
+	///
+	/// `Your server asks somebody to prove one thing. They answer in Verily, and your App gets a signed receipt.`
+	fn apps_ask_body(&self) -> &'static str;
+	/// Button that copies the example request for a proof. The same page has the button appsGuideCopy, so keep the two different.
+	///
+	/// `Copy request`
+	fn apps_ask_copy(&self) -> &'static str;
+	/// Heading of the example request that asks somebody for a proof.
+	///
+	/// `Ask for a proof`
+	fn apps_ask_heading(&self) -> &'static str;
+	/// Link outside Verily to the part of the reference about asking somebody for a proof.
+	///
+	/// `Every step, from the request to the receipt`
+	fn apps_ask_reference(&self) -> &'static str;
+	/// Under appsAskAnswer: what follows once somebody has given the proof.
+	///
+	/// `After the proof, people come back to your address with a code, and your server trades it for the receipt.`
+	fn apps_ask_return(&self) -> &'static str;
+	/// Button that shows the example request for a proof. The same page has the button appsGuideShow, so keep the two different.
+	///
+	/// `Show a request`
+	fn apps_ask_show(&self) -> &'static str;
+	/// Above the example request for a proof: what to change in it before it runs.
+	///
+	/// `Fill in your App's key at the top. You can change the instructions too.`
+	fn apps_ask_values(&self) -> &'static str;
 	/// Button that returns to the Apps list.
 	///
 	/// `Back to your Apps`
@@ -1527,9 +1563,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `App ID`
 	fn apps_id_label(&self) -> &'static str;
-	/// Explains what a Verily App is and how participants see it.
+	/// Explains the two things a Verily App can do, and how participants see the first.
 	///
-	/// `Participants see that your app confirmed the action. Verily doesn't check the action itself.`
+	/// `Participants see that your app confirmed the action. Verily doesn't check the action itself. Your app can also ask anyone for a live proof that Verily checks, and gets a signed receipt.`
 	fn apps_intro_body(&self) -> &'static str;
 	/// Heading that introduces Verily Apps.
 	///
@@ -8199,6 +8235,33 @@ impl Messages for En {
 			format!("{count} active keys")
 		}
 	}
+	fn apps_ask_address(&self) -> &'static str {
+		"To bring people back, you need a return address like https://example.com/verily or com.example.app://verily. Add one above first."
+	}
+	fn apps_ask_answer(&self) -> &'static str {
+		"If it worked, Verily answers HTTP 201. Open its “url” on a phone to see what people see. You can answer it yourself."
+	}
+	fn apps_ask_body(&self) -> &'static str {
+		"Your server asks somebody to prove one thing. They answer in Verily, and your App gets a signed receipt."
+	}
+	fn apps_ask_copy(&self) -> &'static str {
+		"Copy request"
+	}
+	fn apps_ask_heading(&self) -> &'static str {
+		"Ask for a proof"
+	}
+	fn apps_ask_reference(&self) -> &'static str {
+		"Every step, from the request to the receipt"
+	}
+	fn apps_ask_return(&self) -> &'static str {
+		"After the proof, people come back to your address with a code, and your server trades it for the receipt."
+	}
+	fn apps_ask_show(&self) -> &'static str {
+		"Show a request"
+	}
+	fn apps_ask_values(&self) -> &'static str {
+		"Fill in your App's key at the top. You can change the instructions too."
+	}
 	fn apps_back_to_apps(&self) -> &'static str {
 		"Back to your Apps"
 	}
@@ -8385,7 +8448,7 @@ impl Messages for En {
 		"App ID"
 	}
 	fn apps_intro_body(&self) -> &'static str {
-		"Participants see that your app confirmed the action. Verily doesn't check the action itself."
+		"Participants see that your app confirmed the action. Verily doesn't check the action itself. Your app can also ask anyone for a live proof that Verily checks, and gets a signed receipt."
 	}
 	fn apps_intro_title(&self) -> &'static str {
 		"What's a Verily App?"

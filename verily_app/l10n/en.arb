@@ -1833,9 +1833,9 @@
   "@appsIntroTitle": {
     "description": "Heading that introduces Verily Apps."
   },
-  "appsIntroBody": "Participants see that your app confirmed the action. Verily doesn't check the action itself.",
+  "appsIntroBody": "Participants see that your app confirmed the action. Verily doesn't check the action itself. Your app can also ask anyone for a live proof that Verily checks, and gets a signed receipt.",
   "@appsIntroBody": {
-    "description": "Explains what a Verily App is and how participants see it."
+    "description": "Explains the two things a Verily App can do, and how participants see the first."
   },
   "appsGuideSteps": "How to set up an App, step by step",
   "@appsGuideSteps": {
@@ -2174,6 +2174,42 @@
   "appsGuideAnswer": "If it worked, Verily answers HTTP 202 with “accepted”. You'll find it under “Confirmations” too.",
   "@appsGuideAnswer": {
     "description": "Says what Verily answers to the example request when it worked."
+  },
+  "appsAskHeading": "Ask for a proof",
+  "@appsAskHeading": {
+    "description": "Heading of the example request that asks somebody for a proof."
+  },
+  "appsAskBody": "Your server asks somebody to prove one thing. They answer in Verily, and your App gets a signed receipt.",
+  "@appsAskBody": {
+    "description": "Explains what an App can ask for, besides confirming people itself."
+  },
+  "appsAskAddress": "To bring people back, you need a return address like https://example.com/verily or com.example.app://verily. Add one above first.",
+  "@appsAskAddress": {
+    "description": "Shown in place of the example request while the App has no return address that it may name: none at all, or only ones that phones don't open or that have a field Verily adds itself. Return addresses are further up on the same page."
+  },
+  "appsAskShow": "Show a request",
+  "@appsAskShow": {
+    "description": "Button that shows the example request for a proof. The same page has the button appsGuideShow, so keep the two different."
+  },
+  "appsAskValues": "Fill in your App's key at the top. You can change the instructions too.",
+  "@appsAskValues": {
+    "description": "Above the example request for a proof: what to change in it before it runs."
+  },
+  "appsAskCopy": "Copy request",
+  "@appsAskCopy": {
+    "description": "Button that copies the example request for a proof. The same page has the button appsGuideCopy, so keep the two different."
+  },
+  "appsAskAnswer": "If it worked, Verily answers HTTP 201. Open its “url” on a phone to see what people see. You can answer it yourself.",
+  "@appsAskAnswer": {
+    "description": "Says what Verily answers to the example request for a proof when it worked, and how to try it. url is a name in that answer, so keep it as it is."
+  },
+  "appsAskReturn": "After the proof, people come back to your address with a code, and your server trades it for the receipt.",
+  "@appsAskReturn": {
+    "description": "Under appsAskAnswer: what follows once somebody has given the proof."
+  },
+  "appsAskReference": "Every step, from the request to the receipt",
+  "@appsAskReference": {
+    "description": "Link outside Verily to the part of the reference about asking somebody for a proof."
   },
   "appsConfirmationsHeading": "Confirmations",
   "@appsConfirmationsHeading": {
