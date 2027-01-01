@@ -123,9 +123,11 @@ async fn an_app_only_gets_return_addresses_that_phones_open() {
 		"https://localhost/verily",
 		"https://hiker.example:8443/verily",
 		"https://hiker.example//verily",
+		"https://hiker.example/verily%2F..",
 		"https://hiker.example/verily?note=\"hi\"",
 		"https://hiker.example/verily?ids[]=1",
 		"com.example.hiker://verily/{id}",
+		"com.example.hiker://v1.2",
 		// Phones open it, but it has a `code` before Verily adds one.
 		"https://hiker.example/verily?code=1",
 	] {

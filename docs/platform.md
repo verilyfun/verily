@@ -546,8 +546,11 @@ somebody else answered.
   When one field is wrong, the answer also has a `field` that names it.
 - The redirect must be one that iPhone and Android will open: an `https` page on
   a public host, or an App's own reverse-domain scheme with at least three
-  parts, such as `com.example.app://done`. Its path can't contain `//`, and
-  quotation marks, brackets, `<`, `>`, `^`, `|` and backticks have to be encoded.
+  parts, such as `com.example.app://done`. It can't have a port of its own, or
+  `//`, `.` or `..` in its path. Quotation marks, brackets, `<`, `>`, `^`, `|` and
+  backticks have to be encoded, and a parameter's name can't have brackets at
+  all. After an App's own scheme, the last part of a name with dots can't begin
+  with a digit, as in `com.example.app://v1.2`.
   Verily doesn't register any other address. One that was registered before this
   rule is refused here with `redirect_uri_not_registered`, because the person
   couldn't get back to the App.

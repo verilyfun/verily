@@ -30,16 +30,17 @@ pub fn phones_open(address: &str) -> bool {
 		return false;
 	};
 	let path = target.split('?').next().unwrap_or_default();
+	// iPhone looks for dots in the decoded path.
+	let decoded = path
+		.to_ascii_lowercase()
+		.replace("%2e", ".")
+		.replace("%2f", "/");
 	// Android compares an address with its normalized form, which has no empty
 	// parts.
 	if path.is_empty()
 		|| path.get(1..).is_some_and(|rest| rest.contains("//"))
-		|| path.split('/').any(|part| {
-			matches!(
-				part.to_ascii_lowercase().replace("%2e", ".").as_str(),
-				"." | ".."
-			)
-		}) {
+		|| decoded.split('/').any(|part| matches!(part, "." | ".."))
+	{
 		return false;
 	}
 	let authority = path
@@ -55,7 +56,16 @@ pub fn phones_open(address: &str) -> bool {
 		&& scheme.split('.').count() >= 3
 		&& scheme.split('.').all(label)
 		&& !RESERVED.iter().any(|&prefix| scheme.starts_with(prefix))
-		&& authority.is_none_or(|host| host.split('.').all(label))
+		&& authority.is_none_or(app_host)
+}
+
+/// Android takes a host with several parts for a domain name, whose last part
+/// can't begin with a digit.
+fn app_host(host: &str) -> bool {
+	host.split('.').all(label)
+		&& host
+			.rsplit_once('.')
+			.is_none_or(|(_, last)| !last.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Whether both phones take this character as it is. They refuse an address with
@@ -118,6 +128,9 @@ mod tests {
 			"com.example.app://callback",
 			"com.example.app:/callback?x=1",
 			"com.example.my-app://return.here/now",
+			"com.example.app://1",
+			"com.example.app://1.v2/now",
+			"com.example.app:/a%2F%2fb/c%2F.d",
 			"https://partner.example/cb?next=https://a.example//x",
 		] {
 			assert!(phones_open(address), "{address}");
@@ -129,6 +142,8 @@ mod tests {
 			"com.example.app://callback:8080",
 			"com.example.app://Callback",
 			"com.example.app://@callback",
+			"com.example.app://v1.2",
+			"com.example.app://return.2here/now",
 			"com.example.app:///callback",
 			"com.example.app://callback//done",
 			"Com.example.app://callback",
@@ -146,6 +161,9 @@ mod tests {
 			"https://a.example/%0d",
 			"https://a.example/%5c",
 			"https://a.example/%2e./cb",
+			"https://a.example/cb%2F..",
+			"https://a.example/%2e%2fcb",
+			"com.example.app://a/%2e%2e%2fb",
 			"https://a.example//cb",
 			"https://a.example/cb//",
 			"https://a.example/cb#x",

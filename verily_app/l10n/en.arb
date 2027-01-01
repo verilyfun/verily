@@ -2187,7 +2187,7 @@
   "@appsAskShow": {
     "description": "Button that shows the example request for a proof. The same page has the button appsGuideShow, so keep the two different."
   },
-  "appsAskValues": "Fill in your App's key at the top. You can change the instructions too. Put a \\ before any \", $ or ` in them.",
+  "appsAskValues": "Fill in your App's key at the top. You can change the instructions too. Put a \\ before any \", $ or ` in them, and leave out any \\ of your own.",
   "@appsAskValues": {
     "description": "Above the example request for a proof: what to change in it before it runs."
   },

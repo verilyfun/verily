@@ -1317,7 +1317,7 @@ pub trait Messages: Send + Sync {
 	fn apps_ask_show(&self) -> &'static str;
 	/// Above the example request for a proof: what to change in it before it runs.
 	///
-	/// ``Fill in your App's key at the top. You can change the instructions too. Put a \ before any ", $ or ` in them.``
+	/// ``Fill in your App's key at the top. You can change the instructions too. Put a \ before any ", $ or ` in them, and leave out any \ of your own.``
 	fn apps_ask_values(&self) -> &'static str;
 	/// Button that returns to the Apps list.
 	///
@@ -8260,7 +8260,7 @@ impl Messages for En {
 		"Show a request"
 	}
 	fn apps_ask_values(&self) -> &'static str {
-		"Fill in your App's key at the top. You can change the instructions too. Put a \\ before any \", $ or ` in them."
+		"Fill in your App's key at the top. You can change the instructions too. Put a \\ before any \", $ or ` in them, and leave out any \\ of your own."
 	}
 	fn apps_back_to_apps(&self) -> &'static str {
 		"Back to your Apps"
