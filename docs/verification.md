@@ -832,6 +832,22 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     twice here too. An email that is a day late is queued no more.
   - Whoever gets them turns them off and on under **Your attempts** in **Me**
     (`set_result_emails`).
+- **A reward that waits for a wallet** is emailed to whoever earned it, before it
+  can't be paid any more (`verily_backend/src/jobs/wallet_mail.rs`).
+  - A reminder is due when a payout is `awaitingWallet`, was earned 24 hours ago
+    or more, and ends within 4 days. It ends at its own date or at the refund date
+    of its reward, whichever is earlier. So when a creator ends a reward early, the
+    reminder comes sooner too.
+  - There are 2 days or more between two reminders, so a reward brings one or two.
+    Each is about every reward of theirs that waits, and says when the first of
+    them ends. It names no action and no amount.
+  - Every 5 minutes a job is queued for each person whose reminder is due. It looks
+    again before it sends, because they may have linked a wallet meanwhile. The
+    time is stored on their account once an email went out. Somebody who can't be
+    emailed gets one job a day until the reward ends.
+  - One that was earned less than a day before it ends gets none. Neither does one
+    that a reviewer holds.
+  - The setting for later results turns these off and on too.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of

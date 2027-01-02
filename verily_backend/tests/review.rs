@@ -72,6 +72,8 @@ use verily_app::ops::SubmitLiveProof;
 use verily_backend::jobs::appeal_mail::tell_creator;
 use verily_backend::jobs::result_mail::tell_participant;
 use verily_backend::jobs::run_payout_recovery_sweep;
+use verily_backend::jobs::wallet_mail::queue_wallet_reminders;
+use verily_backend::jobs::wallet_mail::tell_winner;
 use verily_backend::schema::Account;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::Appeal;
@@ -4185,42 +4187,51 @@ async fn a_result_waits_for_the_email_that_is_due_or_for_the_end_of_the_day() {
 	}
 }
 
+/// Why somebody can't get an email about results or rewards.
+const UNREACHABLE: [&str; 6] = [
+	"no mailer",
+	"no origin",
+	"turned off",
+	"closed",
+	"disabled",
+	"no address",
+];
+
+/// A server that sends its emails with `post`, and somebody who gets none of them.
+async fn unreachable(why: &str, post: &Post) -> (World, Person) {
+	let world = mailing(
+		world().await,
+		(why != "no mailer").then_some(post),
+		ORIGIN.filter(|_| why != "no origin"),
+	);
+	let ada = world.person("ada@example.com").await;
+	let sys = world.db.system("keep an email from being sent");
+	match why {
+		"turned off" => {
+			let off = SetResultEmails { on: false };
+			world.call(&ada.identity, off).await.unwrap();
+		}
+		"closed" => {
+			let closure = NewAccountClosureRow {
+				account_id: ada.account(),
+			};
+			closure.insert(&sys).await.unwrap();
+		}
+		"disabled" => {
+			let info = leptoskit_auth::RequestInfo::default();
+			world.auth.disable(ada.account(), &info).await.unwrap();
+		}
+		"no address" => on_address_of(&world, &ada, "DELETE FROM auth_emails").await,
+		_ => {}
+	}
+	(world, ada)
+}
+
 #[tokio::test]
 async fn nobody_is_emailed_about_a_result_without_a_way_to_and_the_next_one_is_not_late() {
-	for why in [
-		"no mailer",
-		"no origin",
-		"turned off",
-		"closed",
-		"disabled",
-		"no address",
-	] {
+	for why in UNREACHABLE {
 		let post = Post::default();
-		let world = mailing(
-			world().await,
-			(why != "no mailer").then_some(&post),
-			ORIGIN.filter(|_| why != "no origin"),
-		);
-		let ada = world.person("ada@example.com").await;
-		let sys = world.db.system("keep an email from being sent");
-		match why {
-			"turned off" => {
-				let off = SetResultEmails { on: false };
-				world.call(&ada.identity, off).await.unwrap();
-			}
-			"closed" => {
-				let closure = NewAccountClosureRow {
-					account_id: ada.account(),
-				};
-				closure.insert(&sys).await.unwrap();
-			}
-			"disabled" => {
-				let info = leptoskit_auth::RequestInfo::default();
-				world.auth.disable(ada.account(), &info).await.unwrap();
-			}
-			"no address" => on_address_of(&world, &ada, "DELETE FROM auth_emails").await,
-			_ => {}
-		}
+		let (world, ada) = unreachable(why, &post).await;
 		let now = leptoskit_db::now();
 		let last = Some(now - chrono::Duration::days(3));
 		set_result_mail(&world, &ada, Some(now), last).await;
@@ -4486,4 +4497,469 @@ async fn the_emails_about_results_have_a_setting_of_their_own() {
 	let off = SetResultEmails { on: false };
 	assert_forbidden(world.call(&ada.identity, off).await, "accountClosed");
 	assert!(profile(&world, &ada).await.emails_about_results);
+}
+
+/// What the job that reminds `who` to link a wallet does at `now`.
+async fn remind(world: &World, who: &Person, now: Timestamp) -> leptoskit_rpc::Result<()> {
+	tell_winner(&world.db, &world.backend.0, who.account(), now).await
+}
+
+/// When `who` was last reminded.
+async fn reminded(world: &World, who: &Person) -> Option<Timestamp> {
+	profile(world, who).await.wallet_reminded_at
+}
+
+/// As if `who` was last reminded then.
+async fn set_reminded(world: &World, who: &Person, at: Option<Timestamp>) {
+	Account::update()
+		.filter(|row| row.id.eq(who.account()))
+		.set(|row| row.wallet_reminded_at, at)
+		.run(&world.db.system("move a reminder in a test"))
+		.await
+		.unwrap();
+}
+
+/// A reward that `who` earned at `earned`, in the pool of the seeded action titled
+/// with `needle`. Its payout and the pool can be paid until `ends`.
+async fn earn(
+	world: &World,
+	who: &Person,
+	needle: &str,
+	earned: Timestamp,
+	ends: Timestamp,
+) -> (RewardPayoutRow, RewardPoolRow) {
+	let sys = world.db.system("earn a reward in a test");
+	let action = ActionRow::query()
+		.filter(|row| row.title.contains(needle))
+		.one(&sys)
+		.await
+		.unwrap();
+	let mut pool = RewardPoolRow::query()
+		.filter(|row| row.action_id.eq(action.id))
+		.one(&sys)
+		.await
+		.unwrap();
+	let won = Uuid::new_v4();
+	reserve_payout(
+		&sys,
+		&world.rewards,
+		pool.chain_pool_id,
+		won,
+		who.account().uuid(),
+		chrono::Utc::now(),
+	)
+	.await
+	.unwrap();
+	let mut payout = RewardPayoutRow::query()
+		.filter(|row| row.attempt_id.eq(won))
+		.one(&sys)
+		.await
+		.unwrap();
+	payout.created_at = earned;
+	payout.payable_until = ends;
+	payout.save(&sys).await.unwrap();
+	pool = RewardPoolRow::get(&sys, pool.id).await.unwrap();
+	pool.refund_after = ends;
+	pool.save(&sys).await.unwrap();
+	(payout, pool)
+}
+
+fn at(time: &str) -> Timestamp {
+	time.parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_reward_that_waits_for_a_wallet_brings_two_reminders_that_say_nothing_about_it() {
+	use chrono::Duration;
+	let post = Post::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let (now, ends) = (at("2027-02-04T12:00:00Z"), at("2027-02-07T23:59:59.999Z"));
+	let earned = now - Duration::days(9);
+	let (payout, _) = earn(&world, &ada, "book market", earned, ends).await;
+	assert_eq!(payout.status, "awaitingWallet");
+	let (two_days, moment) = (Duration::days(2), Duration::milliseconds(1));
+	for (later, sent, last) in [
+		(Duration::zero(), 1, now),
+		(moment, 1, now),
+		(two_days - moment, 1, now),
+		(two_days, 2, now + two_days),
+		(Duration::days(3), 2, now + two_days),
+	] {
+		remind(&world, &ada, now + later).await.unwrap();
+		assert_eq!(post.sent.messages().len(), sent, "{later}");
+		assert_eq!(reminded(&world, &ada).await, Some(last), "{later}");
+	}
+	let mails = post.sent.messages();
+	assert_eq!(mails[0].text, mails[1].text);
+	let mail = &mails[0];
+	assert_eq!(mail.to, "ada@example.com");
+	assert_eq!(mail.subject, "Link a wallet to get your reward");
+	assert_eq!(
+		mail.text,
+		"You earned a reward with Verily, and it's waiting for a wallet.\n\n\
+		 Link one before 7 February 2027, 23:59 UTC. After that, the reward can't be paid any \
+		 more.\n\n\
+		 You need Verily on an Android phone with a Solana wallet app: https://verily.test/me\n\n\
+		 Verily never asks for your wallet's secret words.\n\n\
+		 You can turn these emails off on that page.\n"
+	);
+	assert_eq!(mail.html, None);
+	let sys = world.db.system("read what the email must not say");
+	let action = ActionRow::query()
+		.filter(|row| row.title.contains("book market"))
+		.one(&sys)
+		.await
+		.unwrap();
+	let ada = profile(&world, &ada).await.display_name;
+	for told in [
+		&payout.action_title,
+		&action.title,
+		&action.creator_display_name,
+		&ada,
+		"USDC",
+	] {
+		assert!(
+			!mail.text.contains(told) && !mail.subject.contains(told),
+			"{told}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn only_a_reward_that_waits_for_a_wallet_and_ends_soon_brings_a_reminder() {
+	rewards_that_bring_a_reminder(world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_wallet_mail_test with PostGIS"]
+async fn postgres_reminds_only_about_a_reward_that_waits_for_a_wallet_and_ends_soon() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_wallet_mail_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	rewards_that_bring_a_reminder(world_on(db)).await;
+}
+
+async fn rewards_that_bring_a_reminder(world: World) {
+	use chrono::Duration;
+	let post = Post::default();
+	let world = mailing(world, Some(&post), ORIGIN);
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let now = leptoskit_db::now();
+	let (mut payout, mut pool) = earn(&world, &ada, "book market", now, now).await;
+	let sys = world.db.system("change a reward in a test");
+	let (day, moment) = (Duration::days(1), Duration::milliseconds(1));
+	let (waits, runs) = ("awaitingWallet", "funded");
+	// How long ago it was earned, how long the payout and then the pool can still be
+	// paid, how both stand, and whether that brings a reminder.
+	for (ago, payable, refund, status, pool_status, brings) in [
+		(day, day * 4, day * 4, waits, runs, true),
+		(day - moment, day * 4, day * 4, waits, runs, false),
+		(day, day * 4 + moment, day * 4 + moment, waits, runs, false),
+		(day * 9, moment, moment, waits, runs, true),
+		(
+			day * 9,
+			Duration::zero(),
+			Duration::zero(),
+			waits,
+			runs,
+			false,
+		),
+		// Its creator ended it early.
+		(day, day * 90, day * 4, waits, "ended", true),
+		(day, day * 90, day * 4 + moment, waits, "ended", false),
+		(day, day * 90, Duration::zero(), waits, "ended", false),
+		(day, day * 4, day * 90, waits, runs, true),
+		(day, Duration::zero(), day * 90, waits, runs, false),
+		(day, day, day, waits, "closed", false),
+		(day, day, day, "reserved", runs, false),
+		(day, day, day, "releasing", runs, false),
+		(day, day, day, "released", runs, false),
+		(day, day, day, "failed", runs, false),
+		(day, day, day, "expired", runs, false),
+		(day, day, day, "heldForReview", runs, false),
+	] {
+		let case = format!("{status} in {pool_status}: {ago}, {payable}, {refund}");
+		payout.created_at = now - ago;
+		payout.payable_until = now + payable;
+		payout.status = status.to_owned();
+		payout.save(&sys).await.unwrap();
+		pool.refund_after = now + refund;
+		pool.status = pool_status.to_owned();
+		pool.save(&sys).await.unwrap();
+		set_reminded(&world, &ada, None).await;
+		let before = post.sent.messages().len();
+		remind(&world, &ada, now).await.unwrap();
+		let sent = post.sent.messages().len() - before;
+		assert_eq!(sent, usize::from(brings), "{case}");
+		assert_eq!(
+			reminded(&world, &ada).await,
+			brings.then_some(now),
+			"{case}"
+		);
+		if brings {
+			let ends = now + payable.min(refund);
+			let says = ends.format("before %-d %B %Y, %H:%M UTC").to_string();
+			assert!(post.sent.messages()[before].text.contains(&says), "{case}");
+		}
+	}
+}
+
+#[tokio::test]
+async fn nobody_with_a_wallet_is_reminded_to_link_one() {
+	let day = chrono::Duration::days(1);
+	let post = Post::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	world.seed().await;
+	let now = leptoskit_db::now();
+	let ada = world.person("ada@example.com").await;
+	let (mut payout, _) = earn(&world, &ada, "book market", now - day, now + day).await;
+	queue_wallet_reminders(&world.db, now).await.unwrap();
+	assert_eq!(wallet_jobs(&world, &ada).await, 1);
+
+	// They link one before the job runs.
+	let wallet = link(&world, &ada, 7).await;
+	remind(&world, &ada, now).await.unwrap();
+	// As a payout that the new wallet didn't reach, and one that only has the wallet
+	// it goes to.
+	let sys = world.db.system("change a payout in a test");
+	payout = RewardPayoutRow::get(&sys, payout.id).await.unwrap();
+	payout.status = "awaitingWallet".to_owned();
+	payout.recipient_wallet = None;
+	payout.save(&sys).await.unwrap();
+	remind(&world, &ada, now).await.unwrap();
+	payout.recipient_wallet = Some(wallet);
+	payout.save(&sys).await.unwrap();
+	let unlink = Statement::new("DELETE FROM payout_wallets", vec![]);
+	assert_eq!(sys.execute(unlink).await.unwrap(), 1);
+	remind(&world, &ada, now).await.unwrap();
+	assert_eq!(post.sent.messages().len(), 0);
+	assert_eq!(reminded(&world, &ada).await, None);
+}
+
+#[tokio::test]
+async fn one_reminder_is_about_every_reward_and_names_the_earliest_end() {
+	use chrono::Duration;
+	let (now, day) = (at("2027-02-04T12:00:00Z"), Duration::days(1));
+	// When each of two rewards was earned and ends, and what the email says.
+	for (first, second, says) in [
+		((day, day * 3), (day, day * 2), Some("6 February")),
+		((day, day * 2), (day, day * 3), Some("6 February")),
+		((day, day * 3), (day, day * 30), Some("7 February")),
+		// It's too new to bring a reminder, but it ends before the other one.
+		(
+			(day, day * 3),
+			(Duration::hours(1), day),
+			Some("5 February"),
+		),
+		// Neither is enough alone: one is too new, and the other ends too late.
+		((day, day * 30), (Duration::hours(1), day), None),
+	] {
+		let case = format!("{first:?} and {second:?}");
+		let post = Post::default();
+		let world = mailing(world().await, Some(&post), ORIGIN);
+		world.seed().await;
+		let ada = world.person("ada@example.com").await;
+		let bea = world.person("bea@example.com").await;
+		for (needle, (ago, left)) in [("book market", first), ("Westminster", second)] {
+			earn(&world, &ada, needle, now - ago, now + left).await;
+		}
+		for _ in 0..2 {
+			// A reward of somebody else brings no reminder.
+			remind(&world, &bea, now).await.unwrap();
+			remind(&world, &ada, now).await.unwrap();
+		}
+		let mails = post.sent.messages();
+		assert_eq!(mails.len(), usize::from(says.is_some()), "{case}");
+		if let Some(says) = says {
+			let before = format!("before {says} 2027, 12:00 UTC");
+			assert!(mails[0].text.contains(&before), "{case}: {}", mails[0].text);
+		}
+	}
+}
+
+/// How many jobs there have been to remind `who`.
+async fn wallet_jobs(world: &World, who: &Person) -> usize {
+	let account = serde_json::json!(who.account());
+	let jobs = JobRow::query()
+		.filter(|job| job.name.eq("remind_to_link_wallet"))
+		.all(&world.db.system("read the queued reminders"))
+		.await
+		.unwrap();
+	let theirs = jobs
+		.iter()
+		.filter(|job| job.arguments.0["account_id"] == account);
+	theirs.count()
+}
+
+#[tokio::test]
+async fn somebody_who_cannot_be_reminded_gets_one_job_a_day() {
+	use chrono::Duration;
+	let day = Duration::days(1);
+	for why in UNREACHABLE {
+		let post = Post::default();
+		let (world, ada) = unreachable(why, &post).await;
+		world.seed().await;
+		let now = leptoskit_db::now();
+		let ends = now + day * 4 - Duration::hours(1);
+		earn(&world, &ada, "book market", now - day, ends).await;
+		for (later, jobs) in [
+			(Duration::zero(), 1),
+			(Duration::minutes(5), 1),
+			(Duration::hours(22), 1),
+			(day, 2),
+			(day * 2, 3),
+			(day * 3, 4),
+			(day * 4, 4),
+		] {
+			let now = now + later;
+			queue_wallet_reminders(&world.db, now).await.unwrap();
+			assert_eq!(wallet_jobs(&world, &ada).await, jobs, "{why}: {later}");
+			remind(&world, &ada, now).await.unwrap();
+		}
+		assert_eq!(post.sent.messages().len(), 0, "{why}");
+		assert_eq!(reminded(&world, &ada).await, None, "{why}");
+	}
+}
+
+#[tokio::test]
+async fn a_reminder_that_was_refused_is_tried_again() {
+	let day = chrono::Duration::days(1);
+	for (turned_off, sent) in [(false, 1), (true, 0)] {
+		let post = Post::default();
+		let world = mailing(world().await, Some(&post), ORIGIN);
+		world.seed().await;
+		let ada = world.person("ada@example.com").await;
+		let now = leptoskit_db::now();
+		earn(&world, &ada, "book market", now - day, now + day).await;
+		post.refuses.store(2, SeqCst);
+		for _ in 0..2 {
+			let refused = remind(&world, &ada, now).await.unwrap_err();
+			assert!(
+				matches!(&refused, leptoskit_rpc::Error::Retry(said) if said == "emailNotSent"),
+				"{refused:?}"
+			);
+			assert_eq!(reminded(&world, &ada).await, None);
+		}
+		if turned_off {
+			let off = SetResultEmails { on: false };
+			world.call(&ada.identity, off).await.unwrap();
+		}
+		remind(&world, &ada, now).await.unwrap();
+		assert_eq!(post.sent.messages().len(), sent);
+		assert_eq!(reminded(&world, &ada).await, (!turned_off).then_some(now));
+	}
+}
+
+#[tokio::test]
+async fn every_five_minutes_queue_the_reminders_that_are_due_once() {
+	use chrono::Duration;
+	let post = Post::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	world.seed().await;
+	let now = leptoskit_db::now();
+	let day = Duration::days(1);
+	let mut people = Vec::new();
+	// When each of them earned a reward, when it ends and when they were reminded.
+	for (name, reward, last) in [
+		("ada", Some((day, day * 2)), None),
+		("bea", Some((day, day * 2)), Some(day * 2)),
+		("cam", Some((day, day * 2)), Some(day)),
+		("dan", Some((Duration::hours(1), day * 2)), None),
+		("eve", None, None),
+	] {
+		let who = world.person(&format!("{name}@example.com")).await;
+		if let Some((ago, left)) = reward {
+			earn(&world, &who, "book market", now - ago, now + left).await;
+		}
+		set_reminded(&world, &who, last.map(|ago| now - ago)).await;
+		people.push(who);
+	}
+	verily_backend::jobs::link_jobs();
+	let jobs = TestJobs::new(&world.db);
+	let queued = async || {
+		let mut counts = Vec::new();
+		for who in &people {
+			counts.push(wallet_jobs(&world, who).await);
+		}
+		counts
+	};
+	// These jobs can't reach the mailer and try again later.
+	for _ in 0..3 {
+		jobs.advance(std::time::Duration::from_mins(5)).await;
+		jobs.run_jobs_until_idle().await;
+		assert_eq!(queued().await, [1, 1, 0, 0, 0]);
+	}
+	// A worker that can reach it sends each of them.
+	let sys = world.db.system("run the reminders now");
+	let again = Statement::new(
+		"UPDATE rpc_jobs SET run_at = $1 WHERE name = 'remind_to_link_wallet'",
+		vec![Value::Timestamp(now)],
+	);
+	assert_eq!(sys.execute(again).await.unwrap(), 2);
+	let worker = verily_backend::jobs::start_worker(world.db.clone(), world.backend.clone());
+	let done = JobRow::query()
+		.filter(|job| job.name.eq("remind_to_link_wallet") & job.state.eq(JobState::Done));
+	assert!(eventually(async || done.clone().count(&sys).await.unwrap() == 2).await);
+	drop(worker);
+	let mut to = Vec::from_iter(post.sent.messages().into_iter().map(|mail| mail.to));
+	to.sort();
+	assert_eq!(to, ["ada@example.com", "bea@example.com"]);
+}
+
+#[tokio::test]
+async fn a_server_whose_clock_is_behind_sends_the_reminder_that_another_queued() {
+	let post = Post::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let (now, day) = (leptoskit_db::now(), chrono::Duration::days(1));
+	let there = now + chrono::Duration::minutes(1);
+	earn(&world, &ada, "book market", now - day, there + day * 4).await;
+	queue_wallet_reminders(&world.db, there).await.unwrap();
+	let worker = verily_backend::jobs::start_worker(world.db.clone(), world.backend.clone());
+	assert!(eventually(async || reminded(&world, &ada).await == Some(there)).await);
+	drop(worker);
+	assert_eq!(post.sent.messages().len(), 1);
+}
+
+/// A mailer that takes a moment for each email.
+#[derive(Clone, Default)]
+struct Steady(Mailbox);
+
+impl Mailer for Steady {
+	fn send(&self, mail: Mail) -> MailFuture<'_> {
+		Box::pin(async {
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			self.0.send(mail).await
+		})
+	}
+}
+
+#[tokio::test]
+async fn two_jobs_for_one_person_send_one_reminder() {
+	let post = Steady::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let (now, day) = (leptoskit_db::now(), chrono::Duration::days(1));
+	earn(&world, &ada, "book market", now - day, now + day * 2).await;
+	// The first one still tries when the next day's comes.
+	for now in [now, now + day] {
+		queue_wallet_reminders(&world.db, now).await.unwrap();
+	}
+	assert_eq!(wallet_jobs(&world, &ada).await, 2);
+	let sys = world.db.system("read the queued reminders");
+	let worker = verily_backend::jobs::start_worker(world.db.clone(), world.backend.clone());
+	let done = JobRow::query()
+		.filter(|job| job.name.eq("remind_to_link_wallet") & job.state.eq(JobState::Done));
+	assert!(eventually(async || done.clone().count(&sys).await.unwrap() == 2).await);
+	drop(worker);
+	assert_eq!(post.0.messages().len(), 1);
 }

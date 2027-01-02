@@ -704,7 +704,8 @@ pub async fn set_appeal_emails(
 	verily_backend::serve::set_appeal_emails(cx, on).await
 }
 
-/// Whether the signed-in account gets an email when a result comes later.
+/// Whether the signed-in account gets an email when a result comes later, and
+/// before a reward that waits for a wallet ends.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn get_result_emails(
 	cx: &leptoskit::rpc::QueryCx,
