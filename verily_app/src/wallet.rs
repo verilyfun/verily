@@ -1,8 +1,14 @@
-//! Links the participant's payout wallet through Mobile Wallet Adapter.
+//! Links the participant's payout wallet, and has a creator's wallet sign what
+//! happens to a reward.
 //!
-//! Android hands the association to a wallet app on the phone. The wallet
-//! signs the server's challenge. That signature does not fund an escrow and
-//! does not release a payout. Other platforms have no adapter to call.
+//! Android hands the association to a wallet app on the phone, through Mobile
+//! Wallet Adapter. In a browser, [`browser`] asks a wallet that is in the page,
+//! which can only link so far. Either one signs the server's challenge. That
+//! signature does not fund an escrow and does not release a payout. Other
+//! platforms have no wallet to ask.
+
+#[cfg(any(test, all(feature = "csr", target_arch = "wasm32")))]
+pub(crate) mod browser;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -32,8 +38,8 @@ pub enum LinkFault {
 		allow(dead_code)
 	)]
 	Cancelled,
-	/// The wallet did not answer in time. The session does not invent this
-	/// from a native failure; the screen still has copy for it.
+	/// The wallet did not answer in time. Android's session does not invent this
+	/// from a native failure; a browser's link waits only so long.
 	#[allow(dead_code)]
 	TimedOut,
 	/// The wallet's bytes were not a signature of the challenge.
@@ -69,11 +75,36 @@ pub struct PayoutLinkProof {
 	pub signature: String,
 }
 
+impl PayoutLinkProof {
+	/// What the server gets, once the signature is known to be the account's own
+	/// over exactly this text.
+	#[cfg_attr(
+		not(all(any(feature = "android", feature = "csr"), target_arch = "wasm32")),
+		allow(dead_code)
+	)]
+	fn checked(address: &Address, text: &[u8], signature: &Signature) -> Result<Self, LinkFault> {
+		solana_kit_core::crypto::verify(address, text, signature)
+			.map_err(|_| LinkFault::WrongAccount)?;
+		Ok(Self {
+			address: address.to_string(),
+			signature: signature.to_string(),
+		})
+	}
+}
+
 #[cfg_attr(
 	not(all(feature = "android", target_arch = "wasm32")),
 	allow(dead_code)
 )]
 const SIGNATURE_LEN: usize = 64;
+
+/// Devnet is the cluster a reward is funded on until mainnet is reviewed.
+/// The payout address is the same on every cluster. Linking submits nothing.
+#[cfg(any(
+	test,
+	all(any(feature = "android", feature = "csr"), target_arch = "wasm32")
+))]
+const PAYOUT_CHAIN: &str = "solana:devnet";
 
 /// Android can hand off to a Mobile Wallet Adapter app.
 #[must_use]
@@ -120,12 +151,7 @@ pub fn proof_from_wallet(
 		return Err(LinkFault::Invalid);
 	}
 	let signature = Signature::try_from(&payload[text.len()..]).map_err(|_| LinkFault::Invalid)?;
-	solana_kit_core::crypto::verify(&address, text, &signature)
-		.map_err(|_| LinkFault::WrongAccount)?;
-	Ok(PayoutLinkProof {
-		address: address.to_string(),
-		signature: signature.to_string(),
-	})
+	PayoutLinkProof::checked(&address, text, &signature)
 }
 
 #[cfg_attr(
@@ -144,16 +170,57 @@ fn one_payload(signed: &Map<String, Value>) -> Result<Vec<u8>, LinkFault> {
 	STANDARD.decode(encoded).map_err(|_| LinkFault::Invalid)
 }
 
-/// Asks the phone's wallet to authorize and sign, then stores the link.
+/// A wallet in this browser that can link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserWallet {
+	/// What the wallet calls itself. Only one in a page has this name.
+	pub id: String,
+	/// That name as people may see it, if anything of it can be read.
+	pub name: Option<String>,
+}
+
+/// The wallets in this browser that can link. A wallet can come after the page
+/// was drawn, and whatever reads this is drawn again then.
 ///
-/// On builds without the Android adapter the callback hears [`LinkFault::Unsupported`].
-pub fn begin_link(done: impl FnOnce(Result<(), LinkFault>) + 'static) {
+/// The first call asks the page for its wallets, and nothing asks before that.
+/// Other builds have none.
+#[must_use]
+pub fn browser_wallets() -> Vec<BrowserWallet> {
+	#[cfg(any(test, all(feature = "csr", target_arch = "wasm32")))]
+	{
+		browser::wallets()
+	}
+	#[cfg(not(any(test, all(feature = "csr", target_arch = "wasm32"))))]
+	{
+		Vec::new()
+	}
+}
+
+/// Asks a wallet to authorize and sign, then stores the link.
+///
+/// In a browser that is the `chosen` one of its [`browser_wallets`]. On Android
+/// the phone asks which wallet app, so there `chosen` is nothing. On builds
+/// without either the callback hears [`LinkFault::Unsupported`].
+pub fn begin_link(
+	chosen: Option<BrowserWallet>,
+	done: impl FnOnce(Result<(), LinkFault>) + 'static,
+) {
 	#[cfg(all(feature = "android", target_arch = "wasm32"))]
 	{
+		let _ = chosen;
 		session::start_link(done);
 	}
-	#[cfg(not(all(feature = "android", target_arch = "wasm32")))]
+	#[cfg(any(test, all(feature = "csr", target_arch = "wasm32")))]
+	match chosen {
+		Some(wallet) => browser::start_link(wallet, done),
+		None => done(Err(LinkFault::Unsupported)),
+	}
+	#[cfg(not(any(
+		test,
+		all(any(feature = "android", feature = "csr"), target_arch = "wasm32")
+	)))]
 	{
+		let _ = chosen;
 		done(Err(LinkFault::Unsupported));
 	}
 }
@@ -335,6 +402,7 @@ mod session {
 
 	use super::EscrowStep;
 	use super::LinkFault;
+	use super::PAYOUT_CHAIN;
 	use super::StepFault;
 	use super::StepWallet;
 	use super::authorized_account;
@@ -349,9 +417,6 @@ mod session {
 	use crate::ops::PrepareRewardClose;
 	use crate::ops::PrepareRewardFunding;
 
-	/// Devnet is the cluster a reward is funded on until mainnet is reviewed.
-	/// The payout address is the same on every cluster. This call submits nothing.
-	const PAYOUT_CHAIN: &str = "solana:devnet";
 	const WALLET_NAME: &str = "Verily";
 	const UNRELATED_LIMIT: usize = 64;
 

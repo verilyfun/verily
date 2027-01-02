@@ -39,6 +39,7 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::CreateActionDefinitionRequest;
+use verily_shared::text::unsafe_display_char;
 use verily_verification::asn1::hex_lower;
 
 use super::Backend;
@@ -51,7 +52,6 @@ use super::apps::random_token;
 use super::apps::readable_app;
 use super::apps::registered_return;
 use super::apps::return_registered;
-use super::apps::unsafe_display_char;
 use super::attempts::decision_history;
 use super::attempts::evidence_for;
 use super::attempts::settle;

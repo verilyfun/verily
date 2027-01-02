@@ -5423,6 +5423,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Use a different wallet`
 	fn me_wallet_change(&self) -> &'static str;
+	/// Above one button for each wallet in this browser, named after the wallet.
+	///
+	/// `Choose a wallet`
+	fn me_wallet_choose(&self) -> &'static str;
 	/// Confirms the wallet address was copied.
 	///
 	/// `Wallet address copied`
@@ -5439,6 +5443,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't link your wallet. Try again.`
 	fn me_wallet_failure_failed(&self) -> &'static str;
+	/// Wallet linking failed in a browser: the chosen wallet is gone, or its account can't sign.
+	///
+	/// `That wallet didn't work here. Try another wallet or account.`
+	fn me_wallet_failure_in_browser(&self) -> &'static str;
 	/// Wallet linking failed: unusable response.
 	///
 	/// `Your wallet sent back something we couldn't use. Try again.`
@@ -5467,10 +5475,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Rewards you earn are sent to this wallet.`
 	fn me_wallet_linked_body(&self) -> &'static str;
-	/// Shown while the wallet app is open.
+	/// Shown while the wallet is open.
 	///
 	/// `Waiting for your wallet…`
 	fn me_wallet_linking(&self) -> &'static str;
+	/// Shown in a computer's browser without a wallet.
+	///
+	/// `We found no Solana wallet in this browser. Add one and reload this page, or link one in Verily on Android.`
+	fn me_wallet_none_on_computer(&self) -> &'static str;
+	/// Shown in a phone's browser without a wallet.
+	///
+	/// `Open this page in your Solana wallet app's own browser, or link one in Verily on Android.`
+	fn me_wallet_none_on_phone(&self) -> &'static str;
 	/// Heading of the payout wallet card.
 	///
 	/// `Payout wallet`
@@ -5483,9 +5499,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Link a wallet to get paid`
 	fn me_wallet_unlinked_title(&self) -> &'static str;
-	/// Shown where wallets can't be reached, such as the web or iOS.
+	/// Button of a wallet whose own name can't be shown.
 	///
-	/// `Linking a wallet needs Verily on Android with a Solana wallet app installed.`
+	/// `A wallet`
+	fn me_wallet_unnamed(&self) -> &'static str;
+	/// Shown in the apps that can't reach a wallet, such as the iPhone app. It follows the card's title, Link a wallet to get paid.
+	///
+	/// `Link one in a browser that has a Solana wallet, or in Verily on Android.`
 	fn me_wallet_unsupported(&self) -> &'static str;
 	/// Shown instead of the buttons to the reviewer whose decision is appealed.
 	///
@@ -11590,6 +11610,9 @@ impl Messages for En {
 	fn me_wallet_change(&self) -> &'static str {
 		"Use a different wallet"
 	}
+	fn me_wallet_choose(&self) -> &'static str {
+		"Choose a wallet"
+	}
 	fn me_wallet_copied(&self) -> &'static str {
 		"Wallet address copied"
 	}
@@ -11601,6 +11624,9 @@ impl Messages for En {
 	}
 	fn me_wallet_failure_failed(&self) -> &'static str {
 		"We couldn't link your wallet. Try again."
+	}
+	fn me_wallet_failure_in_browser(&self) -> &'static str {
+		"That wallet didn't work here. Try another wallet or account."
 	}
 	fn me_wallet_failure_invalid_response(&self) -> &'static str {
 		"Your wallet sent back something we couldn't use. Try again."
@@ -11626,6 +11652,12 @@ impl Messages for En {
 	fn me_wallet_linking(&self) -> &'static str {
 		"Waiting for your wallet…"
 	}
+	fn me_wallet_none_on_computer(&self) -> &'static str {
+		"We found no Solana wallet in this browser. Add one and reload this page, or link one in Verily on Android."
+	}
+	fn me_wallet_none_on_phone(&self) -> &'static str {
+		"Open this page in your Solana wallet app's own browser, or link one in Verily on Android."
+	}
 	fn me_wallet_title(&self) -> &'static str {
 		"Payout wallet"
 	}
@@ -11635,8 +11667,11 @@ impl Messages for En {
 	fn me_wallet_unlinked_title(&self) -> &'static str {
 		"Link a wallet to get paid"
 	}
+	fn me_wallet_unnamed(&self) -> &'static str {
+		"A wallet"
+	}
 	fn me_wallet_unsupported(&self) -> &'static str {
-		"Linking a wallet needs Verily on Android with a Solana wallet app installed."
+		"Link one in a browser that has a Solana wallet, or in Verily on Android."
 	}
 	fn moderation_another_reviewer(&self) -> &'static str {
 		"You made this decision, so another reviewer has to answer the appeal."

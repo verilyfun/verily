@@ -255,8 +255,9 @@ does its "Check the escrow again" button. None of these funds anything. They nee
 signature, and name no version of the draft, because by then the money may be in
 the escrow whatever happened to the draft since.
 
-Only the Android app can open a wallet. Every other build says so as soon as a
-reward has an amount. Once the draft is saved, a browser leads to it on that
+Only the Android app can open a wallet that funds a reward. Every other build says
+so as soon as a reward has an amount, even a browser in which somebody can link a
+wallet to be paid. Once the draft is saved, a browser leads to it on that
 phone, with a QR code on a computer and a button on the phone itself.
 `verily://actions/<id>/edit` opens the draft in the app and does nothing else, and
 only its creator can read it. The page left behind reads the draft every 10
@@ -824,9 +825,10 @@ Before mainnet:
   operator flow.
 - Priority fees and compute-budget limits for congested slots, RPC redundancy,
   and fee-payer balance monitoring.
-- The Android app asks the wallet for the server's cluster. For now its wallet
-  session always names `solana:devnet` (`PAYOUT_CHAIN` in
-  `verily_app/src/wallet.rs`), also when it funds or closes an escrow.
+- The app asks the wallet for the server's cluster. For now it always names
+  `solana:devnet` (`PAYOUT_CHAIN` in `verily_app/src/wallet.rs`): on Android also
+  when it funds or closes an escrow, and in a browser when it looks for the
+  wallets that can link.
 - Setting `VERILY_REWARD_MAINNET_ENABLED=true` only after that review.
 
 ## Trust and limits

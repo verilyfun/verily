@@ -437,7 +437,8 @@ under **This is your action**. A draft has no such button, because nobody else
 can open it. People need to sign in before they can see the action, and they
 need the phone app to capture proof. In a phone's browser, the sign-in page has a
 button that opens the action in the app. To be paid, they link a wallet under
-**Me** in the Android app.
+**Me**, in the Android app or in a browser that has a Solana wallet. On an
+iPhone, that is usually the browser inside a wallet app.
 
 Look at the page as they will: in **Create**, select **View action**.
 

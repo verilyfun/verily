@@ -35,6 +35,7 @@ use verily_api::VerilyAppSecretRotated;
 use verily_rewards::schema::ActionRow;
 use verily_shared::ActionDefinitionStatus;
 use verily_shared::AppVerificationMode;
+use verily_shared::text::unsafe_display_char;
 use verily_verification::asn1::hex_lower;
 
 use super::backend;
@@ -1030,11 +1031,6 @@ pub(super) fn shows_nothing(c: char) -> bool {
 			| '\u{13442}'
 			| '\u{1d159}'
 	)
-}
-
-/// Whether `c` breaks a line or changes how the text around it is read.
-pub(super) fn unsafe_display_char(c: char) -> bool {
-	c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffd}')
 }
 
 /// Registrations can predate these checks. Never turn a parseable but

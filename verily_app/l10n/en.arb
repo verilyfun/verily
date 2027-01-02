@@ -4948,11 +4948,27 @@
   },
   "meWalletLinking": "Waiting for your wallet…",
   "@meWalletLinking": {
-    "description": "Shown while the wallet app is open."
+    "description": "Shown while the wallet is open."
   },
-  "meWalletUnsupported": "Linking a wallet needs Verily on Android with a Solana wallet app installed.",
+  "meWalletChoose": "Choose a wallet",
+  "@meWalletChoose": {
+    "description": "Above one button for each wallet in this browser, named after the wallet."
+  },
+  "meWalletUnnamed": "A wallet",
+  "@meWalletUnnamed": {
+    "description": "Button of a wallet whose own name can't be shown."
+  },
+  "meWalletUnsupported": "Link one in a browser that has a Solana wallet, or in Verily on Android.",
   "@meWalletUnsupported": {
-    "description": "Shown where wallets can't be reached, such as the web or iOS."
+    "description": "Shown in the apps that can't reach a wallet, such as the iPhone app. It follows the card's title, Link a wallet to get paid."
+  },
+  "meWalletNoneOnComputer": "We found no Solana wallet in this browser. Add one and reload this page, or link one in Verily on Android.",
+  "@meWalletNoneOnComputer": {
+    "description": "Shown in a computer's browser without a wallet."
+  },
+  "meWalletNoneOnPhone": "Open this page in your Solana wallet app's own browser, or link one in Verily on Android.",
+  "@meWalletNoneOnPhone": {
+    "description": "Shown in a phone's browser without a wallet."
   },
   "meWalletLinked": "Wallet linked. Payouts go there now.",
   "@meWalletLinked": {
@@ -4961,6 +4977,10 @@
   "meWalletFailureUnavailable": "No Solana wallet app answered. Install one, then try again.",
   "@meWalletFailureUnavailable": {
     "description": "Wallet linking failed: no wallet app."
+  },
+  "meWalletFailureInBrowser": "That wallet didn't work here. Try another wallet or account.",
+  "@meWalletFailureInBrowser": {
+    "description": "Wallet linking failed in a browser: the chosen wallet is gone, or its account can't sign."
   },
   "meWalletFailureCancelled": "Linking was cancelled in your wallet.",
   "@meWalletFailureCancelled": {

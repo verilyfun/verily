@@ -49,6 +49,7 @@ mod street_map;
 #[cfg(test)]
 mod test_runtime;
 mod wallet;
+mod wallet_card;
 mod written;
 mod zone;
 

@@ -829,8 +829,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - It goes out 10 minutes after the result, or 24 hours after the one before.
     The results that come until then are in the same email. One that comes after
     that, while it's sent or tried again, makes a new one due. An email says that
-    there's a result or that an App didn't answer, and where to read it. It says
-    nothing about what it is.
+    there's a result or that a check with an App ended without one, and where to
+    read it. It says nothing about what it is.
   - The time is stored on their account in the transaction that stores the
     result, and every minute a job is queued for each email whose time has come.
     The job tries again like the one about appeals, so the same email can come

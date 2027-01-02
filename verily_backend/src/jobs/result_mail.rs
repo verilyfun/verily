@@ -1,5 +1,5 @@
 //! The email that tells somebody that there's a result for something they did, or
-//! that an App they asked didn't answer.
+//! that a check with an App ended without one.
 //!
 //! Most results come while they still look at the app, and send none. A later one
 //! notes on their account that an email is due, for ten minutes later, or for a day
@@ -186,12 +186,12 @@ pub async fn tell_participant(
 fn email(to: String, origin: &str) -> Mail {
 	let days = TIME_TO_APPEAL.num_days();
 	let text = format!(
-		"There's a result for something you did with Verily, or an App that you asked didn't \
-		 answer.\n\n\
+		"There's a result for something you did with Verily, or a check with an App ended \
+		 without one.\n\n\
 		 See how it stands: {origin}/me\n\n\
 		 If it wasn't accepted, you may be able to appeal, for {days} days after the decision. \
-		 If you earned a reward and haven't linked a wallet yet, link one to get it. You need \
-		 Verily on an Android phone for that.\n\n\
+		 If you earned a reward and haven't linked a wallet yet, link one to get it: on that \
+		 page in a browser that has a Solana wallet, or in Verily on an Android phone.\n\n\
 		 Verily sends this at most once a day. You can turn it off on that page.\n"
 	);
 	Mail::plain(to, "There's news about something you did with Verily", text)
