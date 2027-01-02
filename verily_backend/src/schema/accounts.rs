@@ -41,15 +41,19 @@ pub struct Account {
 	/// When the last of these emails goes out, or went out.
 	#[db(private, live = skip)]
 	pub appeals_email_at: Option<Timestamp>,
-	/// Whether Verily emails them about a result that comes later.
+	/// Whether Verily emails them about a result that comes later, and about a
+	/// reward that waits for a wallet.
 	#[db(private, live = skip, default = true)]
 	pub emails_about_results: bool,
-	/// When the next of these emails is due, if one is.
+	/// When the next email about a result is due, if one is.
 	#[db(private, live = skip)]
 	pub results_email_at: Option<Timestamp>,
 	/// When the last of these emails went out.
 	#[db(private, live = skip)]
 	pub results_emailed_at: Option<Timestamp>,
+	/// When they were last reminded to link a wallet.
+	#[db(private, live = skip)]
+	pub wallet_reminded_at: Option<Timestamp>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
@@ -73,6 +77,7 @@ impl OnSignUp for Account {
 			emails_about_results: true,
 			results_email_at: None,
 			results_emailed_at: None,
+			wallet_reminded_at: None,
 		}
 		.insert(tx)
 		.await?;

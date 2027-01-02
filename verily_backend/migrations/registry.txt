@@ -35,3 +35,4 @@
 20261230T120000_pull_check_answers
 20270101T090000_appeal_emails
 20270101T120000_result_emails
+20270102T090000_wallet_reminder

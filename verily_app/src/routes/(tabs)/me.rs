@@ -58,7 +58,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let can_review = use_rpc_query(|| CanReview {});
 	let waiting = waiting_card(navigation);
 	let none_waits = waiting.is_none();
-	// Somebody without an attempt has no results to hear about.
+	// Somebody without an attempt has no results or rewards to hear about.
 	let emails = attempts
 		.data()
 		.filter(|rows| !rows.is_empty())
@@ -183,7 +183,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 		.build()
 }
 
-/// Whether Verily emails them about later results, and the way to change it.
+/// Whether Verily emails them about later results and uncollected rewards, and the
+/// way to change it.
 fn emails(save: MutationScope<SetResultEmails, EmailSetting, FnError>) -> Option<Element> {
 	let l10n = use_l10n();
 	emails::setting(
@@ -604,8 +605,8 @@ mod tests {
 		);
 	}
 
-	const EMAILED: &str = "Verily emails you when a result comes later, at most once a day.";
-	const NOT_EMAILED: &str = "Verily doesn't email you about results.";
+	const EMAILED: &str = "Verily emails you when a result comes later, and before a reward you haven't collected runs out.";
+	const NOT_EMAILED: &str = "Verily doesn't email you about results or rewards.";
 	const STOP: &str = "Don't email me";
 	const START: &str = "Email me";
 

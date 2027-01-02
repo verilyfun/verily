@@ -5024,11 +5024,11 @@
       }
     }
   },
-  "meEmailsOn": "Verily emails you when a result comes later, at most once a day.",
+  "meEmailsOn": "Verily emails you when a result comes later, and before a reward you haven't collected runs out.",
   "@meEmailsOn": {
-    "description": "Under somebody's attempts, above emailsStop. A result that comes within ten minutes sends no email. Nothing is said when Verily can't email them."
+    "description": "Under somebody's attempts, above emailsStop. A result that comes within ten minutes sends no email. A reward runs out when its winner hasn't linked a wallet by its refund date. Nothing is said when Verily can't email them."
   },
-  "meEmailsOff": "Verily doesn't email you about results.",
+  "meEmailsOff": "Verily doesn't email you about results or rewards.",
   "@meEmailsOff": {
     "description": "In place of meEmailsOn once they've turned the emails off, above emailsStart."
   },

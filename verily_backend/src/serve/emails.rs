@@ -1,6 +1,6 @@
-//! The emails about appeals and results: who can get them, and whether somebody
-//! wants them. The jobs in [`crate::jobs::appeal_mail`] and
-//! [`crate::jobs::result_mail`] send them.
+//! The emails about appeals, results and rewards: who can get them, and whether
+//! somebody wants them. The jobs in [`crate::jobs::appeal_mail`],
+//! [`crate::jobs::result_mail`] and [`crate::jobs::wallet_mail`] send them.
 
 use chrono::Duration;
 use leptoskit_auth::Account as AuthAccount;
@@ -127,7 +127,8 @@ pub async fn set_appeal_emails(cx: &rpc::MutationCx, on: bool) -> rpc::Result<Em
 	.await
 }
 
-/// Whether the signed-in person gets emails about results that come later.
+/// Whether the signed-in person gets emails about results that come later, and
+/// about rewards that wait for a wallet.
 pub async fn get_result_emails(cx: &rpc::QueryCx) -> rpc::Result<EmailSetting> {
 	let account = me(cx.context())?;
 	require_active(cx.db(), account).await?;
@@ -138,7 +139,7 @@ pub async fn get_result_emails(cx: &rpc::QueryCx) -> rpc::Result<EmailSetting> {
 	.await
 }
 
-/// Turns the emails about results on or off for the signed-in person.
+/// Turns the emails about results and rewards on or off for the signed-in person.
 pub async fn set_result_emails(cx: &rpc::MutationCx, on: bool) -> rpc::Result<EmailSetting> {
 	let account = me(cx.context())?;
 	require_active(cx.tx(), account).await?;

@@ -573,9 +573,11 @@ note.
 The reward ends by itself on the date you set. Proof that reached Verily by then
 is still checked and paid until the refund date, which is the end date plus the
 days you chose. **A payout that hasn't been sent by the refund date expires.**
-That happens to someone who passed but never linked a wallet, so remind people
-to link one. Verily's email about a later result says so too, but it sends no
-reminder before the refund date.
+That happens to someone who passed but never linked a wallet. You don't have to
+remind them. In the last four days before that date, Verily emails them once or
+twice, unless they turned these emails off. Somebody who earns the reward less
+than a day before that date may get no email, so they have to link a wallet by
+themselves.
 
 In the example, payouts end on 31 January 2027 at 23:59 and the refund date is
 7 February 2027 at the same time.
@@ -598,7 +600,7 @@ refund date stays where it was when you funded the reward.
 
 **Payouts stop sooner than that, whatever you do in your wallet.** Verily sends
 none after the number of days you chose, counted from when you selected **End the
-reward**. Tell the people who passed to link a wallet before then.
+reward**. It reminds the people who passed to link a wallet before then.
 
 Ending the reward doesn't stop the action. It stays live, and people can still
 do it for nothing. Pause it too if you don't want that.

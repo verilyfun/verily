@@ -5361,11 +5361,11 @@ pub trait Messages: Send + Sync {
 	fn me_attempts_title(&self) -> &'static str;
 	/// In place of meEmailsOn once they've turned the emails off, above emailsStart.
 	///
-	/// `Verily doesn't email you about results.`
+	/// `Verily doesn't email you about results or rewards.`
 	fn me_emails_off(&self) -> &'static str;
-	/// Under somebody's attempts, above emailsStop. A result that comes within ten minutes sends no email. Nothing is said when Verily can't email them.
+	/// Under somebody's attempts, above emailsStop. A result that comes within ten minutes sends no email. A reward runs out when its winner hasn't linked a wallet by its refund date. Nothing is said when Verily can't email them.
 	///
-	/// `Verily emails you when a result comes later, at most once a day.`
+	/// `Verily emails you when a result comes later, and before a reward you haven't collected runs out.`
 	fn me_emails_on(&self) -> &'static str;
 	/// Opens appeals on the person's own actions.
 	///
@@ -11535,10 +11535,10 @@ impl Messages for En {
 		"Your attempts"
 	}
 	fn me_emails_off(&self) -> &'static str {
-		"Verily doesn't email you about results."
+		"Verily doesn't email you about results or rewards."
 	}
 	fn me_emails_on(&self) -> &'static str {
-		"Verily emails you when a result comes later, at most once a day."
+		"Verily emails you when a result comes later, and before a reward you haven't collected runs out."
 	}
 	fn me_link_appeals(&self) -> &'static str {
 		"Appeals on your actions"

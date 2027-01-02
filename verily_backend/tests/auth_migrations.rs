@@ -204,7 +204,7 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 	let emailed = Account::query()
 		.filter(|row| row.emails_about_appeals.eq(true) & row.appeals_email_at.is_null())
 		.filter(|row| row.emails_about_results.eq(true) & row.results_email_at.is_null())
-		.filter(|row| row.results_emailed_at.is_null());
+		.filter(|row| row.results_emailed_at.is_null() & row.wallet_reminded_at.is_null());
 	assert_eq!(emailed.count(&db.system("count them")).await.unwrap(), 1);
 	check_new_values(db, auth, idp).await;
 	assert!(matches!(
