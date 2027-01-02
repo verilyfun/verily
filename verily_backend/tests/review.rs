@@ -4601,9 +4601,10 @@ async fn a_reward_that_waits_for_a_wallet_brings_two_reminders_that_say_nothing_
 		"You earned a reward with Verily, and it's waiting for a wallet.\n\n\
 		 Link one before 7 February 2027, 23:59 UTC. After that, the reward can't be paid any \
 		 more.\n\n\
-		 You need Verily on an Android phone with a Solana wallet app: https://verily.test/me\n\n\
+		 To link one, open Verily on an Android phone with a Solana wallet app, and go to \
+		 Me.\n\n\
 		 Verily never asks for your wallet's secret words.\n\n\
-		 You can turn these emails off on that page.\n"
+		 You can turn these emails off here: https://verily.test/me\n"
 	);
 	assert_eq!(mail.html, None);
 	let sys = world.db.system("read what the email must not say");
@@ -4708,6 +4709,82 @@ async fn rewards_that_bring_a_reminder(world: World) {
 			let says = ends.format("before %-d %B %Y, %H:%M UTC").to_string();
 			assert!(post.sent.messages()[before].text.contains(&says), "{case}");
 		}
+	}
+
+	// What staff decided about it, and whether it still brings a reminder.
+	payout.status = waits.to_owned();
+	payout.save(&sys).await.unwrap();
+	let bea = world.person("bea@example.com").await;
+	let mut staff = NewModerationCaseRow {
+		reporter_id: bea.account(),
+		owner_id: None,
+		target_kind: "action".into(),
+		target_id: pool.action_id.to_string(),
+		reason: "fraud".into(),
+		holds_on_report: true,
+		status: "held".into(),
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	for (kind, target, status, brings) in [
+		("action", pool.action_id.to_string(), "held", true),
+		("attempt", payout.attempt_id.to_string(), "open", true),
+		(
+			"attempt",
+			payout.attempt_id.to_string(),
+			"under_review",
+			true,
+		),
+		("attempt", payout.attempt_id.to_string(), "held", false),
+		("attempt", payout.attempt_id.to_string(), "removed", false),
+		("attempt", payout.attempt_id.to_string(), "appealed", false),
+		("attempt", payout.attempt_id.to_string(), "cleared", true),
+		("attempt", bea.account().to_string(), "held", true),
+		("account", ada.account().to_string(), "held", false),
+		("account", ada.account().to_string(), "removed", false),
+		("account", ada.account().to_string(), "appealed", false),
+		("account", ada.account().to_string(), "cleared", true),
+		("account", bea.account().to_string(), "held", true),
+	] {
+		staff.target_kind = kind.to_owned();
+		staff.target_id = target;
+		staff.status = status.to_owned();
+		staff.save(&sys).await.unwrap();
+		set_reminded(&world, &ada, None).await;
+		remind(&world, &ada, now).await.unwrap();
+		let last = reminded(&world, &ada).await;
+		assert_eq!(last, brings.then_some(now), "{kind} {status}");
+	}
+}
+
+#[tokio::test]
+async fn whoever_turns_the_emails_on_again_gets_the_reminder_that_is_due() {
+	use chrono::Duration;
+	let post = Post::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	// It's the last day, so no other job comes after this one.
+	let (now, hour) = (leptoskit_db::now(), Duration::hours(1));
+	earn(
+		&world,
+		&ada,
+		"book market",
+		now - hour * 24,
+		now + hour * 20,
+	)
+	.await;
+	for (on, later, jobs) in [(false, hour, 0), (true, hour * 2, 1)] {
+		let setting = SetResultEmails { on };
+		world.call(&ada.identity, setting).await.unwrap();
+		let now = now + later;
+		queue_wallet_reminders(&world.db, now).await.unwrap();
+		assert_eq!(wallet_jobs(&world, &ada).await, jobs, "{on}");
+		remind(&world, &ada, now).await.unwrap();
+		assert_eq!(post.sent.messages().len(), jobs, "{on}");
 	}
 }
 
@@ -4820,6 +4897,8 @@ async fn somebody_who_cannot_be_reminded_gets_one_job_a_day() {
 		] {
 			let now = now + later;
 			queue_wallet_reminders(&world.db, now).await.unwrap();
+			// What they chose themselves needs no tries.
+			let jobs = if why == "turned off" { 0 } else { jobs };
 			assert_eq!(wallet_jobs(&world, &ada).await, jobs, "{why}: {later}");
 			remind(&world, &ada, now).await.unwrap();
 		}
@@ -4920,7 +4999,7 @@ async fn a_server_whose_clock_is_behind_sends_the_reminder_that_another_queued()
 	world.seed().await;
 	let ada = world.person("ada@example.com").await;
 	let (now, day) = (leptoskit_db::now(), chrono::Duration::days(1));
-	let there = now + chrono::Duration::minutes(1);
+	let there = now + chrono::Duration::hours(1);
 	earn(&world, &ada, "book market", now - day, there + day * 4).await;
 	queue_wallet_reminders(&world.db, there).await.unwrap();
 	let worker = verily_backend::jobs::start_worker(world.db.clone(), world.backend.clone());

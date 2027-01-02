@@ -25,6 +25,7 @@ use crate::schema::Account;
 use crate::serve::Backend;
 use crate::serve::BackendHandle;
 use crate::serve::emails;
+use crate::serve::moderation::DECIDED_AGAINST;
 
 /// How long somebody who earned a reward has to link a wallet by themselves.
 const UNPROMPTED: Duration = Duration::hours(24);
@@ -40,10 +41,18 @@ async fn due(
 	account: Option<Id<AuthAccount>>,
 	now: Timestamp,
 ) -> Result<Vec<(Id<AuthAccount>, Timestamp)>, DbError> {
-	let bind = match db.dialect() {
-		Dialect::Postgres => "$",
-		Dialect::Sqlite => "?",
+	let sqlite = matches!(db.dialect(), Dialect::Sqlite);
+	let bind = if sqlite { "?" } else { "$" };
+	// A case names its target in text, and SQLite keeps an id in bytes.
+	let about = |id: &str| {
+		if sqlite {
+			format!("REPLACE(staff.target_id, '-', '') = LOWER(HEX({id}))")
+		} else {
+			format!("staff.target_id = CAST({id} AS text)")
+		}
 	};
+	let (winner, attempt) = (about("p.account_id"), about("p.attempt_id"));
+	let against = DECIDED_AGAINST.join("', '");
 	let mut args = vec![
 		Value::Timestamp(now),
 		Value::Timestamp(now + AHEAD),
@@ -57,7 +66,7 @@ async fn due(
 	}
 	// A creator who ends a reward early brings its refund date forward, and the
 	// payout keeps the old one. One that was earned just now brings no reminder, but
-	// it can be the first to end.
+	// it can be the first to end. One that `StaffDecisions` keeps needs no wallet.
 	let rows = db
 		.fetch(Statement {
 			sql: format!(
@@ -65,12 +74,18 @@ async fn due(
 			 FROM reward_payouts p
 			 JOIN reward_pools pool ON pool.id = p.pool_id
 			 JOIN accounts a ON a.id = p.account_id
-			 WHERE p.status = 'awaitingWallet' AND p.recipient_wallet IS NULL
+			 WHERE a.emails_about_results
+			   AND p.status = 'awaitingWallet' AND p.recipient_wallet IS NULL
 			   AND pool.status IN ('funded', 'ended')
 			   AND p.payable_until > {bind}1 AND pool.refund_after > {bind}1
 			   AND (p.payable_until <= {bind}2 OR pool.refund_after <= {bind}2)
 			   AND (a.wallet_reminded_at IS NULL OR a.wallet_reminded_at <= {bind}3)
 			   AND NOT EXISTS (SELECT 1 FROM payout_wallets w WHERE w.account_id = p.account_id)
+			   AND NOT EXISTS (
+			     SELECT 1 FROM moderation_cases staff
+			     WHERE staff.status IN ('{against}')
+			       AND ((staff.target_kind = 'account' AND {winner})
+			         OR (staff.target_kind = 'attempt' AND {attempt})))
 			   {only}
 			 GROUP BY p.account_id HAVING MIN(p.created_at) <= {bind}4"
 			),
@@ -153,7 +168,7 @@ pub async fn tell_winner(
 	now: Timestamp,
 ) -> rpc::Result<()> {
 	let db = &db.system("remind somebody to link a wallet");
-	// They may have linked one since this was queued.
+	// They may have linked one since this was queued, or turned these emails off.
 	let Some((_, ends)) = due(db, Some(account), now).await?.pop() else {
 		return Ok(());
 	};
@@ -177,9 +192,10 @@ fn email(to: String, ends: Timestamp, origin: &str) -> Mail {
 	let text = format!(
 		"You earned a reward with Verily, and it's waiting for a wallet.\n\n\
 		 Link one before {ends}. After that, the reward can't be paid any more.\n\n\
-		 You need Verily on an Android phone with a Solana wallet app: {origin}/me\n\n\
+		 To link one, open Verily on an Android phone with a Solana wallet app, and go to \
+		 Me.\n\n\
 		 Verily never asks for your wallet's secret words.\n\n\
-		 You can turn these emails off on that page.\n"
+		 You can turn these emails off here: {origin}/me\n"
 	);
 	Mail::plain(to, "Link a wallet to get your reward", text)
 }

@@ -845,9 +845,12 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     again before it sends, because they may have linked a wallet meanwhile. The
     time is stored on their account once an email went out. Somebody who can't be
     emailed gets one job a day until the reward ends.
-  - One that was earned less than a day before it ends gets none. Neither does one
-    that a reviewer holds.
-  - The setting for later results turns these off and on too.
+  - One that was earned less than a day before it ends brings none by itself. It
+    can still be the first that ends, which the reminder about another one names.
+  - One that a reviewer holds brings none. Neither does one that staff keep from
+    being paid, because they hold or removed the attempt or the winner's account.
+  - The setting for later results turns these off and on too. Somebody who turns
+    them on again gets the next one that's due.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of

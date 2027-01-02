@@ -1038,6 +1038,9 @@ pub(super) async fn held_attempts(
 	Ok(held)
 }
 
+/// The states of a case in which staff decided against its target.
+pub(crate) const DECIDED_AGAINST: [&str; 3] = ["held", "removed", "appealed"];
+
 /// What staff decided about a payout's winner, their attempt and its proof.
 pub(crate) struct StaffDecisions;
 
@@ -1048,10 +1051,9 @@ impl PayoutGate for StaffDecisions {
 	/// creator gets back what isn't paid in time and could file one. Neither
 	/// does a hold on the action, which isn't the winner's fault.
 	async fn keeps(&self, tx: &Tx, payout: &RewardPayoutRow) -> Result<bool, DbError> {
-		let decided = ["held", "removed", "appealed"];
 		ModerationCaseRow::query()
 			.filter(|row| {
-				row.status.in_list(decided)
+				row.status.in_list(DECIDED_AGAINST)
 					& ((row.target_kind.eq("account")
 						& row.target_id.eq(payout.account_id.to_string()))
 						| (row.target_kind.eq("attempt")
@@ -1330,7 +1332,7 @@ pub async fn list_my_moderation_cases(
 		}
 	};
 	let mut rows = owned()
-		.filter(|row| row.status.in_list(["held", "removed", "appealed"]))
+		.filter(|row| row.status.in_list(DECIDED_AGAINST))
 		.all(cx.db())
 		.await
 		.map_err(db)?;
