@@ -35,6 +35,7 @@ use super::attempts::latest_decision;
 use super::attempts::status_of;
 use super::catalogue::accepts_proof;
 use super::db;
+use super::external::asked_app;
 use super::external::unconfirmable;
 use super::moderation::is_action_safety_held;
 use super::name;
@@ -90,11 +91,12 @@ pub(super) async fn appeal_answers(
 /// One attempt as the person who made it sees it, with the `answer` to its
 /// appeal from [`appeal_answers`].
 pub(super) async fn attempt_row(
-	connection: &impl Read,
+	cx: &rpc::QueryCx,
 	attempt: &Attempt,
 	action: Option<&ActionRow>,
 	answer: Option<String>,
 ) -> rpc::Result<AttemptRow> {
+	let connection = cx.db();
 	let status = status_of(&attempt.status);
 	let appeal = Appeal::query()
 		.filter(|row| row.attempt_id.eq(attempt.id))
@@ -123,6 +125,15 @@ pub(super) async fn attempt_row(
 		}
 		None => (None, false),
 	};
+	let waiting_for = if status == AttemptStatus::CollectingEvidence {
+		// Whether it can answer also depends on its creator's account.
+		let system = connection
+			.connection()
+			.system("see whether an App can still answer");
+		asked_app(&system, attempt).await?
+	} else {
+		None
+	};
 	Ok(AttemptRow {
 		id: attempt.id.to_string(),
 		action_id: action
@@ -141,6 +152,7 @@ pub(super) async fn attempt_row(
 		reason,
 		no_reward: no_reward(attempt),
 		can_continue,
+		waiting_for,
 	})
 }
 

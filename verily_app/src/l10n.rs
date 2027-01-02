@@ -407,6 +407,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{appName} didn't confirm it`
 	fn action_pull_rejected_title(&self, app_name: &str) -> String;
+	/// Button under actionPullWaitingTitle on an action's page. It opens the page that changes as soon as the App has answered.
+	///
+	/// `Check for an answer`
+	fn action_pull_see_answer(&self) -> &'static str;
 	/// Pull check status when the App did not answer within a day and the proof was not accepted.
 	///
 	/// `{appName} never answered`
@@ -419,7 +423,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{appName} is checking and will confirm on its own. You can leave this page; it updates when {appName} answers.`
 	fn action_pull_waiting_body(&self, app_name: &str) -> String;
-	/// The App said it is still deciding.
+	/// An App has to answer: the title of the page after it said that it is still deciding, and where an attempt stands in Me and on its action's page.
 	///
 	/// `Waiting for {appName}`
 	fn action_pull_waiting_title(&self, app_name: &str) -> String;
@@ -7618,6 +7622,9 @@ impl Messages for En {
 	}
 	fn action_pull_rejected_title(&self, app_name: &str) -> String {
 		format!("{app_name} didn't confirm it")
+	}
+	fn action_pull_see_answer(&self) -> &'static str {
+		"Check for an answer"
 	}
 	fn action_pull_unanswered_title(&self, app_name: &str) -> String {
 		format!("{app_name} never answered")

@@ -281,6 +281,27 @@ async fn latest_check(
 		.await?)
 }
 
+/// The name of the App that they asked about this attempt, while its answer still
+/// counts. That's also once the attempt takes no new proof, but not once the App's
+/// time is up and only the sweep has yet to say so.
+pub(super) async fn asked_app(db: &impl Read, attempt: &Attempt) -> rpc::Result<Option<String>> {
+	let pending = VerilyAppPullCheckRow::query()
+		.filter(|row| row.attempt_id.eq(attempt.id) & row.status.eq("pending"))
+		.filter(|row| row.created_at.gt(Utc::now() - PULL_LIFETIME))
+		.order_by(|row| row.created_at.desc())
+		.order_by(|row| row.id.desc())
+		.first(db)
+		.await?;
+	let Some(check) = pending else {
+		return Ok(None);
+	};
+	match pull_target(db, &check).await {
+		Ok((_, app, _)) => Ok(Some(app.name)),
+		Err(error) if error.status() >= 500 || error.is_contended() => Err(error),
+		Err(_) => Ok(None),
+	}
+}
+
 /// Phone proof returns None. For app proof the name is public, but an
 /// unlinked participant gets no status until they connect their account.
 ///

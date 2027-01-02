@@ -60,6 +60,7 @@ use verily_app::ops::ListAppDeliveries;
 use verily_app::ops::ListAppProofRequests;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::ListMyApps;
+use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::PauseAction;
 use verily_app::ops::PublishAction;
@@ -2425,6 +2426,27 @@ impl Asked {
 		Ok(known.map(|(_, phase)| phase))
 	}
 
+	/// The App that Me says they wait for, and whether they can go on by themselves.
+	async fn waits(&self) -> (Option<String>, bool) {
+		let mine = ListMyAttempts {};
+		let mine = self.world.call(&self.walker.identity, mine).await.unwrap();
+		let mut mine = mine.into_iter();
+		let mine = mine.find(|row| row.id == self.opened.attempt_id).unwrap();
+		(mine.waiting_for, mine.can_continue)
+	}
+
+	/// The App that the action's own page says they wait for, and whether it says
+	/// when they can do it again.
+	async fn page_waits(&self) -> (Option<String>, bool) {
+		let mut action_id = String::new();
+		self.change_action(|action| action_id = action.id.to_string())
+			.await;
+		let read = GetAction { action_id };
+		let page = self.world.call(&self.walker.identity, read).await.unwrap();
+		let waiting_for = page.mine.and_then(|mine| mine.waiting_for);
+		(waiting_for, page.again_at.is_some())
+	}
+
 	/// Changes the action's row, standing in for time or a creator.
 	async fn change_action(&self, change: impl FnOnce(&mut ActionRow)) {
 		let sys = self.world.db.system("change an action in a test");
@@ -2983,6 +3005,105 @@ async fn what_an_app_was_asked_in_time_counts_whenever_it_answers() {
 			let page = asked.page().await.unwrap();
 			assert_eq!(page, Some(AppProofPhase::Outcome(attempt)), "{case}");
 		}
+	}
+}
+
+/// Me can't say "Not finished" about what an App is still asked.
+#[tokio::test]
+async fn me_names_the_app_that_can_still_answer() {
+	let hiker = || Some("hiker".to_owned());
+	let again = asked().await;
+	// Noon there, so that the day doesn't end meanwhile.
+	let noon = zone_at(Utc::now(), 12);
+	let today = local_date(&noon, Utc::now()).to_string();
+	again
+		.change_action(|action| {
+			action.recurrence = "daily".into();
+			action.time_zone = noon;
+		})
+		.await;
+	Attempt::update()
+		.filter(|attempt| attempt.participant_id.eq(again.walker.account()))
+		.set(|attempt| attempt.period_key, today)
+		.run(&again.world.db.system("make it today's attempt in a test"))
+		.await
+		.unwrap();
+	assert_eq!(again.waits().await, (hiker(), true));
+	assert_eq!(again.page_waits().await, (hiker(), true));
+	// The App can't be reached, so they have to ask once more.
+	again.call(12, Ok((500, ""))).await.unwrap();
+	assert_eq!(again.waits().await, (None, true));
+	assert_eq!(again.page_waits().await, (None, false));
+
+	// Only a few minutes may pass before the sweep ends such a question.
+	let tick = chrono::Duration::minutes(1);
+	for (left, app) in [(tick, hiker()), (-tick, None)] {
+		let asked = asked().await;
+		asked.asked_at(hours_ago(24) + left).await;
+		assert_eq!(asked.waits().await.0, app, "{left}");
+	}
+
+	for since in OVER.into_iter().chain([Since::Full]) {
+		for said in [ACCEPTED, PENDING] {
+			let asked = asked().await;
+			let then = hours_ago(5);
+			asked.asked_before(then, since).await;
+			assert_eq!(asked.waits().await, (hiker(), false), "{since:?}");
+			asked.call(1, said).await.unwrap();
+			if said == PENDING {
+				assert_eq!(asked.waits().await, (hiker(), false), "{since:?}");
+				let answer = asked.confirmed("evt:late", then).await;
+				read(answer, StatusCode::ACCEPTED).await;
+			}
+			assert_eq!(asked.waits().await, (None, false), "{since:?}");
+		}
+	}
+}
+
+/// Whoever can't answer any more is nobody to wait for. That says nothing about
+/// another App, and doesn't take the list away.
+#[tokio::test]
+async fn me_waits_for_no_app_that_cannot_answer() {
+	for stop in ["unlinked", "App turned off", "held", "creator locked out"] {
+		let asked = asked().await;
+		let world = &asked.world;
+		let other = world.person("rower@example.test").await;
+		let app = register(world, &other, "rower").await;
+		let action = pull_action(world, &other, &app).await;
+		let opened = begin(world, &asked.walker, &action).await;
+		link(world, &asked.walker, &app, "member").await;
+		let walker = &asked.walker.identity;
+		world.call(walker, ask(&opened)).await.unwrap();
+		match stop {
+			"unlinked" => asked.unlink().await,
+			"held" => hold(world, &asked.owner, "attempt", &asked.opened.attempt_id).await,
+			"creator locked out" => {
+				let sys = world.db.system("disable an account in a test");
+				sys.execute(Statement::new(
+					"UPDATE auth_accounts SET disabled_at = $1 WHERE id = $2",
+					vec![
+						leptoskit_db::Value::Timestamp(Utc::now()),
+						leptoskit_db::Value::Uuid(asked.owner.account().uuid()),
+					],
+				))
+				.await
+				.unwrap();
+			}
+			_ => {
+				let off = UpdateApp {
+					app_id: asked.app.app.id.clone(),
+					name: "hiker".into(),
+					webhook_url: None,
+					active: false,
+				};
+				world.call(&asked.owner.identity, off).await.unwrap();
+			}
+		}
+		assert_eq!(asked.waits().await.0, None, "{stop}");
+		let mine = world.call(walker, ListMyAttempts {}).await.unwrap();
+		assert_eq!(mine.len(), 2, "{stop}");
+		let other = mine.into_iter().find(|row| row.id == opened.attempt_id);
+		assert!(other.unwrap().waiting_for.is_some(), "{stop}");
 	}
 }
 

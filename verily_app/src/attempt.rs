@@ -36,6 +36,7 @@ use crate::ops::GetAction;
 use crate::ops::ListMyAttempts;
 use crate::ops::ListMyPayouts;
 use crate::ops::SubmitAppeal;
+use crate::routes::Capture;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::state::mutation;
@@ -81,13 +82,13 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 			chrome::Chip(Role::Review, l10n.attempt_status_pending_review(), seed + 1)
 		}
 		AttemptStatus::CollectingEvidence | AttemptStatus::Verifying => chrome::ProofRow::builder()
-			.text(
-				if row.status == AttemptStatus::CollectingEvidence && !row.can_continue {
-					l10n.attempt_status_unfinished()
-				} else {
-					status_name(row.status)
-				},
-			)
+			.text(match &row.waiting_for {
+				Some(app) => l10n.action_pull_waiting_title(app),
+				None if row.status == AttemptStatus::CollectingEvidence && !row.can_continue => {
+					l10n.attempt_status_unfinished().to_owned()
+				}
+				None => status_name(row.status).to_owned(),
+			})
 			.outcome(chrome::Outcome::Open)
 			.seed(seed + 1)
 			.build(),
@@ -220,17 +221,32 @@ pub(crate) fn won(attempt_id: &str) -> Option<PayoutRow> {
 		.find(|row| row.attempt_id.as_deref() == Some(attempt_id))
 }
 
-/// The person's finished attempt on the action's own page.
+/// The person's attempt on the action's own page, once it asks nothing more of
+/// them. While it waits for an App, the page of its `proof` says when that answers.
 #[component]
-pub(crate) fn Finished(row: AttemptRow, navigation: Navigation) -> Element {
+pub(crate) fn Done(row: AttemptRow, proof: Option<String>, navigation: Navigation) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
-	let next = match row.status {
-		AttemptStatus::Verifying => Some(l10n.action_checking_body()),
-		AttemptStatus::PendingReview => Some(l10n.action_review_body()),
+	let next = match (row.status, &row.waiting_for) {
+		(AttemptStatus::Verifying, _) => Some(l10n.action_checking_body().to_owned()),
+		(AttemptStatus::PendingReview, _) => Some(l10n.action_review_body().to_owned()),
+		(_, Some(app)) => Some(l10n.action_pull_waiting_body(app)),
 		_ => None,
 	};
 	let emailed = emails::later_result(next.is_some());
+	let asked = row.waiting_for.is_some();
+	let wait = proof.filter(|_| asked).map(|requirement| {
+		let page = Route::Capture(Capture {
+			attempt: row.id.clone(),
+			requirement,
+		});
+		let navigation = navigation.clone();
+		chrome::Quiet::builder()
+			.label(l10n.action_pull_see_answer())
+			.on_press(move || navigation.navigate(page.clone()))
+			.seed(seed + 7)
+			.build()
+	});
 	let payout = (row.status == AttemptStatus::Verified)
 		.then(|| won(&row.id))
 		.flatten();
@@ -251,6 +267,7 @@ pub(crate) fn Finished(row: AttemptRow, navigation: Navigation) -> Element {
 			.with(standing(&row, seed))
 			.with(next.map(chrome::Muted))
 			.with(emailed.map(chrome::Muted))
+			.with(wait)
 			.with(payout.map(|payout| self::payout(&payout, seed)))
 			.with(wallet),
 	)
@@ -428,6 +445,7 @@ mod tests {
 			reason: None,
 			no_reward: None,
 			can_continue: false,
+			waiting_for: None,
 		}
 	}
 
@@ -927,26 +945,41 @@ mod tests {
 	}
 
 	#[test]
-	fn a_finished_attempt_that_waits_says_that_an_email_comes() {
+	fn an_attempt_that_waits_says_that_an_email_comes() {
 		let l10n = L10n::new(&[]);
-		for (status, wait) in [
-			(AttemptStatus::Verifying, Some(l10n.action_checking_body())),
+		let asked = l10n.action_pull_waiting_body("Trail Log");
+		for (status, app, wait) in [
+			(
+				AttemptStatus::Verifying,
+				None,
+				Some(l10n.action_checking_body()),
+			),
 			(
 				AttemptStatus::PendingReview,
+				None,
 				Some(l10n.action_review_body()),
 			),
-			(AttemptStatus::CollectingEvidence, None),
-			(AttemptStatus::Verified, None),
-			(AttemptStatus::Rejected, None),
-			(AttemptStatus::CapacityReached, None),
+			(
+				AttemptStatus::CollectingEvidence,
+				Some("Trail Log"),
+				Some(asked.as_str()),
+			),
+			(AttemptStatus::CollectingEvidence, None, None),
+			(AttemptStatus::Verified, None, None),
+			(AttemptStatus::Rejected, None, None),
+			(AttemptStatus::CapacityReached, None, None),
 		] {
 			assert_tells_who_waits(wait, |client| {
 				let client = client.clone();
-				let row = AttemptRow { status, ..row() };
+				let row = AttemptRow {
+					status,
+					waiting_for: app.map(str::to_owned),
+					..row()
+				};
 				let navigation = Navigation::new(Route::Do);
 				tester(move || {
 					client.provide();
-					Finished(row.clone(), navigation.clone())
+					Done(row.clone(), Some("proof".into()), navigation.clone())
 				})
 			});
 		}
@@ -1022,7 +1055,7 @@ mod tests {
 				ListMyPayouts {}.into(),
 				vec![other, mine],
 			);
-			Finished(row.clone(), navigation.clone())
+			Done(row.clone(), None, navigation.clone())
 		});
 		assert!(
 			ui.find(&Finder::text("Add a wallet to receive 5 USDC"))

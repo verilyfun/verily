@@ -329,7 +329,9 @@ pub(crate) fn AttemptTile(navigation: Navigation, row: AttemptRow) -> Element {
 			.child(chrome::Title(name)),
 		None => chrome::Title(name),
 	};
-	let carry_on = open.filter(|_| row.can_continue).map(|open| {
+	// While an App has to answer, there's nothing to do.
+	let goes_on = row.can_continue && row.waiting_for.is_none();
+	let carry_on = open.filter(|_| goes_on).map(|open| {
 		chrome::Quiet::builder()
 			.label(l10n.me_attempt_continue())
 			.on_press(open)
@@ -411,6 +413,7 @@ mod tests {
 			reason: None,
 			no_reward: None,
 			can_continue: false,
+			waiting_for: None,
 		}
 	}
 
@@ -504,6 +507,25 @@ mod tests {
 			let offered = shown.find_all(&button("Carry on")).len();
 			assert_eq!(offered, usize::from(can_continue), "{says}");
 			// Its page says why.
+			assert!(shown.find(&button("Visit the market")).is_ok());
+		}
+	}
+
+	#[test]
+	fn an_attempt_that_waits_for_an_app_names_it_and_asks_for_nothing() {
+		// The App can still answer once the attempt takes no new proof.
+		for can_continue in [true, false] {
+			let shown = tile(AttemptRow {
+				status: AttemptStatus::CollectingEvidence,
+				can_continue,
+				waiting_for: Some("Trail Log".into()),
+				action_id: Some("the-action".into()),
+				..row(AppealStatus::Unavailable)
+			});
+			assert!(shown.find(&Finder::text("Waiting for Trail Log")).is_ok());
+			for other in ["Not finished", "In progress", "Carry on"] {
+				assert!(!shown.tree().contains(other), "{other}");
+			}
 			assert!(shown.find(&button("Visit the market")).is_ok());
 		}
 	}
