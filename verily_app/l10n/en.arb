@@ -2363,11 +2363,11 @@
   "@appsReasonOutOfRange": {
     "description": "Reason: occurredAt was outside the accepted range."
   },
-  "appsReasonOutsidePeriod": "It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends.",
+  "appsReasonOutsidePeriod": "It happened on another day in the action's time zone. “occurredAt” is when they did it, not when you send it. An event without “attempt” has to come within two hours after that day.",
   "@appsReasonOutsidePeriod": {
-    "description": "Reason: occurredAt was outside the current daily period and its grace."
+    "description": "Reason: occurredAt was outside the current daily period and its grace, or on another day than the attempt it names. “occurredAt” and “attempt” are names of fields."
   },
-  "appsReasonOutsideWindow": "It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events.",
+  "appsReasonOutsideWindow": "It happened before this person had linked your App and started the action, or the action wasn't open. While it's paused or full, it only takes answers to what Verily asked.",
   "@appsReasonOutsideWindow": {
     "description": "Reason: occurredAt was before the link, the start or the action's dates, or after them, or the action is paused, full or ended."
   },

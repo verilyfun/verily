@@ -44,6 +44,7 @@ use verily_shared::EvidenceDecisionStatus;
 use super::Backend;
 use super::accounts_table;
 use super::amount_label;
+use super::attempts::PROOF_RECEIVED_AT;
 use super::attempts::allows_unsigned_capture;
 use super::attempts::decisions_on;
 use super::attempts::proof_matches;
@@ -79,6 +80,7 @@ use crate::schema::NewAppealResolutionRow;
 use crate::schema::NewModerationAuditRow;
 use crate::schema::NewModerationCaseRow;
 use crate::schema::Reviewer;
+use crate::schema::VerilyAppPullCheckRow;
 use crate::schema::VerilyAppRow;
 
 /// Checks whether an action is currently hidden by an active moderation hold.
@@ -680,6 +682,7 @@ struct AppealedProof {
 	kind: String,
 	has_file: bool,
 	is_signed: bool,
+	/// Its [`PROOF_RECEIVED_AT`].
 	received_at: DateTime<Utc>,
 	/// Every decision on it, the newest first.
 	history: Vec<EvidenceDecision>,
@@ -727,11 +730,11 @@ impl AppealProofs {
 			.join(", ");
 		let rows = Statement::new(
 			format!(
-				"SELECT attempt_id, id, requirement_key, provenance_level, kind,
+				"SELECT proof.attempt_id, proof.id, requirement_key, provenance_level, kind,
 				 CASE WHEN storage_path IS NULL OR storage_version_id IS NULL THEN 0 ELSE 1 END,
 				 CASE WHEN capture_signature IS NULL OR capture_signature = '' THEN 0 ELSE 1 END,
-				 submitted_at
-				 FROM evidence WHERE attempt_id IN ({listed})"
+				 {PROOF_RECEIVED_AT}
+				 FROM evidence proof WHERE proof.attempt_id IN ({listed})"
 			),
 			attempts
 				.iter()
@@ -739,6 +742,7 @@ impl AppealProofs {
 				.collect(),
 		)
 		.reads::<Evidence>()
+		.reads::<VerilyAppPullCheckRow>()
 		.fetch(connection)
 		.await
 		.map_err(db)?;
@@ -887,7 +891,7 @@ impl AppealProofs {
 		rejected.ok_or_else(|| rpc::Error::conflict("notRejected"))
 	}
 
-	/// When the server had all of the proof, if the attempt lacks nothing else to
+	/// From when all of the proof counts, if the attempt lacks nothing else to
 	/// verify once the refused proof is accepted.
 	///
 	/// Settling asks the same, and the abuse gate besides. That one compares the

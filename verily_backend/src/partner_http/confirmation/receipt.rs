@@ -90,7 +90,7 @@ impl Rejection {
 			Self::PullRequiresAttempt => "Name the attempt you are answering.",
 			Self::NoOpenPullCheck => "No pending check for that attempt.",
 			Self::EventAge => "The event time is out of range.",
-			Self::EventPeriod => "The event is outside the current period and its two-hour grace.",
+			Self::EventPeriod => "The event is outside the period it could count for.",
 			Self::EventWindow => "The event is outside the eligible window.",
 			Self::AttemptClosed => "The attempt is closed.",
 		}

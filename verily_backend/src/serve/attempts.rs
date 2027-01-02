@@ -1863,7 +1863,7 @@ async fn settle_in_transaction(
 	if matches!(
 		status,
 		AttemptStatus::Verified | AttemptStatus::Rejected | AttemptStatus::CapacityReached
-	) && last_act_at(connection, &proofs)
+	) && proof_received_at(connection, &proofs)
 		.await?
 		.is_some_and(|at| now - at >= STILL_LOOKING)
 	{
@@ -1963,62 +1963,41 @@ pub(crate) async fn notify_attempt_outcome(
 	crate::events::attempt_settled(connection, action, attempt).await
 }
 
-/// When the server stored the last of `proofs`, or `None` without any.
+/// From when a proof counts, as SQL about a row of `evidence` named `proof`.
 ///
-/// Proof is stored once, with its digest, and never replaced, so this is when
-/// the server had what the decision rests on. `captured_at` can come from the
-/// phone, and the attempt's own `submitted_at` is when it was first settled.
+/// Proof is stored once, with its digest, and never replaced, so that's when the
+/// server stored it. `captured_at` can come from the phone, and the attempt's own
+/// `submitted_at` is when it was first settled. An App's proof is stored when the
+/// App answers. If that person asked for it, it counts from when they last asked,
+/// and what the App says about the time never matters.
+pub(super) const PROOF_RECEIVED_AT: &str = "COALESCE(
+	 (SELECT MAX(asked.created_at) FROM verily_app_pull_checks asked
+	  WHERE asked.attempt_id = proof.attempt_id
+	  AND asked.requirement_id = proof.requirement_key),
+	 proof.submitted_at)";
+
+/// The latest [`PROOF_RECEIVED_AT`] of `proofs`, or `None` without any.
+///
 /// Read by id: a creator answering an appeal has no general access to proof.
 pub(super) async fn proof_received_at(
 	connection: &impl Read,
 	proofs: &[Id<Evidence>],
 ) -> rpc::Result<Option<DateTime<Utc>>> {
-	latest_of(
-		connection,
-		proofs,
-		"SELECT submitted_at FROM evidence WHERE id = $1",
-	)
-	.await
-}
-
-/// When somebody last did something for `proofs`, or `None` without any.
-///
-/// For most proof that's when it was stored. An App's is stored when the App
-/// answers, so if they asked for it, this is when they last asked.
-async fn last_act_at(
-	connection: &impl Read,
-	proofs: &[Id<Evidence>],
-) -> rpc::Result<Option<DateTime<Utc>>> {
-	latest_of(
-		connection,
-		proofs,
-		"SELECT COALESCE(
-			 (SELECT MAX(asked.created_at) FROM verily_app_pull_checks asked
-			  WHERE asked.attempt_id = proof.attempt_id
-			  AND asked.requirement_id = proof.requirement_key),
-			 proof.submitted_at)
-		 FROM evidence proof WHERE proof.id = $1",
-	)
-	.await
-}
-
-/// The latest of the times that `time_of` reads, one for each of `proofs`.
-async fn latest_of(
-	connection: &impl Read,
-	proofs: &[Id<Evidence>],
-	time_of: &str,
-) -> rpc::Result<Option<DateTime<Utc>>> {
 	let mut latest = None;
 	for proof in proofs {
 		let rows = connection
-			.fetch(Statement::new(time_of, vec![Value::Uuid(proof.uuid())]))
+			.fetch(Statement::new(
+				format!("SELECT {PROOF_RECEIVED_AT} FROM evidence proof WHERE proof.id = $1"),
+				vec![Value::Uuid(proof.uuid())],
+			))
 			.await
 			.map_err(db)?;
-		let Some([time]) = rows.first().map(Vec::as_slice) else {
+		let Some([received]) = rows.first().map(Vec::as_slice) else {
 			return Err(rpc::Error::retry("backendUnavailable"));
 		};
-		let time = DateTime::<Utc>::from_value(time.clone()).map_err(|error| db(error.into()))?;
-		latest = latest.max(Some(time));
+		let received =
+			DateTime::<Utc>::from_value(received.clone()).map_err(|error| db(error.into()))?;
+		latest = latest.max(Some(received));
 	}
 	Ok(latest)
 }

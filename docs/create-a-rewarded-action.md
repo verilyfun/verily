@@ -550,7 +550,8 @@ it counts and earns the reward.
 
 Select **Pause** on the action in **Create**. Nobody can start it, and people
 who are partway through can't send more proof. Proof they've already sent is
-still checked and can still be paid. Select **Publish** to open it again.
+still checked and can still be paid. That includes what they've already asked
+your App, if it answers within 24 hours. Select **Publish** to open it again.
 
 Pausing doesn't move the reward or change its dates.
 
@@ -579,6 +580,11 @@ twice, unless they turned these emails off. Somebody who earns the reward less
 than a day before that date may get no email, so they have to link a wallet by
 themselves.
 
+If your App confirms the action and you chose **Verily asks it**, what counts is
+when somebody last selected **I did it**. Your App then has 24 hours to answer,
+also after the reward has ended. If you chose **It tells Verily**, the App's
+confirmation has to arrive before the reward ends.
+
 In the example, payouts end on 31 January 2027 at 23:59 and the refund date is
 7 February 2027 at the same time.
 
@@ -592,6 +598,9 @@ funded the reward, on an Android phone.
    already has can still be paid, and you can take back the rest after the
    number of days you chose.
 3. Select **End the reward** and approve it in your wallet.
+
+Somebody who asked your App before that can still be paid too, if it answers
+within 24 hours of being asked.
 
 **You can't undo this, even if you then decline in your wallet.** Verily stops
 offering the reward first and asks your wallet second. If you decline, the card

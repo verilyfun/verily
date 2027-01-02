@@ -1335,6 +1335,15 @@ impl Heard {
 		}
 	}
 
+	/// An answer that came after its check was given up, so it doesn't count.
+	fn too_late() -> Self {
+		Self {
+			code: Some(200),
+			failure: Some("withheld"),
+			verdict: None,
+		}
+	}
+
 	/// Keeps it on the check, for the App's page, as call number `calls`. That's
 	/// for a call without a verdict. [`finish_pull`] keeps a verdict.
 	///
@@ -1495,6 +1504,11 @@ async fn finish_pull(
 						status = "pending";
 						answer = Some("pending");
 					}
+					// Every call failed, and they can't ask again.
+					None if external::is_over(&tx, &attempt).await? => {
+						status = "rejected";
+						decision = Some((attempt, AppDecision::Expired));
+					}
 					None => {}
 				}
 			}
@@ -1534,13 +1548,7 @@ async fn finish_pull(
 	};
 	let changed = update.run(&tx).await?;
 	if changed == 0 && verdict.is_some() {
-		// It was given up while the App was answering, so the answer didn't count.
-		let heard = Heard {
-			code: Some(200),
-			failure: Some("withheld"),
-			verdict: None,
-		};
-		heard.record(&tx, row.id, calls).await?;
+		Heard::too_late().record(&tx, row.id, calls).await?;
 	}
 	if changed == 1
 		&& let Some((mut attempt, outcome)) = decision
@@ -1564,7 +1572,7 @@ async fn finish_pull(
 }
 
 /// Lets somebody who left know that their App can't be asked any more. The attempt
-/// goes on without a result, so nothing else tells them.
+/// can go on without a result, so nothing else tells them.
 async fn email_about_no_answer(tx: &Tx, row: &VerilyAppPullCheckRow) -> rpc::Result<()> {
 	if row.created_at + result_mail::STILL_LOOKING > Utc::now() {
 		return Ok(());

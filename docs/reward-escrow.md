@@ -176,9 +176,11 @@ sequenceDiagram
   when the pool was funded (even if the creator has since ended it early), every
   required proof reached the server at or before `expires_at`, and
   `refund_after` has not come. The time is the server's own record of storing
-  each proof; for a partner app, of its confirmation arriving. A time reported
-  by a phone or a partner is never used, and proof cannot be replaced once it is
-  sent. Later proof can still verify the attempt, but earns nothing.
+  each proof. What a partner app answers counts from when the person last asked
+  it, because the app has 24 hours for that. What it confirms without being asked
+  counts from when that arrived. A time reported by a phone or a partner is never
+  used, and proof cannot be replaced once it is sent. Later proof can still
+  verify the attempt, but earns nothing.
 - **An early end does not stop a release.** A reserved payout is still released
   until `refund_after`, by both the server's date and the escrow's, whether or
   not the creator signed `EndEarly`. While the pool is funded, the escrow may

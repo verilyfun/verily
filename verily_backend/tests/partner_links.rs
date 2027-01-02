@@ -2404,11 +2404,79 @@ impl Asked {
 
 	/// The App confirms what it said is pending.
 	async fn confirm(&self) {
+		let answer = self.confirmed("evt:walk-1", Utc::now()).await;
+		read(answer, StatusCode::ACCEPTED).await;
+	}
+
+	/// What the App hears when it confirms that attempt and says when it happened.
+	async fn confirmed(&self, event_id: &str, occurred: chrono::DateTime<Utc>) -> Response {
 		let mut body = event(&self.subject);
+		body["eventId"] = json!(event_id);
 		body["action"] = json!("pull-walk");
 		body["attempt"] = json!(self.opened.attempt_id);
-		let answer = deliver(&self.world, &self.app, &body).await;
-		read(answer, StatusCode::ACCEPTED).await;
+		body["occurredAt"] = json!(occurred.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+		deliver(&self.world, &self.app, &body).await
+	}
+
+	/// What the page of their proof says.
+	async fn page(&self) -> leptoskit_rpc::Result<Option<AppProofPhase>> {
+		let status = status(&self.opened);
+		let known = self.world.call(&self.walker.identity, status).await?;
+		Ok(known.map(|(_, phase)| phase))
+	}
+
+	/// Changes the action's row, standing in for time or a creator.
+	async fn change_action(&self, change: impl FnOnce(&mut ActionRow)) {
+		let sys = self.world.db.system("change an action in a test");
+		let mut action = ActionRow::query().one(&sys).await.unwrap();
+		change(&mut action);
+		action.save(&sys).await.unwrap();
+	}
+
+	/// They asked at `then`, an hour after they linked the App and started, and
+	/// after that the attempt stopped taking new proof.
+	async fn asked_before(&self, then: chrono::DateTime<Utc>, since: Since) {
+		let sys = self.world.db.system("put an attempt into the past");
+		let before = then - chrono::Duration::hours(1);
+		let hour_later = then + chrono::Duration::hours(1);
+		let mut period = "once".to_owned();
+		self.asked_at(then).await;
+		VerilyAppLinkRow::update()
+			.filter(|l| l.account_id.eq(self.walker.account()))
+			.set(|l| l.created_at, before)
+			.run(&sys)
+			.await
+			.unwrap();
+		self.change_action(|action| {
+			action.published_at = Some(before);
+			match since {
+				Since::DayOver(hours) => {
+					let now = Utc::now();
+					let zone = zone_at(now, hours);
+					let day = local_date(&zone, then);
+					assert_eq!(Some(day), local_date(&zone, now).pred_opt());
+					assert_eq!(day, local_date(&zone, before));
+					period = day.to_string();
+					action.recurrence = "daily".into();
+					action.time_zone = zone;
+				}
+				Since::Closed => action.closes_at = Some(hour_later),
+				Since::Completed => action.status = "completed".into(),
+				Since::Paused => action.status = "paused".into(),
+				Since::Full => {
+					action.max_verified_completions = Some(1);
+					action.verified_completions = 1;
+				}
+			}
+		})
+		.await;
+		Attempt::update()
+			.filter(|a| a.participant_id.eq(self.walker.account()))
+			.set(|a| a.started_at, before)
+			.set(|a| a.period_key, period)
+			.run(&sys)
+			.await
+			.unwrap();
 	}
 
 	/// Whether an email about a result is due to whoever asked.
@@ -2422,10 +2490,40 @@ impl Asked {
 	async fn a_day_later(&self) {
 		self.asked_at(Utc::now() - chrono::Duration::hours(25))
 			.await;
+		self.sweep().await;
+	}
+
+	/// Ends what can't be answered any more, and returns how much that was.
+	async fn sweep(&self) -> usize {
 		verily_backend::jobs::run_pull_check_sweep(&self.world.db, &self.world.backend)
 			.await
-			.unwrap();
+			.unwrap()
 	}
+}
+
+/// Why an attempt takes no new proof any more, although its App was asked before.
+#[derive(Clone, Copy, Debug)]
+enum Since {
+	/// The day of a daily action ended this many hours ago, and up to one more.
+	DayOver(u32),
+	Closed,
+	Completed,
+	Paused,
+	Full,
+}
+
+/// Each one that leaves room for another completion. A confirmation without
+/// `attempt` has two hours after the end of a day, so one day is over for longer.
+const OVER: [Since; 5] = [
+	Since::DayOver(0),
+	Since::DayOver(3),
+	Since::Closed,
+	Since::Completed,
+	Since::Paused,
+];
+
+fn hours_ago(hours: i64) -> chrono::DateTime<Utc> {
+	Utc::now() - chrono::Duration::hours(hours)
 }
 
 fn state(
@@ -2811,7 +2909,7 @@ async fn a_question_given_up_just_after_its_first_call_says_what_came_of_that() 
 
 /// Verily waits a day, and the App took a little longer.
 #[tokio::test]
-async fn an_answer_that_came_after_the_day_was_over_does_not_count() {
+async fn an_answer_that_came_after_its_24_hours_does_not_count() {
 	let asked = asked().await;
 	let end = Utc::now() + chrono::Duration::seconds(4);
 	asked.asked_at(end - chrono::Duration::hours(24)).await;
@@ -2841,6 +2939,328 @@ async fn an_answer_that_came_after_the_day_was_over_does_not_count() {
 		asked.decided().await,
 		state("rejected", 1, "rejected", &["app_verification_expired"])
 	);
+}
+
+/// Somebody who asks at five to twelve doesn't lose the day because their App
+/// takes three hours.
+#[tokio::test]
+async fn what_an_app_was_asked_in_time_counts_whenever_it_answers() {
+	const REJECTED: Said = Ok((200, r#"{"verdict":"rejected"}"#));
+	for since in OVER {
+		for (said, attempt, reason) in [
+			(ACCEPTED, AttemptStatus::Verified, "partner_verified"),
+			(REJECTED, AttemptStatus::Rejected, "partner_rejected"),
+			(PENDING, AttemptStatus::Verified, "partner_verified"),
+		] {
+			let case = format!("{since:?}, {said:?}");
+			let asked = asked().await;
+			let then = hours_ago(5);
+			asked.asked_before(then, since).await;
+			let again = asked.world.call(&asked.walker.identity, ask(&asked.opened));
+			assert_not_found(again.await);
+
+			// The calls go on.
+			assert_eq!(asked.sweep().await, 0, "{case}");
+			asked.call(1, Ok((500, ""))).await.unwrap_err();
+			assert_eq!(asked.page().await.unwrap(), Some(AppProofPhase::Checking));
+			asked.call(2, said).await.unwrap();
+			if said == PENDING {
+				assert_eq!(asked.sweep().await, 0, "{case}");
+				assert_eq!(asked.page().await.unwrap(), Some(AppProofPhase::Checking));
+				for status in ["accepted", "duplicate"] {
+					let answer = asked.confirmed("evt:late", then).await;
+					let answer = read(answer, StatusCode::ACCEPTED).await;
+					assert_eq!(answer["status"], status, "{case}");
+					assert_eq!(answer["attemptStatus"], "verified", "{case}");
+				}
+			}
+			let status = match attempt {
+				AttemptStatus::Verified => "verified",
+				_ => "rejected",
+			};
+			let decided = state(status, 2, status, &[reason]);
+			assert_eq!(asked.decided().await, decided, "{case}");
+			let page = asked.page().await.unwrap();
+			assert_eq!(page, Some(AppProofPhase::Outcome(attempt)), "{case}");
+		}
+	}
+}
+
+/// Others took the last place while the App thought about it.
+#[tokio::test]
+async fn whoever_an_app_confirms_after_the_action_was_full_hears_that() {
+	for said in [ACCEPTED, PENDING] {
+		let asked = asked().await;
+		let then = hours_ago(5);
+		asked.asked_before(then, Since::Full).await;
+		assert_eq!(asked.sweep().await, 0);
+		assert_eq!(asked.page().await.unwrap(), Some(AppProofPhase::Checking));
+		asked.call(1, said).await.unwrap();
+		if said == PENDING {
+			let answer = asked.confirmed("evt:late", then).await;
+			let answer = read(answer, StatusCode::ACCEPTED).await;
+			assert_eq!(answer["attemptStatus"], "capacityReached");
+		}
+		assert_eq!(
+			asked.decided().await,
+			state("verified", 1, "capacity_reached", &["partner_verified"]),
+			"{said:?}"
+		);
+		let full = AppProofPhase::Outcome(AttemptStatus::CapacityReached);
+		assert_eq!(asked.page().await.unwrap(), Some(full));
+		asked
+			.change_action(|action| assert_eq!(action.verified_completions, 1))
+			.await;
+	}
+}
+
+#[tokio::test]
+async fn an_app_has_24_hours_from_when_it_was_asked() {
+	let day = chrono::Duration::hours(24);
+	let late = Some("app_verification_expired");
+	for since in [Since::DayOver(3), Since::Closed, Since::Paused] {
+		for (ago, refused) in [(day - chrono::Duration::minutes(1), None), (day, late)] {
+			let case = format!("{since:?}, {ago}");
+			let answered = asked().await;
+			answered.asked_before(Utc::now() - ago, since).await;
+			answered.call(1, ACCEPTED).await.unwrap();
+			let decided = answered.decided().await.3;
+			assert_eq!(decided, [refused.unwrap_or("partner_verified")], "{case}");
+
+			let confirmed = asked().await;
+			confirmed.call(1, PENDING).await.unwrap();
+			let then = Utc::now() - ago;
+			confirmed.asked_before(then, since).await;
+			// It can have happened more than 24 hours ago.
+			let happened = then - chrono::Duration::minutes(30);
+			let answer = confirmed.confirmed("evt:late", happened).await;
+			if refused.is_none() {
+				read(answer, StatusCode::ACCEPTED).await;
+				continue;
+			}
+			let answer = read(answer, StatusCode::CONFLICT).await;
+			assert_eq!(answer["error"], "no_open_pull_check", "{case}");
+			assert_eq!(confirmed.row().await.status, "pending", "{case}");
+		}
+	}
+}
+
+/// A check that nobody answered ends as it always does, so the person hears of it.
+#[tokio::test]
+async fn a_check_without_an_answer_expires_also_after_the_end() {
+	// Nobody asked 25 hours ago on a day that only just ended.
+	for since in OVER.into_iter().skip(1).chain([Since::Full]) {
+		for (said, calls) in [(None, 0), (Some(Ok((500, ""))), 0), (Some(PENDING), 1)] {
+			let case = format!("{since:?}, {said:?}");
+			let asked = asked().await;
+			if let Some(said) = said {
+				assert_eq!(asked.call(1, said).await.is_ok(), said == PENDING);
+			}
+			asked.asked_before(hours_ago(25), since).await;
+			assert_eq!(asked.sweep().await, 1, "{case}");
+			let expired = state("rejected", calls, "rejected", &["app_verification_expired"]);
+			assert_eq!(asked.decided().await, expired, "{case}");
+			let page = asked.page().await.unwrap();
+			assert_eq!(page, Some(AppProofPhase::Expired), "{case}");
+			assert!(asked.is_emailed().await, "{case}");
+		}
+	}
+}
+
+/// Nobody can ask it again by then, so this is the result.
+#[tokio::test]
+async fn a_check_whose_calls_all_failed_after_the_end_expires_at_once() {
+	for since in OVER.into_iter().chain([Since::Full]) {
+		let asked = asked().await;
+		asked.asked_before(hours_ago(5), since).await;
+		asked.call(12, Ok((500, ""))).await.unwrap();
+		if matches!(since, Since::Paused) {
+			// It can open again, and then they can ask again.
+			let failed = state("failed", 12, "collecting_evidence", &[]);
+			assert_eq!(asked.decided().await, failed);
+			assert!(asked.is_emailed().await);
+			continue;
+		}
+		let expired = state("rejected", 12, "rejected", &["app_verification_expired"]);
+		assert_eq!(asked.decided().await, expired, "{since:?}");
+		let page = asked.page().await.unwrap();
+		assert_eq!(page, Some(AppProofPhase::Expired), "{since:?}");
+		assert!(asked.is_emailed().await, "{since:?}");
+	}
+}
+
+/// The App has longer to answer, but the day and the action still have their ends.
+#[tokio::test]
+async fn an_answer_about_an_attempt_says_when_it_happened_in_that_attempts_time() {
+	const WINDOW: &str = "occurred_outside_window";
+	const PERIOD: &str = "occurred_outside_period";
+	const RANGE: &str = "occurred_at_out_of_range";
+	type Change = fn(&mut ActionRow, chrono::DateTime<Utc>);
+
+	let tick = chrono::Duration::milliseconds(1);
+	let then = hours_ago(5) - chrono::Duration::minutes(10);
+	// The limit of one thing, and what is refused just outside it.
+	let action: [(&str, Change, chrono::Duration); 3] = [
+		("published", |row, at| row.published_at = Some(at), -tick),
+		("opened", |row, at| row.opens_at = Some(at), -tick),
+		("closed", |row, at| row.closes_at = Some(at), tick),
+	];
+	for (limit, change, outside) in action {
+		for since in [Since::DayOver(3), Since::Paused, Since::Full] {
+			let asked = asked().await;
+			asked.call(1, PENDING).await.unwrap();
+			asked.asked_before(hours_ago(5), since).await;
+			asked.change_action(|row| change(row, then)).await;
+			// Nobody does it in the moment that it closes.
+			let at = if limit == "closed" { then } else { then - tick };
+			let answer = asked.confirmed("evt:outside", at).await;
+			let answer = read(answer, StatusCode::UNPROCESSABLE_ENTITY).await;
+			assert_eq!(answer["error"], WINDOW, "{limit}, {since:?}");
+			let answer = asked.confirmed("evt:inside", at - outside).await;
+			read(answer, StatusCode::ACCEPTED).await;
+		}
+	}
+	for limit in ["linked", "started"] {
+		let asked = asked().await;
+		asked.call(1, PENDING).await.unwrap();
+		asked.asked_before(hours_ago(5), Since::DayOver(3)).await;
+		let sys = asked.world.db.system("move one limit in a test");
+		if limit == "linked" {
+			let link = VerilyAppLinkRow::update();
+			link.filter(|l| l.account_id.eq(asked.walker.account()))
+				.set(|l| l.created_at, then)
+				.run(&sys)
+				.await
+				.unwrap();
+		} else {
+			let attempt = Attempt::update();
+			attempt
+				.filter(|a| a.participant_id.eq(asked.walker.account()))
+				.set(|a| a.started_at, then)
+				.run(&sys)
+				.await
+				.unwrap();
+		}
+		let answer = asked.confirmed("evt:outside", then - tick).await;
+		let answer = read(answer, StatusCode::UNPROCESSABLE_ENTITY).await;
+		assert_eq!(answer["error"], WINDOW, "{limit}");
+		let answer = asked.confirmed("evt:inside", then).await;
+		read(answer, StatusCode::ACCEPTED).await;
+	}
+
+	let asked = asked().await;
+	asked.call(1, PENDING).await.unwrap();
+	asked.asked_before(hours_ago(5), Since::DayOver(3)).await;
+	let mut zone = chrono_tz::UTC;
+	asked
+		.change_action(|action| zone = action.time_zone.parse().unwrap())
+		.await;
+	let today = Utc::now().with_timezone(&zone).date_naive();
+	let midnight = today.and_hms_opt(0, 0, 0).unwrap();
+	let midnight = midnight.and_local_timezone(zone).unwrap().to_utc();
+	let day = chrono::Duration::days(1);
+	for (id, at, error) in [
+		("evt:today", midnight, PERIOD),
+		("evt:now", Utc::now(), PERIOD),
+		("evt:before", midnight - day - tick, PERIOD),
+		(
+			"evt:ahead",
+			Utc::now() + chrono::Duration::minutes(6),
+			RANGE,
+		),
+	] {
+		let answer = asked.confirmed(id, at).await;
+		let answer = read(answer, StatusCode::UNPROCESSABLE_ENTITY).await;
+		assert_eq!(answer["error"], error, "{id}");
+	}
+	assert_eq!(asked.row().await.status, "pending");
+	let answer = asked.confirmed("evt:last", midnight - tick).await;
+	read(answer, StatusCode::ACCEPTED).await;
+}
+
+/// Without a check that waits, an attempt is over when its day or its action is.
+#[tokio::test]
+async fn nothing_new_is_taken_or_shown_after_the_end_without_an_open_check() {
+	for since in OVER.into_iter().chain([Since::Full]) {
+		for (check, in_time) in [
+			("none", AppProofPhase::Ready),
+			("failed", AppProofPhase::Retry),
+			("without a link", AppProofPhase::LinkFirst),
+		] {
+			let case = format!("{since:?}, {check}");
+			let asked = asked().await;
+			asked.call(1, PENDING).await.unwrap();
+			let sys = asked.world.db.system("lose a check in a test");
+			let row = VerilyAppPullCheckRow::query().filter(|c| c.id.eq(asked.check));
+			match check {
+				"none" => drop(row.delete(&sys).await.unwrap()),
+				"failed" => {
+					let mut row = row.one(&sys).await.unwrap();
+					row.status = "failed".into();
+					row.save(&sys).await.unwrap();
+				}
+				_ => asked.unlink().await,
+			}
+			assert_eq!(asked.page().await.unwrap(), Some(in_time), "{case}");
+
+			let then = hours_ago(5);
+			asked.asked_before(then, since).await;
+			assert_not_found(asked.page().await);
+			let (world, walker) = (&asked.world, &asked.walker.identity);
+			assert_not_found(world.call(walker, ask(&asked.opened)).await);
+			let code = AppLinkCode {
+				attempt_id: asked.opened.attempt_id.clone(),
+				requirement_id: asked.opened.requirement_id.clone(),
+			};
+			assert_not_found(world.call(walker, code).await);
+			let (status, error) = match check {
+				"without a link" => (StatusCode::NOT_FOUND, "unknown_subject"),
+				_ => (StatusCode::CONFLICT, "no_open_pull_check"),
+			};
+			let answer = read(asked.confirmed("evt:late", then).await, status).await;
+			assert_eq!(answer["error"], error, "{case}");
+			let sys = world.db.system("look for proof");
+			assert!(!Evidence::query().exists(&sys).await.unwrap(), "{case}");
+		}
+	}
+}
+
+/// Only the end is forgiven. What else stops an answer still does.
+#[tokio::test]
+async fn an_answer_after_the_end_still_needs_the_link_the_app_and_no_hold() {
+	for stop in ["unlinked", "App turned off", "held"] {
+		for said in [ACCEPTED, PENDING] {
+			let asked = asked().await;
+			if said == PENDING {
+				asked.call(1, said).await.unwrap();
+			}
+			let then = hours_ago(5);
+			asked.asked_before(then, Since::DayOver(3)).await;
+			let (world, app_id) = (&asked.world, asked.app.app.id.clone());
+			match stop {
+				"unlinked" => asked.unlink().await,
+				"held" => hold(world, &asked.owner, "attempt", &asked.opened.attempt_id).await,
+				_ => {
+					let off = UpdateApp {
+						app_id,
+						name: "hiker".into(),
+						webhook_url: None,
+						active: false,
+					};
+					world.call(&asked.owner.identity, off).await.unwrap();
+				}
+			}
+			if said == PENDING {
+				let answer = asked.confirmed("evt:late", then).await;
+				assert!(answer.status().is_client_error(), "{stop}");
+			} else {
+				asked.call(1, said).await.unwrap();
+				assert_eq!(asked.row().await.status, "failed", "{stop}");
+			}
+			let sys = world.db.system("look for proof");
+			assert!(!Evidence::query().exists(&sys).await.unwrap(), "{stop}");
+		}
+	}
 }
 
 #[tokio::test]
@@ -5648,6 +6068,40 @@ async fn events_that_arrive_together_complete_an_attempt_once() {
 			.verified_completions,
 		1
 	);
+}
+
+/// Only the answer to a pull check can come later.
+#[tokio::test]
+async fn an_event_that_nobody_asked_for_has_to_arrive_while_the_action_is_open() {
+	for (end, code, error) in [
+		("closed", StatusCode::CONFLICT, "action_unavailable"),
+		(
+			"paused",
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"occurred_outside_window",
+		),
+	] {
+		let world = world().await;
+		let owner = world.person("owner@example.test").await;
+		let walker = world.person("walker@example.test").await;
+		let app = register(&world, &owner, "hiker").await;
+		let action = publish(&world, &app).await;
+		let subject = link(&world, &walker, &app, "member").await;
+		begin(&world, &walker, &action).await;
+		let happened = event(&subject);
+		let sys = world.db.system("end an action in a test");
+		let mut row = ActionRow::query().one(&sys).await.unwrap();
+		if end == "closed" {
+			row.closes_at = Some(Utc::now() + chrono::Duration::milliseconds(2));
+		} else {
+			row.status = "paused".into();
+		}
+		row.save(&sys).await.unwrap();
+		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		let answer = read(deliver(&world, &app, &happened).await, code).await;
+		assert_eq!(answer["error"], error, "{end}");
+		assert!(!Evidence::query().exists(&sys).await.unwrap(), "{end}");
+	}
 }
 
 #[tokio::test]
