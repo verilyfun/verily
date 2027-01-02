@@ -201,18 +201,23 @@ pub fn browser_wallets() -> Vec<BrowserWallet> {
 /// In a browser that is the `chosen` one of its [`browser_wallets`]. On Android
 /// the phone asks which wallet app, so there `chosen` is nothing. On builds
 /// without either the callback hears [`LinkFault::Unsupported`].
+///
+/// A wallet can take minutes, and the server links it to whoever is signed in by
+/// then. `same_session` says whether that's still the person who asked. Once it
+/// isn't, neither the wallet nor the server is asked anything more.
 pub fn begin_link(
 	chosen: Option<BrowserWallet>,
+	same_session: impl Fn() -> bool + 'static,
 	done: impl FnOnce(Result<(), LinkFault>) + 'static,
 ) {
 	#[cfg(all(feature = "android", target_arch = "wasm32"))]
 	{
 		let _ = chosen;
-		session::start_link(done);
+		session::start_link(same_session, done);
 	}
 	#[cfg(any(test, all(feature = "csr", target_arch = "wasm32")))]
 	match chosen {
-		Some(wallet) => browser::start_link(wallet, done),
+		Some(wallet) => browser::start_link(wallet, same_session, done),
 		None => done(Err(LinkFault::Unsupported)),
 	}
 	#[cfg(not(any(
@@ -220,9 +225,19 @@ pub fn begin_link(
 		all(any(feature = "android", feature = "csr"), target_arch = "wasm32")
 	)))]
 	{
-		let _ = chosen;
+		let _ = (chosen, same_session);
 		done(Err(LinkFault::Unsupported));
 	}
+}
+
+/// Ends a link whose person has signed out. Comes right before every question
+/// that follows a wait.
+#[cfg(any(
+	test,
+	all(any(feature = "android", feature = "csr"), target_arch = "wasm32")
+))]
+fn only_in(same_session: &impl Fn() -> bool) -> Result<(), LinkFault> {
+	same_session().then_some(()).ok_or(LinkFault::Failed)
 }
 
 /// Extracts the base58 Solana transaction signature returned by MWA `sign_and_send_transactions`.
@@ -407,6 +422,7 @@ mod session {
 	use super::StepWallet;
 	use super::authorized_account;
 	use super::funding_signature_from_wallet;
+	use super::only_in;
 	use super::proof_from_wallet;
 	use super::take_step;
 	use super::unsent;
@@ -425,13 +441,16 @@ mod session {
 		static BUSY: Cell<bool> = const { Cell::new(false) };
 	}
 
-	pub(super) fn start_link(done: impl FnOnce(Result<(), LinkFault>) + 'static) {
+	pub(super) fn start_link(
+		same_session: impl Fn() -> bool + 'static,
+		done: impl FnOnce(Result<(), LinkFault>) + 'static,
+	) {
 		if BUSY.replace(true) {
 			done(Err(LinkFault::Failed));
 			return;
 		}
 		leptoskit::guest::spawn(async move {
-			let result = link().await;
+			let result = link(&same_session).await;
 			BUSY.set(false);
 			done(result);
 		});
@@ -457,9 +476,9 @@ mod session {
 		});
 	}
 
-	async fn link() -> Result<(), LinkFault> {
+	async fn link(same_session: &impl Fn() -> bool) -> Result<(), LinkFault> {
 		let mut events = take_events()?;
-		let result = connect_and_sign(&mut events).await;
+		let result = connect_and_sign(&mut events, same_session).await;
 		EVENTS.with(|slot| *slot.borrow_mut() = Some(events));
 		result
 	}
@@ -473,7 +492,10 @@ mod session {
 		})
 	}
 
-	async fn connect_and_sign(events: &mut Events) -> Result<(), LinkFault> {
+	async fn connect_and_sign(
+		events: &mut Events,
+		same_session: &impl Fn() -> bool,
+	) -> Result<(), LinkFault> {
 		let mut unrelated = VecDeque::new();
 		let mut wallet = GuestMobileWallet::connect_android(events, |event: Event| {
 			if unrelated.len() == UNRELATED_LIMIT {
@@ -484,22 +506,27 @@ mod session {
 		})
 		.await
 		.map_err(map_session)?;
-		let outcome = sign_challenge(&mut wallet).await;
+		let outcome = sign_challenge(&mut wallet, same_session).await;
 		let _closed = wallet.close().await;
 		outcome
 	}
 
-	async fn sign_challenge(wallet: &mut GuestMobileWallet) -> Result<(), LinkFault> {
+	async fn sign_challenge(
+		wallet: &mut GuestMobileWallet,
+		same_session: &impl Fn() -> bool,
+	) -> Result<(), LinkFault> {
 		let authorize = wallet
 			.call(Method::Authorize, authorize_params()?)
 			.await
 			.map_err(map_session)?;
 		let (encoded, address) = authorized_account(&authorize)?;
+		only_in(same_session)?;
 		let challenge = leptoskit::rpc::client::call(CreateWalletLinkChallenge {
 			wallet_address: address.to_string(),
 		})
 		.await
 		.map_err(|_| LinkFault::Failed)?;
+		only_in(same_session)?;
 		let signed = wallet
 			.call(
 				Method::SignMessages,
@@ -508,6 +535,7 @@ mod session {
 			.await
 			.map_err(map_session)?;
 		let proof = proof_from_wallet(&authorize, &signed, &challenge.message)?;
+		only_in(same_session)?;
 		leptoskit::rpc::client::call(LinkPayoutWallet {
 			wallet_address: proof.address,
 			signature: proof.signature,

@@ -12,7 +12,9 @@ use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
+use leptoskit::query::QueryClient;
 use leptoskit::query::QueryHandle;
+use leptoskit::query::use_query_client;
 use leptoskit::reactive::batch;
 use leptoskit::rpc::FnError;
 use verily_ink::sketches;
@@ -26,6 +28,9 @@ use crate::handoff::in_a_phones_browser;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::WalletLink;
+use crate::ops::ListMyPayouts;
+use crate::ops::WalletStatus;
+use crate::state::query_scope;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
@@ -40,7 +45,7 @@ use crate::wallet::mobile_link_supported;
 #[component]
 pub(crate) fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
 	let l10n = use_l10n();
-	let linking = Linking::of(wallet);
+	let linking = Linking::new();
 	let wallets = match device() {
 		Device::Browser => browser_wallets(),
 		Device::Phone | Device::Desktop => Vec::new(),
@@ -85,9 +90,9 @@ pub(crate) fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
 
 /// One link at a time. It goes on while somebody is on another page, and the card
 /// knows how it went when they come back.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Linking {
-	wallet: QueryHandle<WalletLink, FnError>,
+	client: QueryClient,
 	busy: RwSignal<bool>,
 	fault: RwSignal<Option<LinkFault>>,
 	/// The server may not have said so yet.
@@ -98,9 +103,9 @@ struct Linking {
 }
 
 impl Linking {
-	fn of(wallet: QueryHandle<WalletLink, FnError>) -> Self {
+	fn new() -> Self {
 		Self {
-			wallet,
+			client: use_query_client(),
 			busy: remember("me.wallet.linking", || false),
 			fault: remember("me.wallet.fault", || None),
 			linked_here: remember("me.wallet.linked_here", || false),
@@ -111,18 +116,19 @@ impl Linking {
 
 	/// The button that links. With several `wallets` in this browser, it opens and
 	/// closes the choice between them instead.
-	fn button(self, linked: bool, wallets: &[BrowserWallet]) -> Element {
+	fn button(&self, linked: bool, wallets: &[BrowserWallet]) -> Element {
 		let l10n = use_l10n();
 		let several = wallets.len() > 1;
 		let button = if self.busy.get() {
 			chrome::Waiting(l10n.me_wallet_linking(), !linked)
 		} else {
 			let only = wallets.first().cloned();
+			let linking = self.clone();
 			let press = move || {
 				if several {
-					self.choose();
+					linking.choose();
 				} else {
-					self.start(only.clone());
+					linking.start(only.clone());
 				}
 			};
 			if linked {
@@ -140,7 +146,7 @@ impl Linking {
 	}
 
 	/// A button for each of the `wallets`, with the wallet's own name.
-	fn choices(self, wallets: &[BrowserWallet]) -> Element {
+	fn choices(&self, wallets: &[BrowserWallet]) -> Element {
 		let l10n = use_l10n();
 		let busy = self.busy.get();
 		let buttons = wallets.iter().enumerate().map(|(index, wallet)| {
@@ -148,8 +154,8 @@ impl Linking {
 			let button = if busy {
 				chrome::Waiting(name, false)
 			} else {
-				let wallet = wallet.clone();
-				let press = move || self.start(Some(wallet.clone()));
+				let (linking, wallet) = (self.clone(), wallet.clone());
+				let press = move || linking.start(Some(wallet.clone()));
 				chrome::Quiet::builder().label(name).on_press(press).build()
 			};
 			let button = button.key(&wallet.id);
@@ -173,13 +179,13 @@ impl Linking {
 	}
 
 	/// Opens the choice at its first wallet, or closes it again.
-	fn choose(self) {
+	fn choose(&self) {
 		let opens = !self.choosing.get_untracked();
 		self.choosing.set(opens);
 		self.follow.to(if opens { At::Form } else { At::Button });
 	}
 
-	fn start(self, chosen: Option<BrowserWallet>) {
+	fn start(&self, chosen: Option<BrowserWallet>) {
 		// A second tap can arrive before the next frame shows that it waits.
 		if self.busy.get_untracked() {
 			return;
@@ -189,10 +195,14 @@ impl Linking {
 			self.busy.set(true);
 			self.fault.set(None);
 		});
-		begin_link(chosen, move |result| self.finish(result));
+		let (busy, linking) = (self.busy, self.clone());
+		// What a page remembers goes when its session ends. Whoever signs in next has
+		// a card of their own.
+		let same_session = move || busy.try_get_untracked().is_some();
+		begin_link(chosen, same_session, move |result| linking.finish(result));
 	}
 
-	fn finish(self, result: Result<(), LinkFault>) {
+	fn finish(&self, result: Result<(), LinkFault>) {
 		let linked = result.is_ok();
 		batch(|| {
 			self.busy.set(false);
@@ -204,7 +214,10 @@ impl Linking {
 		});
 		// After a failure the pressed button still has the focus.
 		if linked {
-			self.wallet.invalidate();
+			let client = &self.client;
+			drop(client.invalidate_scope(&query_scope::<WalletStatus>()));
+			// A reward that waited for a wallet is on its way now.
+			drop(client.invalidate_scope(&query_scope::<ListMyPayouts>()));
 			self.follow.answered(At::Answer);
 		}
 	}
@@ -238,10 +251,10 @@ fn wallet_fault(l10n: &L10n, fault: LinkFault) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::atomic::Ordering;
 	use std::time::Duration;
 
 	use leptoskit::native::NativeEvent;
-	use leptoskit::query::QueryClient;
 	use leptoskit::yoga::NodeId;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
@@ -251,12 +264,13 @@ mod tests {
 	use crate::handoff::Phone;
 	use crate::handoff::on;
 	use crate::handoff::on_phone;
-	use crate::ops::WalletStatus;
+	use crate::model::PayoutRow;
+	use crate::model::PayoutStatus;
 	use crate::partner_test::ButtonState;
 	use crate::partner_test::Visit;
 	use crate::partner_test::button;
+	use crate::partner_test::serving;
 	use crate::routes::Route;
-	use crate::state::query_scope;
 	use crate::test_runtime::advance;
 	use crate::test_runtime::set_clock;
 	use crate::wallet::browser::test_page::TestWallet;
@@ -558,6 +572,47 @@ mod tests {
 		page.ui.pump();
 		page.press(CHANGE, 0);
 		assert_eq!(twice(&mut page, ["Phantom", "Solflare"]), 1);
+	}
+
+	#[test]
+	fn a_reward_that_waited_for_the_wallet_says_that_it_is_on_its_way() {
+		let reward = |status| PayoutRow {
+			id: "won".into(),
+			action_title: "Walk the ridge".into(),
+			amount_label: "2.5 USDC".into(),
+			status,
+			attempt_id: None,
+			link_wallet_by: None,
+		};
+		let (waits, comes) = ("Add a wallet to receive 2.5 USDC", "2.5 USDC on its way");
+		let _browser = on(Device::Browser);
+		arrive(TestWallet::named("Phantom"));
+		for away in [false, true] {
+			set_clock(1_800_000_000_000);
+			let mut page = Visit::open(Route::Do, |_| {});
+			let (payouts, _) =
+				serving::<ListMyPayouts>(move || Ok(vec![reward(PayoutStatus::OnItsWay)]));
+			let known = vec![reward(PayoutStatus::AwaitingWallet)];
+			let client = &page.client;
+			client.set_query_data(&payouts, ListMyPayouts {}.into(), known);
+			let (wallet, read) = serving::<WalletStatus>(|| Ok(WalletLink { linked: true }));
+			let known = WalletLink { linked: false };
+			client.set_query_data(&wallet, WalletStatus {}.into(), known);
+			page.go(Route::Me);
+			page.press(LINK, 0);
+			if away {
+				page.leave();
+			} else {
+				assert_eq!((page.shows(waits), page.shows(comes)), (1, 0));
+			}
+			pass(&mut page, 10);
+			if away {
+				page.enter();
+				pass(&mut page, 0);
+			}
+			assert_eq!((page.shows(waits), page.shows(comes)), (0, 1), "{away}");
+			assert_eq!((page.shows(LINKED), read.load(Ordering::SeqCst)), (1, 1));
+		}
 	}
 
 	#[test]

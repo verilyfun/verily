@@ -38,6 +38,9 @@ const SIGN: Feature = (SIGN_MESSAGE, "signMessage");
 
 // The wallets that are there register during the second event, and later ones
 // bring the first.
+//
+// A wallet can throw when it's called, and while its answer is read. Either is an
+// answer like any other after `askWallet`, which never throws itself.
 #[wasm_bindgen(inline_js = r#"
 export function hearWallets(changed) {
     const wallets = new Set();
@@ -55,10 +58,15 @@ export function hearWallets(changed) {
     addEventListener("wallet-standard:register-wallet", event => event.detail(detail));
     dispatchEvent(new CustomEvent("wallet-standard:app-ready", {detail}));
 }
+export async function askWallet(call, on, given) {
+    return Reflect.apply(call, on, given);
+}
 "#)]
 extern "C" {
 	#[wasm_bindgen(js_name = hearWallets)]
 	fn listen(changed: JsValue);
+	#[wasm_bindgen(js_name = askWallet)]
+	fn ask_wallet(call: &Function, on: &JsValue, given: &Array) -> Promise;
 }
 
 /// Asks the page for its wallets, and has `changed` hear all of them whenever one
@@ -124,9 +132,7 @@ impl PageWallet {
 	/// What the wallet answers, whether it takes its time or not.
 	async fn ask(&self, feature: Feature, with: &Array) -> Result<JsValue, LinkFault> {
 		let (feature, function) = self.feature(feature).ok_or(LinkFault::Unavailable)?;
-		let answer = function.apply(&feature, with);
-		let answer = answer.map_err(|thrown| fault(&thrown))?;
-		JsFuture::from(Promise::resolve(&answer))
+		JsFuture::from(ask_wallet(&function, &feature, with))
 			.await
 			.map_err(|thrown| fault(&thrown))
 	}

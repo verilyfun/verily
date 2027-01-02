@@ -23,6 +23,7 @@ use super::BrowserWallet;
 use super::LinkFault;
 use super::PAYOUT_CHAIN;
 use super::PayoutLinkProof;
+use super::only_in;
 
 #[cfg(not(test))]
 mod page;
@@ -174,12 +175,13 @@ fn shown_name(name: &str) -> Option<String> {
 /// See [`super::begin_link`]. It goes on when somebody leaves the page.
 pub(super) fn start_link(
 	chosen: BrowserWallet,
+	same_session: impl Fn() -> bool + 'static,
 	done: impl FnOnce(Result<(), LinkFault>) + 'static,
 ) {
-	Executor::spawn_local(async move { done(link(&chosen).await) });
+	Executor::spawn_local(async move { done(link(&chosen, &same_session).await) });
 }
 
-async fn link(chosen: &BrowserWallet) -> Result<(), LinkFault> {
+async fn link(chosen: &BrowserWallet, same_session: &impl Fn() -> bool) -> Result<(), LinkFault> {
 	let wallet = WALLETS.with(|wallets| wallets.find(chosen));
 	let wallet = wallet.ok_or(LinkFault::Unavailable)?;
 	let accounts = in_time(wallet.connect()).await?;
@@ -187,6 +189,7 @@ async fn link(chosen: &BrowserWallet) -> Result<(), LinkFault> {
 		return Err(LinkFault::Invalid);
 	}
 	let (address, _) = payable(accounts).next().ok_or(LinkFault::Unavailable)?;
+	only_in(same_session)?;
 	let text = page::challenge(address.to_string())
 		.await
 		.map_err(|_| LinkFault::Failed)?;
@@ -195,10 +198,11 @@ async fn link(chosen: &BrowserWallet) -> Result<(), LinkFault> {
 	let (_, account) = payable(wallet.accounts())
 		.find(|(now, _)| *now == address)
 		.ok_or(LinkFault::WrongAccount)?;
+	only_in(same_session)?;
 	let signed = in_time(wallet.sign(&account, &text)).await?;
-	page::store(proof(&address, &text, &signed)?)
-		.await
-		.map_err(|_| LinkFault::Failed)
+	let proof = proof(&address, &text, &signed)?;
+	only_in(same_session)?;
+	page::store(proof).await.map_err(|_| LinkFault::Failed)
 }
 
 /// What the server gets, if the wallet signed this `text` and nothing else.
@@ -267,9 +271,13 @@ mod tests {
 		let chosen = wallets.into_iter().find(|wallet| wallet.id == name);
 		let answer = Rc::new(RefCell::new(None));
 		let heard = answer.clone();
-		start_link(chosen.unwrap(), move |result| {
-			assert_eq!(heard.replace(Some(result)), None, "it answers once");
-		});
+		start_link(
+			chosen.unwrap(),
+			|| true,
+			move |result| {
+				assert_eq!(heard.replace(Some(result)), None, "it answers once");
+			},
+		);
 		answer
 	}
 
@@ -489,7 +497,11 @@ mod tests {
 		set_clock(1_800_000_000_000);
 		let answer = Rc::new(RefCell::new(None));
 		let heard = answer.clone();
-		start_link(chosen, move |result| *heard.borrow_mut() = Some(result));
+		start_link(
+			chosen,
+			|| true,
+			move |result| *heard.borrow_mut() = Some(result),
+		);
 		advance(Duration::ZERO);
 		assert_eq!(answer.take(), Some(Err(LinkFault::Unavailable)));
 		assert!(asked().is_empty());
