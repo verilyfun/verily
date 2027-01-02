@@ -515,6 +515,7 @@ mod session {
 		wallet: &mut GuestMobileWallet,
 		same_session: &impl Fn() -> bool,
 	) -> Result<(), LinkFault> {
+		only_in(same_session)?;
 		let authorize = wallet
 			.call(Method::Authorize, authorize_params()?)
 			.await
