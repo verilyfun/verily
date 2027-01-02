@@ -302,9 +302,15 @@ async fn postgres_notes_one_email_for_results_that_come_at_once() {
 	)
 	.await
 	.unwrap();
-	for attempt in [&mut first, &mut second] {
-		attempt.submitted_at = Some(Utc::now() - STILL_LOOKING);
-		attempt.save(&db).await.unwrap();
+	for attempt in [&first, &second] {
+		let arrived = Statement::new(
+			"UPDATE evidence SET submitted_at = $1 WHERE attempt_id = $2",
+			vec![
+				Value::Timestamp(Utc::now() - STILL_LOOKING),
+				Value::Uuid(attempt.id.uuid()),
+			],
+		);
+		assert_eq!(db.execute(arrived).await.unwrap(), 1);
 	}
 	let tx = db.begin().await.unwrap();
 	assert_eq!(
