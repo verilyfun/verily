@@ -2797,24 +2797,43 @@ mod tests {
 	#[test]
 	fn a_daily_action_can_be_started_again_once_the_next_day_begins() {
 		const NEXT_DAY: &str = "2026-12-25T00:00:00Z";
-		let mut page = Dated::serving("2026-12-24T23:59:30Z", 0, |now| {
+		fn day(now: Timestamp, mine: AttemptRow) -> ActionDetail {
 			let today = now < time(NEXT_DAY);
 			ActionDetail {
 				recurrence: Some(DraftRecurrence::Daily),
 				closes_at: Some("2026-12-31T00:00:00Z".into()),
-				mine: today.then(|| mine(AttemptStatus::PendingReview)),
+				mine: today.then_some(mine),
 				again_at: today.then(|| NEXT_DAY.into()),
 				..action()
 			}
-		});
-		assert_eq!(
-			status(&page.ui),
-			"You can do it again from 25 December, 00:00 UTC"
-		);
-		assert!(page.ui.find_all(&button("Start")).is_empty());
-		page.pass(30);
-		assert!(enabled(&page.ui));
-		assert!(page.ui.find_all(&Finder::test_id("own-attempt")).is_empty());
+		}
+		let days: [fn(Timestamp) -> ActionDetail; 2] = [
+			|now| day(now, mine(AttemptStatus::PendingReview)),
+			|now| {
+				let waiting_for = Some("Trail Log".into());
+				let mine = mine(AttemptStatus::CollectingEvidence);
+				day(
+					now,
+					AttemptRow {
+						waiting_for,
+						..mine
+					},
+				)
+			},
+		];
+		for day in days {
+			let mut page = Dated::serving("2026-12-24T23:59:45Z", 0, day);
+			assert_eq!(
+				status(&page.ui),
+				"You can do it again from 25 December, 00:00 UTC"
+			);
+			assert!(page.ui.find_all(&button("Start")).is_empty());
+			page.pass(15);
+			// Once, at midnight.
+			assert_eq!(page.asked(), [15 * 60 * 60]);
+			assert!(enabled(&page.ui));
+			assert!(page.ui.find_all(&Finder::test_id("own-attempt")).is_empty());
+		}
 	}
 
 	/// The person's own attempt, in `status`.

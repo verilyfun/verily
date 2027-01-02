@@ -55,8 +55,8 @@ pub(crate) fn is_gone(error: &FnError) -> bool {
 
 /// How long until the server should be asked again, because the action was due
 /// to open or close, or the person's proof is being checked, for which an App may
-/// take longer. Nothing when only something unforeseen will change the answer, or
-/// when the action is gone.
+/// take longer. Whichever comes first counts. Nothing when only something
+/// unforeseen will change the answer, or when the action is gone.
 ///
 /// The phone's clock can be fast, and a question can fail. The longer the last
 /// one came after the date without an answer that moves on, the longer the
@@ -80,24 +80,20 @@ pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<
 		AttemptStatus::Verifying => Some(CHECKING),
 		_ => mine.waiting_for.as_ref().map(|_| LATEST),
 	};
-	if let Some(every) = item.mine.as_ref().and_then(checked_every) {
-		let next = asked.map_or(now, |asked| asked + every);
-		return Some((next - now).to_std().unwrap_or_default());
-	}
+	let every = item.mine.as_ref().and_then(checked_every);
+	let checked = every.map(|every| asked.map_or(now, |asked| asked + every));
 	let due = match state(item) {
-		ActionAvailability::NotYetOpen => &item.opens_at,
+		ActionAvailability::NotYetOpen => item.opens_at.as_deref(),
 		// It closes later than that, or there would be no next time.
-		ActionAvailability::Open if item.again_at.is_some() => &item.again_at,
-		ActionAvailability::Open => &item.closes_at,
-		_ => return None,
+		ActionAvailability::Open => item.again_at.as_deref().or(item.closes_at.as_deref()),
+		_ => None,
 	};
-	let due = due.as_deref()?.parse::<Timestamp>().ok()?;
-	let next = asked
-		.and_then(|asked| {
-			let late = (asked - due).to_std().ok()?;
-			Some(asked + late.clamp(SOONEST, LATEST))
-		})
-		.unwrap_or(due);
+	let due = due.and_then(|due| due.parse::<Timestamp>().ok());
+	let moves_on = due.map(|due| {
+		let late = asked.and_then(|asked| Some((asked, (asked - due).to_std().ok()?)));
+		late.map_or(due, |(asked, late)| asked + late.clamp(SOONEST, LATEST))
+	});
+	let next = checked.into_iter().chain(moves_on).min()?;
 	Some((next - now).to_std().unwrap_or_default())
 }
 
