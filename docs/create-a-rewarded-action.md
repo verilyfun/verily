@@ -651,8 +651,8 @@ Your App vouches for them, not Verily.
 This is a different kind of action from the one above. An API action has
 exactly one proof, your App's word, and it can't check a place or a photo.
 [Verily for other apps](platform.md) is the full reference, with every field,
-limit, and error code. Your server's `/api/v1/openapi.json` has the same for a
-tool, [as an OpenAPI document](platform.md#verily-apps).
+limit, and error code. Verily's `/api/v1/openapi.json` has the same for a tool,
+[as an OpenAPI document](platform.md#verily-apps).
 
 If you want one person to prove one thing with a photo, a recording, or a
 location check, and there's no reward, use a

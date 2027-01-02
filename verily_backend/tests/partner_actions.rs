@@ -1979,8 +1979,10 @@ async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "gym").await;
-	create(&world, &app, &sit_ups()).await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
 	let long = format!("actionKey=leaked-{}", "x".repeat(60));
+	// Each of the two is right by itself.
+	let both = format!("actionKey=daily-situps&before={id}");
 	for (query, named) in [
 		("before", "before must be the id of"),
 		("before=", "before must be the id of"),
@@ -1993,6 +1995,7 @@ async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
 			"actionKey=daily-situps&before=leaked",
 			"actionKey and before can't be sent together",
 		),
+		(&both, "actionKey and before can't be sent together"),
 		("actionKey", "actionKey must be 3 to 64"),
 		("actionKey=", "actionKey must be 3 to 64"),
 		("actionKey=Leaked", "actionKey must be 3 to 64"),

@@ -63,7 +63,8 @@ pub const NOT_FOR_APPS: [&str; 6] = [
 
 /// Rules that the document only says in words, because a schema can't: how the
 /// refusal begins, and what in the request breaks the rule.
-const ONLY_IN_WORDS: [(&str, &str); 10] = [
+const ONLY_IN_WORDS: [(&str, &str); 11] = [
+	("actionKey and before can't be sent together", "&"),
 	("before must be the id of one of this app's actions", ""),
 	("closesAt must be after opensAt", "opensAt"),
 	("closesAt must be an RFC 3339 date-time", "9999-12-31"),

@@ -3,6 +3,13 @@
 //!
 //! `openapi.json` is written by hand. The tests send everything that they send
 //! to the API past it, so it can't say anything else than the routes do.
+//!
+//! In one place it's stricter on purpose. The routes trim a text before they
+//! count its characters, and `maxLength` counts all of them. Only a pattern could
+//! say the exact rule, and many tools count an emoji as two characters there, so
+//! they would refuse a good title. Like this, they refuse a text only for needless
+//! spaces around it, and whoever follows the document never sends one that's too
+//! long for a route.
 
 use std::sync::Arc;
 
