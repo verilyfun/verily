@@ -8,8 +8,10 @@ use leptoskit_auth::Keys;
 use leptoskit_auth::Mailbox;
 use leptoskit_auth::RequestInfo;
 use leptoskit_db::Db;
+use leptoskit_db::Tx;
 
 use super::*;
+use crate::schema::Account;
 use crate::schema::NewVerificationRequestRow;
 use crate::schema::NewVerilyAppRow;
 use crate::schema::RewardPayoutRow;
@@ -28,6 +30,7 @@ pub(crate) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
 	let auth = Auth::builder(db, Keys::single("test", [7; 32]))
 		.mailer(Mailbox::new())
 		.dev_sign_in()
+		.on_sign_up::<Account>()
 		.build()
 		.unwrap();
 	let mut action = ActionRow::query()
@@ -49,7 +52,7 @@ pub(crate) async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &s
 		action_id: action.id,
 		participant_id: participant.signed_in().account,
 		period_key: "once".into(),
-		idempotency_key: "settlement".into(),
+		idempotency_key: format!("settlement-{}", action.id),
 		status: "verifying".into(),
 		verification_score: None,
 		rejection_code: None,
@@ -214,17 +217,46 @@ async fn pool_settlement_rolls_back_capacity_and_payout_on_attempt_failure() {
 	assert_one_win(&db, &attempt).await;
 }
 
-#[tokio::test]
-#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_settlement_test with PostGIS"]
-async fn postgres_competing_attempts_share_the_last_slot() {
+/// The empty database at `VERILY_TEST_POSTGRES_URL`, which has to have this name.
+async fn postgres(name: &str) -> Db {
 	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
 	let parsed = url::Url::parse(&url).unwrap();
 	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
-	assert_eq!(parsed.path(), "/verily_settlement_test");
+	assert_eq!(parsed.path(), format!("/{name}"));
 	assert!(parsed.query().is_none());
 	let db = Db::connect(&url).await.unwrap().system("settlement test");
 	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
 	db.migrate(crate::POSTGRES_MIGRATIONS).await.unwrap();
+	db
+}
+
+/// Holds this commit until another transaction actually waits on it.
+async fn commit_once_awaited(tx: Tx) {
+	tokio::time::timeout(Duration::from_secs(5), async {
+		loop {
+			let waiting = tx
+				.fetch(Statement::new(
+					"SELECT 1 FROM pg_locks WHERE NOT granted
+					 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1",
+					vec![],
+				))
+				.await
+				.unwrap();
+			if !waiting.is_empty() {
+				break;
+			}
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("another transaction must wait on the first");
+	tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_settlement_test with PostGIS"]
+async fn postgres_competing_attempts_share_the_last_slot() {
+	let db = postgres("verily_settlement_test").await;
 	let (backend, action, auth) = fixture(&db, 1).await;
 	let mut winner = accepted(&db, &auth, &action, "first@example.com").await;
 	let mut other = accepted(&db, &auth, &action, "other@example.com").await;
@@ -234,34 +266,64 @@ async fn postgres_competing_attempts_share_the_last_slot() {
 		AttemptStatus::Verified
 	);
 
-	// Hold the first commit until the second transaction actually waits on it.
-	let commit = async {
-		tokio::time::timeout(Duration::from_secs(5), async {
-			loop {
-				let waiting = tx
-					.fetch(Statement::new(
-						"SELECT 1 FROM pg_locks WHERE NOT granted
-					 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1",
-						vec![],
-					))
-					.await
-					.unwrap();
-				if !waiting.is_empty() {
-					break;
-				}
-				tokio::task::yield_now().await;
-			}
-		})
-		.await
-		.expect("another transaction must wait on the winner");
-		tx.commit().await.unwrap();
-	};
-	let (result, ()) = tokio::join!(Box::pin(settle(&db, &backend, &mut other)), commit);
+	let other_settles = Box::pin(settle(&db, &backend, &mut other));
+	let (result, ()) = tokio::join!(other_settles, commit_once_awaited(tx));
 	assert_eq!(result.unwrap(), AttemptStatus::CapacityReached);
 	let saved = Attempt::get(&db, other.id).await.unwrap();
 	assert_eq!(saved.status, "capacity_reached");
 	assert!(saved.verified_at.is_none() && saved.reward_outcome.is_none());
 	assert_one_win(&db, &winner).await;
+}
+
+/// Two sweeps settle two attempts of one person, neither in a serializable
+/// transaction. The second finds the email that the first has noted.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_result_mail_test with PostGIS"]
+async fn postgres_notes_one_email_for_results_that_come_at_once() {
+	let db = postgres("verily_result_mail_test").await;
+	let (backend, action, auth) = fixture(&db, 2).await;
+	let squats = ActionRow::query()
+		.filter(|row| row.action_key.eq("seed-hyde-park-squats"))
+		.one(&db)
+		.await
+		.unwrap();
+	let mut first = accepted(&db, &auth, &action, "ada@example.com").await;
+	let mut second = accepted(&db, &auth, &squats, "ada@example.com").await;
+	assert_eq!(first.participant_id, second.participant_id);
+	let refused = newest(&db, &second).await.evidence_id;
+	record_decision(
+		&db,
+		refused,
+		EvidenceDecisionStatus::Rejected,
+		"test",
+		"rejected",
+		None,
+		"Rejected",
+	)
+	.await
+	.unwrap();
+	for attempt in [&first, &second] {
+		let arrived = Statement::new(
+			"UPDATE evidence SET submitted_at = $1 WHERE attempt_id = $2",
+			vec![
+				Value::Timestamp(Utc::now() - STILL_LOOKING),
+				Value::Uuid(attempt.id.uuid()),
+			],
+		);
+		assert_eq!(db.execute(arrived).await.unwrap(), 1);
+	}
+	let tx = db.begin().await.unwrap();
+	assert_eq!(
+		settle(&tx, &backend, &mut first).await.unwrap(),
+		AttemptStatus::Verified
+	);
+	let noted = Account::get(&tx, first.participant_id).await.unwrap();
+	assert!(noted.results_email_at.is_some());
+	let second_settles = Box::pin(settle(&db, &backend, &mut second));
+	let (result, ()) = tokio::join!(second_settles, commit_once_awaited(tx));
+	assert_eq!(result.unwrap(), AttemptStatus::Rejected);
+	let after = Account::get(&db, first.participant_id).await.unwrap();
+	assert_eq!(after.results_email_at, noted.results_email_at);
 }
 
 /// The newest decision on the attempt's only proof.

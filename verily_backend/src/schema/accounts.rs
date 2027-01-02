@@ -18,7 +18,13 @@ pub const PLACEHOLDER_NAME: &str = "Verily member";
 
 /// Someone on Verily. Shares its primary key with `auth.accounts`, so deleting
 /// the signed-in account removes this profile.
-#[table(name = "accounts", public, live, on_account_merge = keep_survivor)]
+#[table(
+	name = "accounts",
+	public,
+	live,
+	index(results_email_at),
+	on_account_merge = keep_survivor
+)]
 #[policy(select, |account, cx| cx.signed_in(|me| account.id.eq(me.account)))]
 // For the server's own operations. A client only reaches those, so it has no
 // other way to change its row, and `serve::set_creator_name` checks the name.
@@ -35,6 +41,15 @@ pub struct Account {
 	/// When the last of these emails goes out, or went out.
 	#[db(private, live = skip)]
 	pub appeals_email_at: Option<Timestamp>,
+	/// Whether Verily emails them about a result that comes later.
+	#[db(private, live = skip, default = true)]
+	pub emails_about_results: bool,
+	/// When the next of these emails is due, if one is.
+	#[db(private, live = skip)]
+	pub results_email_at: Option<Timestamp>,
+	/// When the last of these emails went out.
+	#[db(private, live = skip)]
+	pub results_emailed_at: Option<Timestamp>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
@@ -55,6 +70,9 @@ impl OnSignUp for Account {
 			display_name,
 			emails_about_appeals: true,
 			appeals_email_at: None,
+			emails_about_results: true,
+			results_email_at: None,
+			results_emailed_at: None,
 		}
 		.insert(tx)
 		.await?;

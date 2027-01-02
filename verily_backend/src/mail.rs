@@ -13,7 +13,8 @@ use leptoskit_auth::Mailer;
 
 const RESEND_ENDPOINT: &str = "https://api.resend.com/emails";
 
-/// Sends sign-in codes, and word of waiting appeals, through Resend's HTTPS API.
+/// Sends sign-in codes, and word of waiting appeals and of results, through
+/// Resend's HTTPS API.
 #[derive(Clone)]
 pub struct ResendMailer {
 	api_key: String,

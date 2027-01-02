@@ -72,6 +72,7 @@ use verily_app::ops::RotateAppKey;
 use verily_app::ops::RotateAppWebhookSecret;
 use verily_app::ops::UpdateApp;
 use verily_backend::partner_http::router;
+use verily_backend::schema::Account;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::Attempt;
 use verily_backend::schema::Evidence;
@@ -3108,6 +3109,28 @@ async fn deliver_raw(
 		)
 		.await
 		.unwrap()
+}
+
+#[tokio::test]
+async fn what_an_app_confirms_hours_later_sends_no_email_about_a_result() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &walker, &app, "member").await;
+	let opened = begin(&world, &walker, &action).await;
+	let sys = world.db.system("start an attempt earlier in a test");
+	let id = Id::from_uuid(opened.attempt_id.parse().unwrap());
+	let mut attempt = Attempt::get(&sys, id).await.unwrap();
+	attempt.started_at -= chrono::Duration::hours(5);
+	attempt.save(&sys).await.unwrap();
+	let answer = deliver(&world, &app, &event(&subject)).await;
+	read(answer, StatusCode::ACCEPTED).await;
+	attempt = Attempt::get(&sys, id).await.unwrap();
+	assert_eq!(attempt.status, "verified");
+	let account = Account::get(&sys, walker.account()).await.unwrap();
+	assert_eq!(account.results_email_at, None);
 }
 
 #[tokio::test]

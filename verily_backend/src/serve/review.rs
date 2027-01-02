@@ -921,7 +921,7 @@ pub async fn submit_appeal(
 }
 
 /// How long a refusal can be appealed.
-const TIME_TO_APPEAL: Duration = Duration::days(7);
+pub(crate) const TIME_TO_APPEAL: Duration = Duration::days(7);
 
 /// When a refused attempt can't be appealed any more: a week after the last
 /// decision on its proof, or after it was first settled if that came later.

@@ -11,6 +11,7 @@
 
 pub mod appeal_mail;
 mod replayed;
+pub mod result_mail;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -1882,6 +1883,8 @@ pub fn link_jobs() {
 	let _ = send_payouts;
 	let _ = expire_requests;
 	let _ = appeal_mail::email_about_appeals;
+	let _ = result_mail::queue_result_emails;
+	let _ = result_mail::email_about_results;
 	let _ = crate::events::send_events;
 }
 

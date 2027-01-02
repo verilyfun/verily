@@ -783,22 +783,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.`
 	fn appeals_cannot_accept(&self) -> &'static str;
-	/// In place of appealsEmailsOn once they've turned the emails off, above appealsEmailsStart.
+	/// In place of appealsEmailsOn once they've turned the emails off, above emailsStart.
 	///
 	/// `Verily doesn't email you about new appeals.`
 	fn appeals_emails_off(&self) -> &'static str;
-	/// At the end of the page with the appeals, above appealsEmailsStop. Nothing is said when Verily can't email them.
+	/// At the end of the page with the appeals, above emailsStop. Nothing is said when Verily can't email them.
 	///
 	/// `Verily emails you about new appeals on your actions, at most once a day.`
 	fn appeals_emails_on(&self) -> &'static str;
-	/// Button under appealsEmailsOff. Turns the emails about new appeals on again.
-	///
-	/// `Email me`
-	fn appeals_emails_start(&self) -> &'static str;
-	/// Button under appealsEmailsOn. Turns the emails about new appeals off.
-	///
-	/// `Don't email me`
-	fn appeals_emails_stop(&self) -> &'static str;
 	/// Explains an empty appeals list.
 	///
 	/// `When someone contests a rejection on one of your actions, it shows up here.`
@@ -871,7 +863,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.`
 	fn appeals_reviewer_can_accept(&self) -> &'static str;
-	/// Shown when an appeal decision fails, or turning the emails about appeals on or off.
+	/// Shown when an appeal decision fails.
 	///
 	/// `We couldn't save that. Try again.`
 	fn appeals_save_failed(&self) -> &'static str;
@@ -4211,6 +4203,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `A whole number above zero.`
 	fn editor_whole_number_invalid(&self) -> &'static str;
+	/// Shown under emailsStop or emailsStart when turning the emails off or on fails.
+	///
+	/// `We couldn't save that. Try again.`
+	fn emails_save_failed(&self) -> &'static str;
+	/// Button under appealsEmailsOff and meEmailsOff. Turns those emails on again.
+	///
+	/// `Email me`
+	fn emails_start(&self) -> &'static str;
+	/// Button under appealsEmailsOn and meEmailsOn. Turns those emails off.
+	///
+	/// `Don't email me`
+	fn emails_stop(&self) -> &'static str;
 	/// Shown when the server refuses an action draft for breaking an authoring rule the app did not catch first.
 	///
 	/// `Part of this action can't be saved yet. Check each step and try again.`
@@ -5355,6 +5359,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your attempts`
 	fn me_attempts_title(&self) -> &'static str;
+	/// In place of meEmailsOn once they've turned the emails off, above emailsStart.
+	///
+	/// `Verily doesn't email you about results.`
+	fn me_emails_off(&self) -> &'static str;
+	/// Under somebody's attempts, above emailsStop. A result that comes within ten minutes sends no email. Nothing is said when Verily can't email them.
+	///
+	/// `Verily emails you when a result comes later, at most once a day.`
+	fn me_emails_on(&self) -> &'static str;
 	/// Opens appeals on the person's own actions.
 	///
 	/// `Appeals on your actions`
@@ -7916,12 +7928,6 @@ impl Messages for En {
 	}
 	fn appeals_emails_on(&self) -> &'static str {
 		"Verily emails you about new appeals on your actions, at most once a day."
-	}
-	fn appeals_emails_start(&self) -> &'static str {
-		"Email me"
-	}
-	fn appeals_emails_stop(&self) -> &'static str {
-		"Don't email me"
 	}
 	fn appeals_empty_body(&self) -> &'static str {
 		"When someone contests a rejection on one of your actions, it shows up here."
@@ -10617,6 +10623,15 @@ impl Messages for En {
 	fn editor_whole_number_invalid(&self) -> &'static str {
 		"A whole number above zero."
 	}
+	fn emails_save_failed(&self) -> &'static str {
+		"We couldn't save that. Try again."
+	}
+	fn emails_start(&self) -> &'static str {
+		"Email me"
+	}
+	fn emails_stop(&self) -> &'static str {
+		"Don't email me"
+	}
 	fn error_action_invalid(&self) -> &'static str {
 		"Part of this action can't be saved yet. Check each step and try again."
 	}
@@ -11518,6 +11533,12 @@ impl Messages for En {
 	}
 	fn me_attempts_title(&self) -> &'static str {
 		"Your attempts"
+	}
+	fn me_emails_off(&self) -> &'static str {
+		"Verily doesn't email you about results."
+	}
+	fn me_emails_on(&self) -> &'static str {
+		"Verily emails you when a result comes later, at most once a day."
 	}
 	fn me_link_appeals(&self) -> &'static str {
 		"Appeals on your actions"
