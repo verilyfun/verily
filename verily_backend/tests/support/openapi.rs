@@ -1,6 +1,7 @@
 //! Holds everything that a test sends through the App API, and everything that
 //! comes back, against `src/partner_http/openapi.json`. So a route can't change
-//! without the document, and the document can't say what no route does.
+//! what it takes or answers without the document. What the document only says in
+//! words is for people to check.
 //!
 //! The crate's own unit tests include this file too, for the calls that Verily
 //! makes. So it names nothing of the crate.
@@ -63,14 +64,13 @@ pub const NOT_FOR_APPS: [&str; 6] = [
 
 /// Rules that the document only says in words, because a schema can't: how the
 /// refusal begins, and what in the request breaks the rule.
-const ONLY_IN_WORDS: [(&str, &str); 11] = [
+const ONLY_IN_WORDS: [(&str, &str); 10] = [
 	("actionKey and before can't be sent together", "&"),
 	("before must be the id of one of this app's actions", ""),
 	("closesAt must be after opensAt", "opensAt"),
 	("closesAt must be an RFC 3339 date-time", "9999-12-31"),
 	("code must be a receipt code", "\u{e9}"),
 	("expectedRevision must be a whole number", "1.0"),
-	("externalUserId must be 1 to 128 characters", "\" "),
 	("opensAt must be an RFC 3339 date-time", "0000-01-01"),
 	("redirectUri must be a registered URI", "\u{e9}"),
 	("state must be 1 to 256 bytes", "\u{e9}"),

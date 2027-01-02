@@ -20,7 +20,7 @@
       "post": {
         "operationId": "confirm",
         "summary": "Confirm that a person did an action",
-        "description": "Tells Verily that something happened in your App. The person must have linked the App and started the action before `occurredAt`.\n\nAn `eventId` is answered once. Its first decision, accepted or rejected, is stored and repeated for every request with the same fields. Only if the person has unlinked the App since an accepted event, it answers 404 `unknown_subject`. Any other refusal below 500 leaves the `eventId` unused, so you can send the same event again. After a 500 or a 503, send it again too.",
+        "description": "Tells Verily that something happened in your App. The person must have linked the App and started the action before `occurredAt`.\n\nAn `eventId` is answered once. Its first decision, accepted or rejected, is stored and repeated for every request with the same fields. An accepted event is repeated only while the person's link stays as it was. Once they've unlinked the App, it answers 404 `unknown_subject`, also after they link it again, because they have a new `subject` then. Once you've added an `externalUserId` to their link, it answers 409 `event_conflict`. The attempt keeps its result.\n\nAny other refusal below 500 leaves the `eventId` unused, so you can send the same event again. After a 500 or a 503, send it again too.",
         "parameters": [
           { "$ref": "#/components/parameters/Timestamp" }
         ],
@@ -95,7 +95,7 @@
           },
           "408": { "$ref": "#/components/responses/TimedOut" },
           "409": {
-            "description": "A decision: `action_unavailable` (the attempt is being reviewed or has a result, or the action closed after `occurredAt` and before the event arrived) or `no_open_pull_check`. Or `event_conflict`: this `eventId` was used with other fields. Or `not_ready`, which stores nothing: Verily holds the attempt or the action for safety, so send the event again later.",
+            "description": "A decision: `action_unavailable` (the attempt is being reviewed or has a result, or the action closed after `occurredAt` and before the event arrived) or `no_open_pull_check`. Or `event_conflict`: this `eventId` was used with other fields, or before you added an `externalUserId` to the person's link. Or `not_ready`, which stores nothing: Verily holds the attempt or the action for safety, so send the event again later.",
             "content": {
               "application/json": {
                 "schema": {
@@ -868,7 +868,7 @@
         },
         "responses": {
           "200": {
-            "description": "Your answer, in at most 4 KB. After `pending`, send the same `attempt` to `POST /api/v1/confirmations` later.",
+            "description": "Your answer, in at most 4 KB. After `pending`, send the same `attempt` to `POST /api/v1/confirmations` within 24 hours of `requestedAt`.",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Verdict" },
@@ -1416,7 +1416,7 @@
       "Subject": {
         "type": "string",
         "pattern": "^vls_[A-Za-z0-9_-]{22}$",
-        "description": "A person's id for this App. Another App gets another one for the same person."
+        "description": "A person's id for this App. Another App gets another one for the same person, and so do you once they've unlinked the App and link it again."
       },
       "EventId": {
         "type": "string",
@@ -1696,6 +1696,7 @@
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+            "allOf": [{ "pattern": "\\S" }],
             "description": "Your own id for the person, if you want Verily to keep it with the link: 1 to 128 characters without control characters, including spaces at both ends, which are then removed. If the link already has another one, the answer is `invalid_grant`. Leave it out otherwise, and don't send null."
           }
         }

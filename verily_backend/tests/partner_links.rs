@@ -6321,6 +6321,57 @@ async fn events_never_complete_an_action_more_often_than_it_allows() {
 	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
 }
 
+/// A proof belongs to the link that it came through. So an App that sends an old
+/// event again hears nothing about a link that has changed since.
+#[tokio::test]
+async fn an_accepted_event_is_repeated_only_while_its_link_stays_as_it_was() {
+	for links_again in [false, true] {
+		let world = world().await;
+		let owner = world.person("owner@example.test").await;
+		let person = world.person("walker@example.test").await;
+		let app = register(&world, &owner, "hiker").await;
+		let action = publish(&world, &app).await;
+		begin(&world, &person, &action).await;
+		let linked = async || {
+			let code = grant(&world, &person, &app).await;
+			let link = read(exchange(&world, &app, &code).await, StatusCode::OK).await;
+			link["subject"].as_str().unwrap().to_owned()
+		};
+		let subject = linked().await;
+		let event = event(&subject);
+		for status in ["accepted", "duplicate"] {
+			let answer = deliver(&world, &app, &event).await;
+			assert_eq!(read(answer, StatusCode::ACCEPTED).await["status"], status);
+		}
+
+		if links_again {
+			let revoke = RevokeAppLink {
+				app_id: app.app.id.clone(),
+			};
+			world.call(&person.identity, revoke).await.unwrap();
+			let gone = deliver(&world, &app, &event).await;
+			let gone = read(gone, StatusCode::NOT_FOUND).await;
+			assert_eq!(gone["error"], "unknown_subject");
+			// Verily forgot the old subject.
+			assert_ne!(linked().await, subject);
+		} else {
+			// The App gives the same link its own id for the person.
+			assert_eq!(link(&world, &person, &app, "member").await, subject);
+		}
+		let (status, error) = if links_again {
+			(StatusCode::NOT_FOUND, "unknown_subject")
+		} else {
+			(StatusCode::CONFLICT, "event_conflict")
+		};
+		let changed = deliver(&world, &app, &event).await;
+		assert_eq!(read(changed, status).await["error"], error);
+
+		let sys = world.db.system("read the attempt");
+		let attempt = Attempt::query().one(&sys).await.unwrap();
+		assert_eq!(attempt.status, "verified");
+	}
+}
+
 #[tokio::test]
 async fn concurrent_payloads_for_one_event_id_settle_on_one_durable_answer() {
 	let world = world().await;

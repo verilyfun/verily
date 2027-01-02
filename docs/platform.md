@@ -212,8 +212,9 @@ Content-Type: application/json
 ### Linking participants
 
 Verily never shares account ids. Each participant gets a pairwise **subject**
-per App: `vls_` plus 22 base64url characters (128 random bits), stable, and
-different for every App so two Apps cannot correlate people.
+per App: `vls_` plus 22 base64url characters (128 random bits), stable until they
+unlink the App, and different for every App so two Apps cannot correlate people.
+Someone who unlinks the App and links it again has a new subject.
 
 - **Link code.** The participant starts the action, taps **Show my link code**
   on the step that waits for the App, and pastes the code into the App. The code
@@ -313,10 +314,12 @@ rejection such as `unknown_subject` or `occurred_outside_window` — is recorded
 and replayed for every retry carrying the same normalized fields (`action`,
 `subject`, `occurredAt` at microsecond precision, and `attempt`). A rejection
 carries `"duplicate": true` when it replays the receipt and `false` when it
-records one. If the participant has unlinked the App since an accepted event, a
-retry answers 404 `unknown_subject`, because Verily no longer knows that
-subject. The attempt keeps its result. Reusing the id with different fields is
-409 `event_conflict`. A rejection receipt keeps the decision and a fingerprint
+records one. An accepted event is replayed only while the participant's link stays
+as it was. If they have unlinked the App since, a retry answers 404
+`unknown_subject`, because Verily no longer knows that subject, also after they
+link the App again. If the App has added an `externalUserId` to the link since, a
+retry answers 409 `event_conflict`. The attempt keeps its result. Reusing the id
+with different fields is 409 `event_conflict` too. A rejection receipt keeps the decision and a fingerprint
 of those fields, never the event body.
 
 Only a decision is stored. Any other refusal below 500 leaves the id unused, so

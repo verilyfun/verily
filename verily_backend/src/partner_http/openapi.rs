@@ -2,7 +2,8 @@
 //! request or sends one. `docs/platform.md` is the contract in words.
 //!
 //! `openapi.json` is written by hand. The tests send everything that they send
-//! to the API past it, so it can't say anything else than the routes do.
+//! to the API past it, so a schema that doesn't fit the routes fails a test. Its
+//! words still have to be read.
 //!
 //! In one place it's stricter on purpose. The routes trim a text before they
 //! count its characters, and `maxLength` counts all of them. Only a pattern could
