@@ -50,13 +50,14 @@ use crate::proof_media::Inspection;
 use crate::proof_media::LINKS_FRESH;
 use crate::proof_media::Recording;
 use crate::proof_media::given;
+use crate::proof_media::is_missing;
 use crate::proof_media::kind_name;
 use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
 use crate::proof_media::newest;
+use crate::proof_media::said;
 use crate::state::Store;
-use crate::state::is_final;
 use crate::state::mutation;
 use crate::state::query_scope;
 use crate::state::remember;
@@ -118,10 +119,9 @@ fn link(row: &ReviewRow) -> Option<(&str, u64)> {
 }
 
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
-fn private_queue() -> QueryScope<(), ReviewQueue, FnError> {
-	QueryScope::new(|()| async { call(ListReviewQueue {}).await.map(ReviewQueue::new) })
+fn private_queue() -> QueryScope<(), Option<ReviewQueue>, FnError> {
+	QueryScope::new(|()| async { said(call(ListReviewQueue {}).await.map(ReviewQueue::new)) })
 		.with_name("review.queue")
-		.with_final_errors(is_final)
 		.with_stale_time(LINKS_FRESH)
 		.with_gc_time(std::time::Duration::ZERO)
 }
@@ -141,6 +141,7 @@ const PROOF: &str = "review";
 fn waits(client: &QueryClient, review_id: &str) -> bool {
 	client
 		.get_query_data(&private_queue(), &())
+		.flatten()
 		.is_none_or(|queue| queue.rows.iter().any(|row| row.id == review_id))
 }
 
@@ -188,7 +189,7 @@ pub fn Page() -> Element {
 							},
 						))
 						.child(Show(
-							move || queue.is_error() && given(queue).is_none(),
+							move || is_missing(queue),
 							move || {
 								View().class("pb-3").child(chrome::Failed(
 									l10n.review_load_failed_title(),
@@ -284,13 +285,13 @@ fn review_card(
 					// A lagging queue response must not reopen a saved decision.
 					args.client
 						.update_query_data(&private_queue(), (), |queue| {
-							let mut queue = queue?;
+							let mut queue = queue??;
 							let index = queue
 								.rows
 								.iter()
 								.position(|row| row.id == args.variables.review_id)?;
 							queue.rows.remove(index);
-							Some(queue)
+							Some(Some(queue))
 						});
 				} else {
 					message.set(l10n.review_save_failed().to_owned());
@@ -598,7 +599,7 @@ pub(crate) mod tests {
 			client.set_query_data(
 				&private_queue(),
 				(),
-				ReviewQueue::new(vec![proof(ProofKind::Photo, true)]),
+				Some(ReviewQueue::new(vec![proof(ProofKind::Photo, true)])),
 			);
 			let queue = use_query(private_queue(), || ());
 			assert!(queue.data().is_some());
@@ -785,13 +786,16 @@ pub(crate) mod tests {
 		Visit::open(Route::Reviews, |client| {
 			queues(client, &[], &[]);
 			client.remove_queries(QueryFilter::scope(&private_queue()));
-			client.set_query_data(&server(&private_queue(), answer), (), answer(links()));
+			client.set_query_data(&server(&private_queue(), answer), (), Some(answer(links())));
 		})
 	}
 
 	pub(crate) fn known(client: &QueryClient) -> Vec<Recording> {
 		let queue = client.get_query_data(&private_queue(), &());
-		queue.map(ReviewQueue::recordings).unwrap_or_default()
+		queue
+			.flatten()
+			.map(ReviewQueue::recordings)
+			.unwrap_or_default()
 	}
 
 	fn queues(client: &QueryClient, proofs: &[&str], cases: &[&str]) {
@@ -811,7 +815,11 @@ pub(crate) mod tests {
 			owned: false,
 			title: None,
 		});
-		client.set_query_data(&private_queue(), (), ReviewQueue::new(proofs.collect()));
+		client.set_query_data(
+			&private_queue(),
+			(),
+			Some(ReviewQueue::new(proofs.collect())),
+		);
 		client.set_query_data(
 			&query_scope::<ListModerationQueue>(),
 			ListModerationQueue {}.into(),
@@ -980,8 +988,7 @@ pub(crate) mod tests {
 			View()
 				.child(DecidedNote(PROOF, l10n.review_decided_first()))
 				.children(
-					waiting
-						.data()
+					given(waiting)
 						.into_iter()
 						.flat_map(|queue| queue.rows)
 						.map(|row| {
@@ -1002,7 +1009,7 @@ pub(crate) mod tests {
 		if let Some(rows) = now {
 			// No call can leave a unit test.
 			let client = known.lock().unwrap().clone().unwrap();
-			client.set_query_data(&private_queue(), (), ReviewQueue::new(rows));
+			client.set_query_data(&private_queue(), (), Some(ReviewQueue::new(rows)));
 			crate::test_runtime::advance(std::time::Duration::from_mins(5));
 		}
 		ui.pump();

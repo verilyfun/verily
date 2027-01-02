@@ -26,13 +26,14 @@ use crate::proof_media::Inspection;
 use crate::proof_media::LINKS_FRESH;
 use crate::proof_media::Recording;
 use crate::proof_media::given;
+use crate::proof_media::is_missing;
 use crate::proof_media::kind_name;
 use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
 use crate::proof_media::newest;
+use crate::proof_media::said;
 use crate::state::Store;
-use crate::state::is_final;
 use crate::theme;
 
 // What was looked at belongs to this response, even if a later one returns the
@@ -63,17 +64,18 @@ impl Answer {
 }
 
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
-fn private_proof() -> QueryScope<String, Answer, FnError> {
+fn private_proof() -> QueryScope<String, Option<Answer>, FnError> {
 	QueryScope::new(|appeal_id: String| async move {
-		call(GetAppealProof { appeal_id })
-			.await
-			.map(|proofs| Answer {
-				proofs,
-				inspections: Store::default(),
-			})
+		said(
+			call(GetAppealProof { appeal_id })
+				.await
+				.map(|proofs| Answer {
+					proofs,
+					inspections: Store::default(),
+				}),
+		)
 	})
 	.with_name("appeal.proof")
-	.with_final_errors(is_final)
 	// A browser draws the card, and so asks for this, again after every letter of
 	// what they write.
 	.with_stale_time(LINKS_FRESH)
@@ -88,14 +90,14 @@ pub(crate) fn answer_without_recordings(client: &leptoskit::query::QueryClient, 
 		proofs: Vec::new(),
 		inspections: Store::default(),
 	};
-	client.set_query_data(&private_proof(), appeal_id.to_owned(), answer);
+	client.set_query_data(&private_proof(), appeal_id.to_owned(), Some(answer));
 }
 
 /// The proof of one appeal, and how much of it this person has looked at.
 #[derive(Clone)]
 pub(crate) struct Appealed {
 	appeal_id: String,
-	query: QueryHandle<Answer, FnError>,
+	query: QueryHandle<Option<Answer>, FnError>,
 	mounted: RwSignal<bool>,
 }
 
@@ -178,7 +180,7 @@ impl Appealed {
 				move || chrome::Loading(l10n.review_media_loading()),
 			))
 			.child(Show(
-				move || query.is_error() && given(query).is_none(),
+				move || is_missing(query),
 				move || {
 					chrome::Failed(
 						l10n.appeals_proof_failed_title(),
@@ -336,7 +338,7 @@ pub(crate) mod tests {
 		}
 		one_waits(client, id, true);
 		let server = server(&private_proof(), answer);
-		client.set_query_data(&server, id.to_owned(), answer(links()));
+		client.set_query_data(&server, id.to_owned(), Some(answer(links())));
 	}
 
 	pub(crate) fn open_with_two() -> Visit {
@@ -347,7 +349,7 @@ pub(crate) mod tests {
 
 	pub(crate) fn known(client: &QueryClient) -> Vec<Recording> {
 		let answer = client.get_query_data(&private_proof(), &"appeal".to_owned());
-		answer.map(Answer::recordings).unwrap_or_default()
+		answer.flatten().map(Answer::recordings).unwrap_or_default()
 	}
 
 	fn page(proof: AppealProof, seen: Inspection, note: &str) -> WidgetTester {
@@ -385,7 +387,7 @@ pub(crate) mod tests {
 					inspection
 				})
 				.collect();
-			client.set_query_data(&private_proof(), "appeal".to_owned(), answer);
+			client.set_query_data(&private_proof(), "appeal".to_owned(), Some(answer));
 			// A bearer link never reaches a page the server renders.
 			let kept = serde_json::to_string(&client.dehydrate()).unwrap();
 			assert!(!kept.contains("private-version"));

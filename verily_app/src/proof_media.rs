@@ -149,11 +149,24 @@ pub(crate) struct Recording {
 	pub inspection: RwSignal<Inspection>,
 }
 
-/// The answer with the links, unless the server wouldn't give it to them any more.
-/// An error that can pass takes nothing away.
-pub(crate) fn given<A: QueryData>(query: QueryHandle<A, FnError>) -> Option<A> {
-	let refused = query.error().as_ref().is_some_and(is_final);
-	query.data().filter(|_| !refused)
+/// What the server says about proof, or `None` when it refuses. As an answer, a
+/// refusal takes the links away, and a later error that can pass doesn't bring them
+/// back.
+pub(crate) fn said<A>(answer: Result<A, FnError>) -> Result<Option<A>, FnError> {
+	match answer {
+		Err(error) if is_final(&error) => Ok(None),
+		answer => answer.map(Some),
+	}
+}
+
+/// The answer with the links, unless the server refuses it.
+pub(crate) fn given<A: QueryData>(query: QueryHandle<Option<A>, FnError>) -> Option<A> {
+	query.data().flatten()
+}
+
+/// Whether the server refuses, or couldn't be asked at all.
+pub(crate) fn is_missing<A: QueryData>(query: QueryHandle<Option<A>, FnError>) -> bool {
+	given(query).is_none() && (query.is_error() || query.data().is_some())
 }
 
 /// The recording `id` of the newest answer. The one that's there is new enough
@@ -162,7 +175,7 @@ pub(crate) fn given<A: QueryData>(query: QueryHandle<A, FnError>) -> Option<A> {
 /// stays, unless the server refuses.
 pub(crate) async fn newest<K, A>(
 	client: &QueryClient,
-	scope: &QueryScope<K, A, FnError>,
+	scope: &QueryScope<K, Option<A>, FnError>,
 	key: &K,
 	recordings: fn(A) -> Vec<Recording>,
 	id: &str,
@@ -184,6 +197,7 @@ where
 			|| (age < LINKS_FRESH
 				&& known
 					.data
+					.flatten()
 					.is_some_and(|answer| recordings(answer).iter().any(looked)))
 	});
 	if !stays {
@@ -195,11 +209,7 @@ where
 			.refetch_queries_with(QueryFilter::key(scope, key), join)
 			.await;
 	}
-	let known = known()?;
-	if known.error.as_ref().is_some_and(is_final) {
-		return None;
-	}
-	recordings(known.data?)
+	recordings(known()?.data??)
 		.into_iter()
 		.find(|recording| recording.id == id)
 }
@@ -526,12 +536,14 @@ pub(crate) mod tests {
 
 	use leptoskit::query::sleep;
 	use leptoskit::reactive::Owner;
+	use leptoskit_testing::Finder;
 
 	use super::*;
 	use crate::host::viewer::close_before_the_end;
 	use crate::host::viewer::opened;
 	use crate::partner_test::ButtonState;
 	use crate::partner_test::Visit;
+	use crate::partner_test::button;
 	use crate::test_runtime::advance;
 	use crate::test_runtime::set_clock;
 	use crate::test_runtime::settle;
@@ -577,9 +589,9 @@ pub(crate) mod tests {
 	/// The server behind `scope`. It makes the links at once, but its `answer` takes
 	/// a second to arrive.
 	pub(crate) fn server<K: QueryKey, A: QueryData>(
-		scope: &QueryScope<K, A, FnError>,
+		scope: &QueryScope<K, Option<A>, FnError>,
 		answer: fn(Vec<Link>) -> A,
-	) -> QueryScope<K, A, FnError> {
+	) -> QueryScope<K, Option<A>, FnError> {
 		QueryScope::new(move |_: K| async move {
 			READS.set(READS.get() + 1);
 			let mut links = links();
@@ -592,10 +604,10 @@ pub(crate) mod tests {
 					}
 				}
 				Server::OnlySecond => drop(links.remove(0)),
-				Server::Refused => return Err(FnError::Server("notFound".into())),
-				Server::Offline => return Err(FnError::Network("offline".into())),
+				Server::Refused => return said(Err(FnError::Server("notFound".into()))),
+				Server::Offline => return said(Err(FnError::Network("offline".into()))),
 			}
-			Ok(answer(links))
+			said(Ok(answer(links)))
 		})
 		.with_name(scope.name())
 		.with_options(scope.options().clone())
@@ -638,6 +650,27 @@ pub(crate) mod tests {
 	fn wait(page: &mut Visit, seconds: u64) {
 		advance(Duration::from_secs(seconds));
 		page.ui.pump();
+	}
+
+	/// What the page says when it has no proof to show.
+	const MISSING: [&str; 2] = ["We couldn't load the proof", "We couldn't load the queue"];
+
+	fn failures(page: &Visit) -> usize {
+		MISSING.iter().map(|title| page.shows(title)).sum()
+	}
+
+	/// Presses the button right under that. Other lists can have one too.
+	fn try_again(page: &mut Visit) {
+		let top = |finder: &Finder| {
+			let found = page.ui.find_all(finder);
+			found.iter().map(|one| one.frame.y).collect::<Vec<_>>()
+		};
+		let title = MISSING.iter().flat_map(|title| top(&Finder::text(*title)));
+		let title = title.last().unwrap();
+		let above = |y: &f32| *y < title;
+		let row = top(&button("Try again")).into_iter().filter(above).count();
+		page.press("Try again", row);
+		settle();
 	}
 
 	/// Which recordings they have looked at.
@@ -786,18 +819,47 @@ pub(crate) mod tests {
 				wait(&mut page, 1);
 				assert_eq!(READS.get(), 1, "{seconds} s");
 				assert_eq!(opened(), [""; 0], "{seconds} s");
-				let failed = ["We couldn't load the proof", "We couldn't load the queue"]
-					.map(|title| page.shows(title));
-				assert_eq!(failed.iter().sum::<usize>(), 1, "{}", page.ui.tree());
-				let gone = [REVIEW, LOADING, UNAVAILABLE].map(|words| page.shows(words));
-				assert_eq!(gone, [0; 3], "{seconds} s: {}", page.ui.tree());
+				let is_refused = |page: &Visit| {
+					assert_eq!(failures(page), 1, "{}", page.ui.tree());
+					let gone = [REVIEW, LOADING, UNAVAILABLE].map(|words| page.shows(words));
+					assert_eq!(gone, [0; 3], "{seconds} s: {}", page.ui.tree());
+				};
+				is_refused(&page);
+
+				// A draw much later asks again, and hears nothing.
+				SERVER.set(Server::Offline);
+				advance(LINKS_FRESH);
+				page.ui.pump();
+				is_refused(&page);
+				for _ in 0..12 {
+					wait(&mut page, 1);
+					is_refused(&page);
+				}
+				assert!(READS.get() > 1, "{seconds} s");
 
 				SERVER.set(Server::Links);
-				page.press("Try again", 0);
+				try_again(&mut page);
 				wait(&mut page, 1);
 				assert_eq!(page.state(REVIEW).len(), 2, "{}", page.ui.tree());
 				assert_eq!(looks(&page, known), [false, false], "{seconds} s");
 			}
+		}
+	}
+
+	#[test]
+	fn proof_that_was_never_read_is_missing_only_once_the_server_was_asked() {
+		for (open, _) in PAGES {
+			let mut page = open_and_wait(open, 60);
+			SERVER.set(Server::Refused);
+			press(&mut page, 0);
+			wait(&mut page, 1);
+			SERVER.set(Server::Offline);
+			try_again(&mut page);
+			assert_eq!(failures(&page), 0, "{}", page.ui.tree());
+			for _ in 0..12 {
+				wait(&mut page, 1);
+			}
+			assert_eq!(failures(&page), 1, "{}", page.ui.tree());
 		}
 	}
 
