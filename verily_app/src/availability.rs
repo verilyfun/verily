@@ -54,8 +54,9 @@ pub(crate) fn is_gone(error: &FnError) -> bool {
 }
 
 /// How long until the server should be asked again, because the action was due
-/// to open or close, or the person's proof is being checked. Nothing when only
-/// something unforeseen will change the answer, or when the action is gone.
+/// to open or close, or the person's proof is being checked, for which an App may
+/// take longer. Nothing when only something unforeseen will change the answer, or
+/// when the action is gone.
 ///
 /// The phone's clock can be fast, and a question can fail. The longer the last
 /// one came after the date without an answer that moves on, the longer the
@@ -75,9 +76,12 @@ pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<
 		.map(time)
 		.filter(|asked| *asked <= now)
 		.max();
-	let being_checked = |mine: &AttemptRow| mine.status == AttemptStatus::Verifying;
-	if item.mine.as_ref().is_some_and(being_checked) {
-		let next = asked.map_or(now, |asked| asked + CHECKING);
+	let checked_every = |mine: &AttemptRow| match mine.status {
+		AttemptStatus::Verifying => Some(CHECKING),
+		_ => mine.waiting_for.as_ref().map(|_| LATEST),
+	};
+	if let Some(every) = item.mine.as_ref().and_then(checked_every) {
+		let next = asked.map_or(now, |asked| asked + every);
 		return Some((next - now).to_std().unwrap_or_default());
 	}
 	let due = match state(item) {

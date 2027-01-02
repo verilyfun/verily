@@ -8740,7 +8740,7 @@
   },
   "actionPullWaitingTitle": "Waiting for {appName}",
   "@actionPullWaitingTitle": {
-    "description": "An App has to answer: the title of the page after it said that it is still deciding, and where an attempt stands in Me.",
+    "description": "An App has to answer: the title of the page after it said that it is still deciding, and where an attempt stands in Me and on its action's page.",
     "placeholders": {
       "appName": {
         "type": "String"
@@ -8755,6 +8755,10 @@
         "type": "String"
       }
     }
+  },
+  "actionPullSeeAnswer": "Check for an answer",
+  "@actionPullSeeAnswer": {
+    "description": "Button under actionPullWaitingTitle on an action's page. It opens the page that changes as soon as the App has answered."
   },
   "actionPullFailedTitle": "{appName} didn't answer",
   "@actionPullFailedTitle": {

@@ -282,10 +282,12 @@ async fn latest_check(
 }
 
 /// The name of the App that they asked about this attempt, while its answer still
-/// counts. That's also once the attempt takes no new proof.
+/// counts. That's also once the attempt takes no new proof, but not once the App's
+/// time is up and only the sweep has yet to say so.
 pub(super) async fn asked_app(db: &impl Read, attempt: &Attempt) -> rpc::Result<Option<String>> {
 	let pending = VerilyAppPullCheckRow::query()
 		.filter(|row| row.attempt_id.eq(attempt.id) & row.status.eq("pending"))
+		.filter(|row| row.created_at.gt(Utc::now() - PULL_LIFETIME))
 		.order_by(|row| row.created_at.desc())
 		.order_by(|row| row.id.desc())
 		.first(db)

@@ -339,7 +339,9 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	};
 	let again_at = mine
 		.as_ref()
-		.filter(|mine| mine.status != AttemptStatus::CollectingEvidence)
+		.filter(|mine| {
+			mine.status != AttemptStatus::CollectingEvidence || mine.waiting_for.is_some()
+		})
 		// Nobody knows when it can be done again while it can't be done now.
 		.filter(|_| availability == ActionAvailability::Open)
 		.and_then(|_| progress::next_period(&action, now))

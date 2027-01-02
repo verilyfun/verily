@@ -582,9 +582,9 @@ themselves.
 
 If your App confirms the action and you chose **Verily asks it**, what counts is
 when somebody last selected **I did it**. Your App then has 24 hours to answer,
-also after the reward has ended. Until it does, **Me** tells them that they're
-waiting for your App. If you chose **It tells Verily**, the App's
-confirmation has to arrive before the reward ends.
+also after the reward has ended. Until it answers or can't any more, **Me** and
+the action's page tell them that they're waiting for your App. If you chose **It
+tells Verily**, the App's confirmation has to arrive before the reward ends.
 
 In the example, payouts end on 31 January 2027 at 23:59 and the refund date is
 7 February 2027 at the same time.

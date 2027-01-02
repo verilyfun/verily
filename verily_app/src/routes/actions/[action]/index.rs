@@ -242,7 +242,9 @@ fn page(
 /// Whether the person has nothing left to do here in this period.
 fn is_finished(item: &ActionDetail) -> bool {
 	let mine = item.mine.as_ref();
-	mine.is_some_and(|mine| mine.status != AttemptStatus::CollectingEvidence)
+	mine.is_some_and(|mine| {
+		mine.status != AttemptStatus::CollectingEvidence || mine.waiting_for.is_some()
+	})
 }
 
 /// What to call when an answer arrives. It asks the server again once the
@@ -322,7 +324,11 @@ fn details(
 		.mine
 		.clone()
 		.filter(|_| is_finished(&item))
-		.map(|mine| attempt::Finished(mine, navigation.clone()));
+		.map(|mine| {
+			// An App confirms all of an action, so there is no other proof.
+			let proof = item.proofs.first().map(|proof| proof.id.clone());
+			attempt::Done(mine, proof, navigation.clone())
+		});
 	let creator_panel = item.viewer_is_creator.then(|| {
 		CreatorPanel(
 			item.id.clone(),
@@ -2878,6 +2884,74 @@ mod tests {
 					.is_empty()
 			);
 		}
+	}
+
+	/// The App can still answer once nobody can send new proof.
+	#[test]
+	fn an_attempt_that_waits_for_an_app_leads_to_its_answer_and_to_nothing_else() {
+		let full = "Everyone this action could take has already finished it.";
+		for state in [
+			ActionAvailability::Open,
+			ActionAvailability::Paused,
+			ActionAvailability::Full,
+			ActionAvailability::Closed,
+		] {
+			let mut item = action();
+			item.availability = Some(state);
+			item.proofs.truncate(1);
+			item.proofs[0].kind = ProofKind::App;
+			let proof = item.proofs[0].id.clone();
+			item.mine = Some(AttemptRow {
+				can_continue: state == ActionAvailability::Open,
+				waiting_for: Some("Trail Log".into()),
+				..mine(AttemptStatus::CollectingEvidence)
+			});
+			let (mut ui, navigation) = screen(item);
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			ui.find(&Finder::test_id("own-attempt")).unwrap();
+			ui.find(&Finder::text("Waiting for Trail Log")).unwrap();
+			for label in ["Start", "Carry on"] {
+				assert!(ui.find_all(&button(label)).is_empty(), "{state:?}");
+			}
+			for words in [full, "Not finished", "In progress"] {
+				assert!(!ui.tree().contains(words), "{state:?}: {words}");
+			}
+			ui.tap(&button("Check for an answer")).unwrap();
+			ui.pump();
+			let page = crate::Route::Capture(Capture {
+				attempt: "walk".into(),
+				requirement: proof,
+			});
+			assert_eq!(navigation.current(), page, "{state:?}");
+		}
+	}
+
+	#[test]
+	fn the_answer_of_an_app_shows_by_itself() {
+		let mut page = Dated::serving(OPENS, 0, |now| {
+			let answered = now >= time("2026-12-24T09:01:30Z");
+			ActionDetail {
+				mine: Some(if answered {
+					mine(AttemptStatus::Verified)
+				} else {
+					AttemptRow {
+						waiting_for: Some("Trail Log".into()),
+						..mine(AttemptStatus::CollectingEvidence)
+					}
+				}),
+				..action()
+			}
+		});
+		page.ui
+			.find(&Finder::text("Waiting for Trail Log"))
+			.unwrap();
+		// It can take an App a day, so the page doesn't ask all the time.
+		page.pass(120);
+		assert_eq!(page.asked(), [60, 120]);
+		page.ui.find(&Finder::text("Verified")).unwrap();
+		page.pass(60 * 60);
+		assert_eq!(page.asked(), [60, 120]);
 	}
 
 	#[test]
