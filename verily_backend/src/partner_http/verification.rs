@@ -6,7 +6,6 @@ use std::sync::Arc;
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
-use leptoskit_auth::Auth;
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::Bytes;
@@ -42,6 +41,7 @@ use super::calling_app;
 use super::commit;
 use super::confirmation::BUDGET_WAIT;
 use super::invalid_grant;
+use super::origin;
 use super::refusal;
 use super::refusal::Refusal;
 use super::use_key;
@@ -439,8 +439,7 @@ async fn open(
 	.await?;
 	commit(tx, end).await?;
 	// The page for it is where this server's app is.
-	let origin = backend.auth.as_ref().and_then(Auth::origin);
-	let origin = origin.unwrap_or("https://verily.fun");
+	let origin = origin(backend);
 	Ok((
 		StatusCode::CREATED,
 		Json(json!({

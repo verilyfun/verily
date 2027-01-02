@@ -64,7 +64,6 @@ use verily_app::ops::RevokeAppLink;
 use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitLocationProof;
 use verily_backend::jobs::run_request_expiry_sweep;
-use verily_backend::partner_http::router;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::Attempt;
 use verily_backend::schema::CaptureWindowRow;
@@ -320,7 +319,9 @@ impl Scene {
 			.into_iter()
 			.map(|row| {
 				assert_eq!(row.event_type, "verification_request.completed");
-				serde_json::from_str(&row.payload_json).unwrap()
+				let data = serde_json::from_str(&row.payload_json).unwrap();
+				openapi::check_event(&row.event_type, &data);
+				data
 			})
 			.collect()
 	}
@@ -2116,4 +2117,17 @@ async fn postgres_settles_every_race_for_one_request() {
 	assert_eq!(late.1["status"], "expired");
 	assert_eq!(scene.row(&first).await.status, "expired");
 	assert_eq!(scene.events().await.len(), 1);
+}
+
+/// The document lists no answer that these routes never give.
+#[test]
+fn every_answer_in_the_document_is_one_that_a_route_gives() {
+	openapi::every_answer_is_given_by(&[
+		a_code_is_single_use_short_lived_and_replaced_by_the_next,
+		a_request_outlives_the_data_of_whoever_answered_it,
+		a_return_address_must_match_this_apps_registration_exactly,
+		a_server_without_a_receipt_key_never_uses_up_a_code,
+		an_app_opens_sixty_requests_a_minute,
+		instructions_that_try_to_steer_the_verifier_are_refused_without_an_echo,
+	]);
 }

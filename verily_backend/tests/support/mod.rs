@@ -6,6 +6,8 @@
 	reason = "each test binary uses part of the support, and assertions take results whole"
 )]
 
+pub mod openapi;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +15,7 @@ use leptoskit_auth::Auth;
 use leptoskit_auth::Keys;
 use leptoskit_auth::RequestInfo;
 use leptoskit_auth::SignedIn;
+use leptoskit_axum::axum::Router;
 use leptoskit_db::Context;
 use leptoskit_db::Db;
 use leptoskit_rpc as rpc;
@@ -21,11 +24,18 @@ use verily_api::DraftInput;
 use verily_app::ops::SaveAction;
 use verily_backend::Backend;
 use verily_backend::BackendHandle;
+use verily_backend::partner_http;
 use verily_backend::schema::Account;
 use verily_rewards::PlantedGateway;
 use verily_rewards::Rewards;
 use verily_rewards::RewardsHandle;
 use verily_rewards::RunMode;
+
+/// What an App calls. Each request and its answer are held against the document
+/// that describes them.
+pub fn router(db: Db, backend: BackendHandle) -> Router {
+	openapi::checked(partner_http::router(db, backend))
+}
 
 /// The backend's pieces on a fresh in-memory database.
 pub struct World {

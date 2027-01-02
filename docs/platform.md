@@ -98,6 +98,14 @@ Each route's own codes are listed with that route below. Only
 minute, over action reads, action writes, and confirmations together, so another
 key doesn't add more. Verification requests have [their own limit](#request).
 
+**The same for a tool.** `GET /api/v1/openapi.json` describes the API as an
+OpenAPI 3.1 document: every route below with its fields, limits, answers, and
+codes, and every call that Verily makes to your webhook. It needs no key. Load it
+into a tool that writes a client or checks requests, or give its address to
+whoever writes your integration. It names the server that you read it from, so
+read it from the one that your App is on. Where a schema can't say a rule, its
+description does.
+
 ## Trust tiers
 
 Participants see which kind of proof an action asks for before they start.
@@ -129,14 +137,14 @@ Content-Type: application/json
 {"actionKey":"daily-situps","title":"Daily sit-ups","description":"Twenty sit-ups, every day.","recurrence":"daily","timeZone":"Europe/London","requirements":[{"requirementKey":"situps","title":"Do the sit-ups","instructions":"Log them in the app.","verification":"push"}]}
 ```
 
-- The body is strict: `actionKey`, `title` (1 to 120 characters, and at most 160
-  bytes of UTF-8), `description` (1 to 1,000 characters), `recurrence` (`once` or
-  `daily`), `timeZone` (an IANA name), optional `maxVerifiedCompletions` (1 to
-  1,000,000), `opensAt`, and `closesAt` (RFC 3339 with an offset, and at most six
-  digits after the second), and exactly one requirement with `requirementKey`,
-  `title` (1 to 120 characters), `instructions` (1 to 1,000 characters), optional
-  `isRequired` (only `true`, the default), and optional `verification` (`push`,
-  the default, or `pull`). The App never names an app id; the requirement is bound
+- The body is strict: `actionKey`, `title` (1 to 120 characters),
+  `description` (1 to 1,000 characters), `recurrence` (`once` or `daily`),
+  `timeZone` (an IANA name), optional `maxVerifiedCompletions` (1 to 1,000,000),
+  `opensAt`, and `closesAt` (RFC 3339 with an offset, and at most six digits after
+  the second), and exactly one requirement with `requirementKey`, `title` (1 to
+  120 characters), `instructions` (1 to 1,000 characters), optional `isRequired`
+  (only `true`, the default), and optional `verification` (`push`, the default, or
+  `pull`). The App never names an app id; the requirement is bound
   to the calling App.
 - `actionKey` and `requirementKey` are 3 to 64 lowercase letters, digits, or
   hyphens, and start and end with a letter or digit.
@@ -247,6 +255,11 @@ different for every App so two Apps cannot correlate people.
   printable ASCII characters without a backslash, which phones refuse in an
   address. It comes back unchanged, so check that it's the one you sent.
 
+  An App can send its own id for the person along with the code, as
+  `externalUserId` (1 to 128 characters). Verily keeps it with the link, and the
+  answer then has `externalUserId` and a `linkId` too. If the link already has
+  another one, the answer is 400 `invalid_grant`.
+
 ### Verification: push or pull
 
 Each `external` requirement chooses how its App verifies it.
@@ -336,6 +349,7 @@ pull action, Verily asks the App:
 ```http
 POST <webhook URL>
 Verily-Event: attempt.verify
+Verily-Event-Id: vev_…
 Verily-Signature: t=1791820800,v1=<hex HMAC-SHA256(secret, t + "." + body)>
 Content-Type: application/json
 
@@ -399,8 +413,8 @@ Content-Type: application/json
   `{"payout","attempt","action","subject","amountAtoms","mint","releasedAt"}`,
   never the recipient wallet or the release signature, either of which would
   tie a subject to an on-chain identity; `verification_request.completed`
-  `{"request","status","receipt"}` with the signed receipt; `webhook.test`
-  `{}`.
+  `{"request","status","receipt"}` with the signed receipt, which a server
+  without a receipt key leaves out; `webhook.test` `{}`.
 - To see whether your server gets its calls, select **Send a test** on the App's
   page. It sends a `webhook.test` event to the saved address at once, signed
   like every other event, and the page says what your server answered. A test

@@ -1,0 +1,2057 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Verily App API",
+    "version": "1",
+    "description": "For an App that creates actions, confirms that people did them, or asks a person for a proof.\n\nEvery request carries `Authorization: Bearer <App key>` and one `Verily-Timestamp`. Call the API from your server only, because the App key must never be in an app or on a page. A body is one JSON object of at most 16 KiB, sent as `application/json`. Write a whole number without a decimal point: `1.0` is refused.\n\nA refusal is JSON with an `error` and a `message`. Let your server act on the `error`, which is a stable code. The `message` tells a developer what to change, and can be reworded. A path that the API doesn't have answers 404 `unknown_path`, and no path ends in a slash. A method that a path doesn't take answers 405 `method_not_allowed`, with the right ones in `Allow`.\n\nAn App can make 120 requests a minute, over action reads, action writes, and confirmations together. Verification requests have a limit of their own."
+  },
+  "externalDocs": {
+    "description": "The same contract in words, with the order of the calls and how to check a signature.",
+    "url": "https://github.com/verilyfun/verily/blob/main/docs/platform.md"
+  },
+  "servers": [
+    { "url": "https://verily.fun" }
+  ],
+  "security": [
+    { "appKey": [] }
+  ],
+  "paths": {
+    "/api/v1/confirmations": {
+      "post": {
+        "operationId": "confirm",
+        "summary": "Confirm that a person did an action",
+        "description": "Tells Verily that something happened in your App. The person must have linked the App and started the action before `occurredAt`.\n\nAn `eventId` is answered once. Its first decision, accepted or rejected, is stored and repeated for every request with the same fields. Any other refusal below 500 leaves the `eventId` unused, so you can send the same event again. After a 500 or a 503, send it again too.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Confirmation" },
+              "example": {
+                "eventId": "evt_123",
+                "action": "daily-situps",
+                "subject": "vls_ABCDEFGHIJKLMNOPQRSTUV",
+                "occurredAt": "2026-10-12T08:30:00Z"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The event counts. `status` is `duplicate` if it was accepted before.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ConfirmationAccepted" },
+                "example": {
+                  "status": "accepted",
+                  "eventId": "evt_123",
+                  "attemptStatus": "verified"
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": {
+            "description": "The person's or the creator's account can't be used now. Nothing was stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    { "properties": { "error": { "enum": ["account_unavailable"] } } }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "A decision: `unknown_action`, `unknown_subject` (nobody linked to this App has that id), or `unknown_attempt`. Or `not_found`, which stores nothing: this App can't confirm this action for this person, for example because they are its creator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        { "$ref": "#/components/schemas/ConfirmationRejected" },
+                        {
+                          "properties": {
+                            "error": { "enum": ["unknown_action", "unknown_subject", "unknown_attempt"] }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "allOf": [
+                        { "$ref": "#/components/schemas/Refusal" },
+                        { "properties": { "error": { "enum": ["not_found"] } } }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "408": { "$ref": "#/components/responses/TimedOut" },
+          "409": {
+            "description": "A decision: `action_unavailable` (the attempt is being reviewed or has a result, or the action closed after `occurredAt` and before the event arrived) or `no_open_pull_check`. Or `event_conflict`: this `eventId` was used with other fields. Or `not_ready`, which stores nothing: Verily holds the attempt or the action for safety, so send the event again later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        { "$ref": "#/components/schemas/ConfirmationRejected" },
+                        { "properties": { "error": { "enum": ["action_unavailable", "no_open_pull_check"] } } }
+                      ]
+                    },
+                    { "$ref": "#/components/schemas/ConfirmationConflict" },
+                    {
+                      "allOf": [
+                        { "$ref": "#/components/schemas/Refusal" },
+                        { "properties": { "error": { "enum": ["not_ready"] } } }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": {
+            "description": "A decision: `occurred_at_out_of_range` (more than 24 hours ago or 5 minutes ahead), `occurred_outside_period` (for a daily action, its day ended more than two hours ago in the action's time zone), `occurred_outside_window` (before the person linked the App or started, before the action opened or after it closed, or the action is paused or full now), or `pull_requires_attempt`. Or the request itself is wrong: `invalid_json` or `invalid_field`, which store nothing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "allOf": [
+                        { "$ref": "#/components/schemas/ConfirmationRejected" },
+                        {
+                          "properties": {
+                            "error": {
+                              "enum": [
+                                "occurred_at_out_of_range",
+                                "occurred_outside_period",
+                                "occurred_outside_window",
+                                "pull_requires_attempt"
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "allOf": [
+                        { "$ref": "#/components/schemas/Refusal" },
+                        { "properties": { "error": { "enum": ["invalid_json", "invalid_field"] } } }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/actions": {
+      "post": {
+        "operationId": "saveAction",
+        "summary": "Create a draft action, or update one",
+        "description": "Creates a draft for the App's creator, with one requirement that this App verifies. Posting the `actionKey` of a draft again updates it, raises its revision, and keeps a reward that the creator added in Verily. A published action can't be edited.\n\nThe App can't attach a reward here. The creator adds and funds it in Verily.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ActionDraft" },
+              "example": {
+                "actionKey": "daily-situps",
+                "title": "Daily sit-ups",
+                "description": "Twenty sit-ups, every day.",
+                "recurrence": "daily",
+                "timeZone": "Europe/London",
+                "requirements": [
+                  {
+                    "requirementKey": "situps",
+                    "title": "Do the sit-ups",
+                    "instructions": "Log them in the app.",
+                    "verification": "push"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The draft was updated.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionAnswer" }
+              }
+            }
+          },
+          "201": {
+            "description": "The draft was created, at revision 1.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionAnswer" },
+                "example": {
+                  "action": {
+                    "id": "01a0b2c3-2222-7333-8444-555566667777",
+                    "actionKey": "daily-situps",
+                    "revision": 1,
+                    "status": "draft",
+                    "title": "Daily sit-ups",
+                    "recurrence": "daily",
+                    "timeZone": "Europe/London",
+                    "maxVerifiedCompletions": null,
+                    "opensAt": null,
+                    "closesAt": null,
+                    "publishedAt": null,
+                    "requirements": [
+                      {
+                        "id": "01a0b2c3-3333-7444-8555-666677778888",
+                        "requirementKey": "situps",
+                        "verification": "push"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "408": { "$ref": "#/components/responses/TimedOut" },
+          "409": {
+            "description": "`action_key_taken`: the App's creator uses this `actionKey` for another action. `invalid_state`: the action was published, so its terms are fixed. Use a new `actionKey`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    { "properties": { "error": { "enum": ["action_key_taken", "invalid_state"] } } }
+                  ]
+                }
+              }
+            }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": {
+            "description": "`invalid_json` or `invalid_field`: the request is wrong. `unsafe_text`: a text has words that can't be used, so rephrase it. `app_unavailable`: this App can't confirm the action as it is, because `pull` needs a webhook secret and an address that Verily allows, or because the App's name has a character that isn't allowed any more.\n\nThe others are about the reward of a draft that is updated. `reward_ends_before_opening`: it has to end at least an hour after the action opens. `reward_after_closing`: `closesAt` has passed. `reward_terms_locked`: its funding has started. `invalid_request`: it ends too soon to save, so its creator changes the end date in Verily.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    {
+                      "properties": {
+                        "error": {
+                          "enum": [
+                            "invalid_json",
+                            "invalid_field",
+                            "unsafe_text",
+                            "app_unavailable",
+                            "reward_ends_before_opening",
+                            "reward_after_closing",
+                            "reward_terms_locked",
+                            "invalid_request"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      },
+      "get": {
+        "operationId": "listActions",
+        "summary": "List this App's actions, or find one by its key",
+        "description": "Lists the actions that this App verifies, newest first, at most 50 at a time. That includes the ones that its creator made in Verily. With `actionKey`, the list holds the action with that key, or nothing. `actionKey` and `before` can't be sent together, and there are no other parameters. Every answer, also a refusal, has `Cache-Control: no-store`.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" },
+          {
+            "name": "actionKey",
+            "in": "query",
+            "description": "Your own key for the action.",
+            "schema": { "$ref": "#/components/schemas/Key" }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `id` of the last action in the list before, for the older ones. It has to be one of this App's actions.",
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The actions.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionList" },
+                "example": { "actions": [], "hasMore": false }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "422": {
+            "description": "A query parameter is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    { "properties": { "error": { "enum": ["invalid_field"] } } }
+                  ]
+                }
+              }
+            }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/actions/{actionId}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ActionId" }
+      ],
+      "get": {
+        "operationId": "readAction",
+        "summary": "Read an action",
+        "description": "Returns one of this App's actions as it is now. The answer doesn't mention a reward. Every answer, also a refusal, has `Cache-Control: no-store`.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" }
+        ],
+        "responses": {
+          "200": {
+            "description": "The action.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionAnswer" },
+                "example": {
+                  "action": {
+                    "id": "01a0b2c3-2222-7333-8444-555566667777",
+                    "actionKey": "daily-situps",
+                    "revision": 2,
+                    "status": "active",
+                    "title": "Daily sit-ups",
+                    "recurrence": "daily",
+                    "timeZone": "Europe/London",
+                    "maxVerifiedCompletions": 100,
+                    "opensAt": null,
+                    "closesAt": "2026-12-31T23:59:59Z",
+                    "publishedAt": "2026-10-12T07:00:00.25Z",
+                    "requirements": [
+                      {
+                        "id": "01a0b2c3-3333-7444-8555-666677778888",
+                        "requirementKey": "situps",
+                        "verification": "push"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/actions/{actionId}/publish": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ActionId" }
+      ],
+      "post": {
+        "operationId": "publishAction",
+        "summary": "Publish a draft, or a paused action again",
+        "description": "Makes the action live and raises its revision. Repeating a publish whose answer was lost, with the same `expectedRevision`, returns the live action. Saving an action in Verily raises its revision too, so read it again before you publish it.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" }
+        ],
+        "requestBody": { "$ref": "#/components/requestBodies/Revision" },
+        "responses": {
+          "200": {
+            "description": "The action is live.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionAnswer" },
+                "example": {
+                  "action": {
+                    "id": "01a0b2c3-2222-7333-8444-555566667777",
+                    "actionKey": "daily-situps",
+                    "revision": 2,
+                    "status": "active",
+                    "title": "Daily sit-ups",
+                    "recurrence": "daily",
+                    "timeZone": "Europe/London",
+                    "maxVerifiedCompletions": 100,
+                    "opensAt": null,
+                    "closesAt": "2026-12-31T23:59:59Z",
+                    "publishedAt": "2026-10-12T07:00:00.25Z",
+                    "requirements": [
+                      {
+                        "id": "01a0b2c3-3333-7444-8555-666677778888",
+                        "requirementKey": "situps",
+                        "verification": "push"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "408": { "$ref": "#/components/responses/TimedOut" },
+          "409": {
+            "description": "`revision_conflict`: `expectedRevision` isn't the action's revision. `revision_completed`: the action is complete and can't go live again. `invalid_state`: Verily has hidden the action for safety.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    {
+                      "properties": {
+                        "error": { "enum": ["revision_conflict", "revision_completed", "invalid_state"] }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": {
+            "description": "`invalid_json` or `invalid_field`: the request is wrong. `app_unavailable`: this App can't confirm the action as it is, because `pull` needs a webhook secret and an address that Verily allows, or because the App's name has a character that isn't allowed any more. `draft_closed`: `closesAt` has passed, so send a later one first.\n\nThe others are about the draft's reward. `reward_not_funded`: its creator funds it in Verily. `reward_ended`: it was funded and is over, so the action would go live without it. `reward_ends_before_opening`: it's over when the action opens. `reward_after_closing`: `closesAt` has passed, so nobody can earn it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    {
+                      "properties": {
+                        "error": {
+                          "enum": [
+                            "invalid_json",
+                            "invalid_field",
+                            "app_unavailable",
+                            "draft_closed",
+                            "reward_not_funded",
+                            "reward_ended",
+                            "reward_ends_before_opening",
+                            "reward_after_closing"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/actions/{actionId}/pause": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ActionId" }
+      ],
+      "post": {
+        "operationId": "pauseAction",
+        "summary": "Pause a live action",
+        "description": "The action stops taking attempts until it's live again. Pausing doesn't raise the revision. Repeating a pause that worked answers `not_live`.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" }
+        ],
+        "requestBody": { "$ref": "#/components/requestBodies/Revision" },
+        "responses": {
+          "200": {
+            "description": "The action is paused.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ActionAnswer" },
+                "example": {
+                  "action": {
+                    "id": "01a0b2c3-2222-7333-8444-555566667777",
+                    "actionKey": "daily-situps",
+                    "revision": 2,
+                    "status": "paused",
+                    "title": "Daily sit-ups",
+                    "recurrence": "daily",
+                    "timeZone": "Europe/London",
+                    "maxVerifiedCompletions": 100,
+                    "opensAt": null,
+                    "closesAt": "2026-12-31T23:59:59Z",
+                    "publishedAt": "2026-10-12T07:00:00.25Z",
+                    "requirements": [
+                      {
+                        "id": "01a0b2c3-3333-7444-8555-666677778888",
+                        "requirementKey": "situps",
+                        "verification": "push"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "408": { "$ref": "#/components/responses/TimedOut" },
+          "409": {
+            "description": "`revision_conflict`: `expectedRevision` isn't the action's revision. `not_live`: only a live action can be paused.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    { "properties": { "error": { "enum": ["revision_conflict", "not_live"] } } }
+                  ]
+                }
+              }
+            }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": { "$ref": "#/components/responses/WrongRequest" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/links/exchange": {
+      "post": {
+        "operationId": "exchangeLinkCode",
+        "summary": "Exchange a link code for the person's id",
+        "description": "Turns the one-time `code` that a person came back with into their `subject`. A code expires after 5 minutes, works once, and belongs to this App and to the address that the person came back to.\n\nAfter a 503, or when no answer reached you, send the same request again. In the rare case that the code was used all the same, that answers `invalid_grant`, and the person has to link once more.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/LinkExchange" },
+              "example": {
+                "code": "<code>",
+                "redirectUri": "com.example.bakery://linked"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The person's account is linked to this App.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Link" },
+                "example": { "subject": "vls_ABCDEFGHIJKLMNOPQRSTUV" }
+              }
+            }
+          },
+          "400": {
+            "description": "The code is wrong, used, expired, another App's, or was sent with another return address. The answer never says which, and doesn't use up a good code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    { "properties": { "error": { "enum": ["invalid_grant"] } } }
+                  ]
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "408": { "$ref": "#/components/responses/TimedOut" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": { "$ref": "#/components/responses/WrongRequest" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/verification-requests": {
+      "post": {
+        "operationId": "createVerificationRequest",
+        "summary": "Ask a person for a proof",
+        "description": "Creates a request that one person can answer once in the Verily app. Send the person to the `url` in the answer. They come back to `redirectUri`, and `verification_request.completed` tells your server when there is a result.\n\nAn App can make 60 of these requests a minute.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/VerificationRequestDraft" },
+              "example": {
+                "kind": "video",
+                "instructions": "Show your finished sourdough.",
+                "check": "content",
+                "shareEvidence": false,
+                "redirectUri": "com.example.bakery://verily",
+                "expiresInSeconds": 900,
+                "state": "Jq3vT0c8mWzR"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The request is open.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/VerificationRequest" },
+                "example": {
+                  "requestId": "01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
+                  "url": "https://verily.fun/r/01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
+                  "appUrl": "verily://r/01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
+                  "status": "open",
+                  "expiresAt": "2026-10-12T16:15:00Z"
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "408": { "$ref": "#/components/responses/TimedOut" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": {
+            "description": "`invalid_json` or `invalid_field`: the request is wrong. `unsafe_text`: the `instructions` have words that can't be used. `redirect_uri_not_registered`: `redirectUri` isn't a return address of this App, or phones can't open it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    {
+                      "properties": {
+                        "error": {
+                          "enum": ["invalid_json", "invalid_field", "unsafe_text", "redirect_uri_not_registered"]
+                        },
+                        "field": {
+                          "description": "The field that is wrong, if it's one of these.",
+                          "enum": [
+                            "kind",
+                            "check",
+                            "shareEvidence",
+                            "redirectUri",
+                            "expiresInSeconds",
+                            "instructions",
+                            "place",
+                            "liveChallenge",
+                            "state"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/api/v1/verification-requests/{requestId}/receipt": {
+      "parameters": [
+        {
+          "name": "requestId",
+          "in": "path",
+          "required": true,
+          "description": "The `requestId` that you kept for this person, and not the one in the address that they came back with. Any other value answers 404 `not_found`.",
+          "schema": { "type": "string", "format": "uuid" }
+        }
+      ],
+      "post": {
+        "operationId": "collectReceipt",
+        "summary": "Get the signed receipt of a request",
+        "description": "With the `code` that the person came back with, this also shows that the person who came back is the one who answered. Without one, the App key alone gets the receipt, as often as you like. A code works once, within 5 minutes, and only the newest one works.\n\nAfter a 503 `unavailable`, or when no answer reached you, send the same request again. In the rare case that the code was used all the same, that answers `invalid_grant`, and `{}` still gets the receipt.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Timestamp" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ReceiptQuestion" },
+              "example": { "code": "<code>" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The result. `pendingReview` can still change, so wait for `verification_request.completed` or ask again.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/NoStore" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReceiptAnswer" },
+                "example": {
+                  "requestId": "01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
+                  "status": "verified",
+                  "receipt": "<signed receipt>"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The code is wrong, used, or expired, or there is a newer one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    { "properties": { "error": { "enum": ["invalid_grant"] } } }
+                  ]
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "408": { "$ref": "#/components/responses/TimedOut" },
+          "409": {
+            "description": "The request has no result yet, or Verily holds it for safety. This doesn't use up the code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    { "properties": { "error": { "enum": ["not_ready"] } } }
+                  ]
+                }
+              }
+            }
+          },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": {
+            "description": "The request is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    {
+                      "properties": {
+                        "error": { "enum": ["invalid_json", "invalid_field"] },
+                        "field": {
+                          "description": "The field that is wrong, if it's this one.",
+                          "enum": ["code"]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": {
+            "description": "`unavailable`: Verily is busy, so send the same request again. `receipts_unavailable`: this server has no key to sign with.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "#/components/schemas/Refusal" },
+                    { "properties": { "error": { "enum": ["unavailable", "receipts_unavailable"] } } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/.well-known/jwks.json": {
+      "get": {
+        "operationId": "readReceiptKeys",
+        "summary": "Read the keys that receipts are signed with",
+        "description": "The public keys, as a JSON Web Key Set: the one that signs now and every earlier one. It needs no App key. Keep the keys instead of fetching them for every receipt, and fetch them again when none of them has the receipt's `kid`.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The keys. A server that signs no receipts has none.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReceiptKeys" },
+                "example": {
+                  "keys": [
+                    {
+                      "kty": "OKP",
+                      "crv": "Ed25519",
+                      "alg": "EdDSA",
+                      "use": "sig",
+                      "kid": "cN5z1_WitTtRtzoQslG1D22dzc9d0gQAW7XIx5Rv2NE",
+                      "x": "8PIyVPUD2RKjC2o7RyQOylghCth7LEYH4U5NIuKUsYY"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "attempt.verify": {
+      "post": {
+        "operationId": "answerPullCheck",
+        "summary": "Verily asks whether a person did it",
+        "description": "Sent to the App's webhook address when somebody says that they did an action with `pull` verification. Answer within 10 seconds. Any other answer counts as a failed call, never as `accepted`, and Verily asks again with the same `id`: 30 seconds later, then after twice as long each time up to an hour, at most 12 times in 24 hours.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Verily-Event",
+            "in": "header",
+            "required": true,
+            "schema": { "const": "attempt.verify" }
+          },
+          { "$ref": "#/components/parameters/EventId" },
+          { "$ref": "#/components/parameters/Signature" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PullCheck" },
+              "example": {
+                "id": "vev_ABCDEFGHIJKLMNOPQRSTUV",
+                "type": "attempt.verify",
+                "attempt": "01a0b2c3-4444-7555-8666-777788889999",
+                "action": "daily-situps",
+                "subject": "vls_ABCDEFGHIJKLMNOPQRSTUV",
+                "reference": "order-1234",
+                "requestedAt": "2026-10-12T08:31:00Z"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Your answer, in at most 4 KB. After `pending`, send the same `attempt` to `POST /api/v1/confirmations` later.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Verdict" },
+                "example": { "verdict": "accepted" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "attempt.verified": {
+      "post": {
+        "operationId": "hearAttemptVerified",
+        "summary": "A person's attempt was verified",
+        "description": "Sent for a person who linked their account to the App before it happened. Events can arrive out of order, so compare `createdAt`.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Verily-Event",
+            "in": "header",
+            "required": true,
+            "schema": { "const": "attempt.verified" }
+          },
+          { "$ref": "#/components/parameters/EventId" },
+          { "$ref": "#/components/parameters/DeliveryAttempt" },
+          { "$ref": "#/components/parameters/Signature" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  { "$ref": "#/components/schemas/Event" },
+                  {
+                    "properties": {
+                      "type": { "const": "attempt.verified" },
+                      "data": {
+                        "allOf": [
+                          { "$ref": "#/components/schemas/AttemptResult" },
+                          { "properties": { "status": { "const": "verified" } } }
+                        ]
+                      }
+                    }
+                  }
+                ]
+              },
+              "example": {
+                "id": "vev_ABCDEFGHIJKLMNOPQRSTUV",
+                "type": "attempt.verified",
+                "createdAt": "2026-10-12T08:31:40Z",
+                "data": {
+                  "attempt": "01a0b2c3-4444-7555-8666-777788889999",
+                  "action": "daily-situps",
+                  "revision": 2,
+                  "subject": "vls_ABCDEFGHIJKLMNOPQRSTUV",
+                  "period": "2026-10-12",
+                  "status": "verified",
+                  "settledAt": "2026-10-12T08:31:40Z"
+                }
+              }
+            }
+          }
+        },
+        "responses": { "2XX": { "$ref": "#/components/responses/Delivered" } }
+      }
+    },
+    "attempt.rejected": {
+      "post": {
+        "operationId": "hearAttemptRejected",
+        "summary": "A person's attempt was rejected",
+        "description": "Sent for a person who linked their account to the App before it happened. If an appeal changes the outcome, `attempt.verified` follows.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Verily-Event",
+            "in": "header",
+            "required": true,
+            "schema": { "const": "attempt.rejected" }
+          },
+          { "$ref": "#/components/parameters/EventId" },
+          { "$ref": "#/components/parameters/DeliveryAttempt" },
+          { "$ref": "#/components/parameters/Signature" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  { "$ref": "#/components/schemas/Event" },
+                  {
+                    "properties": {
+                      "type": { "const": "attempt.rejected" },
+                      "data": {
+                        "allOf": [
+                          { "$ref": "#/components/schemas/AttemptResult" },
+                          {
+                            "required": ["reason"],
+                            "properties": {
+                              "status": { "const": "rejected" },
+                              "reason": {
+                                "type": "string",
+                                "description": "A code for why."
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                ]
+              },
+              "example": {
+                "id": "vev_ABCDEFGHIJKLMNOPQRSTUV",
+                "type": "attempt.rejected",
+                "createdAt": "2026-10-12T08:31:40Z",
+                "data": {
+                  "attempt": "01a0b2c3-4444-7555-8666-777788889999",
+                  "action": "daily-situps",
+                  "revision": 2,
+                  "subject": "vls_ABCDEFGHIJKLMNOPQRSTUV",
+                  "period": "2026-10-12",
+                  "status": "rejected",
+                  "settledAt": "2026-10-12T08:31:40Z",
+                  "reason": "proof_rejected"
+                }
+              }
+            }
+          }
+        },
+        "responses": { "2XX": { "$ref": "#/components/responses/Delivered" } }
+      }
+    },
+    "payout.released": {
+      "post": {
+        "operationId": "hearPayoutReleased",
+        "summary": "A person's reward was paid",
+        "description": "Sent for a person who linked their account to the App before it happened. It never names their wallet or the transaction.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Verily-Event",
+            "in": "header",
+            "required": true,
+            "schema": { "const": "payout.released" }
+          },
+          { "$ref": "#/components/parameters/EventId" },
+          { "$ref": "#/components/parameters/DeliveryAttempt" },
+          { "$ref": "#/components/parameters/Signature" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  { "$ref": "#/components/schemas/Event" },
+                  {
+                    "properties": {
+                      "type": { "const": "payout.released" },
+                      "data": { "$ref": "#/components/schemas/Payout" }
+                    }
+                  }
+                ]
+              },
+              "example": {
+                "id": "vev_ABCDEFGHIJKLMNOPQRSTUV",
+                "type": "payout.released",
+                "createdAt": "2026-10-12T08:40:00Z",
+                "data": {
+                  "payout": "01a0b2c3-5555-7666-8777-88889999aaaa",
+                  "attempt": "01a0b2c3-4444-7555-8666-777788889999",
+                  "action": "daily-situps",
+                  "subject": "vls_ABCDEFGHIJKLMNOPQRSTUV",
+                  "amountAtoms": "2500000",
+                  "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                  "releasedAt": "2026-10-12T08:39:52Z"
+                }
+              }
+            }
+          }
+        },
+        "responses": { "2XX": { "$ref": "#/components/responses/Delivered" } }
+      }
+    },
+    "verification_request.completed": {
+      "post": {
+        "operationId": "hearVerificationRequestCompleted",
+        "summary": "A verification request has a result",
+        "description": "Sent when a request is verified, rejected, declined, or expired. If an appeal changes a rejection, a second event with its own `id` carries the new receipt.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Verily-Event",
+            "in": "header",
+            "required": true,
+            "schema": { "const": "verification_request.completed" }
+          },
+          { "$ref": "#/components/parameters/EventId" },
+          { "$ref": "#/components/parameters/DeliveryAttempt" },
+          { "$ref": "#/components/parameters/Signature" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  { "$ref": "#/components/schemas/Event" },
+                  {
+                    "properties": {
+                      "type": { "const": "verification_request.completed" },
+                      "data": { "$ref": "#/components/schemas/VerificationResult" }
+                    }
+                  }
+                ]
+              },
+              "example": {
+                "id": "vev_ABCDEFGHIJKLMNOPQRSTUV",
+                "type": "verification_request.completed",
+                "createdAt": "2026-10-12T16:01:40Z",
+                "data": {
+                  "request": "01a0b2c4-5d6e-7f80-9a1b-2c3d4e5f6071",
+                  "status": "verified",
+                  "receipt": "<signed receipt>"
+                }
+              }
+            }
+          }
+        },
+        "responses": { "2XX": { "$ref": "#/components/responses/Delivered" } }
+      }
+    },
+    "webhook.test": {
+      "post": {
+        "operationId": "hearWebhookTest",
+        "summary": "A test that the App's owner asked for",
+        "description": "Sent once by **Send a test** on the App's page, and never again if it fails.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "Verily-Event",
+            "in": "header",
+            "required": true,
+            "schema": { "const": "webhook.test" }
+          },
+          { "$ref": "#/components/parameters/EventId" },
+          { "$ref": "#/components/parameters/DeliveryAttempt" },
+          { "$ref": "#/components/parameters/Signature" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  { "$ref": "#/components/schemas/Event" },
+                  {
+                    "properties": {
+                      "type": { "const": "webhook.test" },
+                      "data": { "type": "object", "maxProperties": 0 }
+                    }
+                  }
+                ]
+              },
+              "example": {
+                "id": "vev_ABCDEFGHIJKLMNOPQRSTUV",
+                "type": "webhook.test",
+                "createdAt": "2026-10-12T16:01:40Z",
+                "data": {}
+              }
+            }
+          }
+        },
+        "responses": { "2XX": { "$ref": "#/components/responses/Delivered" } }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "appKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An App key, `vly_<16 hex digits>.<43 base64url characters>`, from the App's page in Verily. It's shown once."
+      }
+    },
+    "parameters": {
+      "Timestamp": {
+        "name": "Verily-Timestamp",
+        "in": "header",
+        "required": true,
+        "description": "The current Unix time in seconds, within 300 seconds of Verily's clock. Send it once.",
+        "schema": { "type": "integer", "minimum": 0, "maximum": 999999999999 },
+        "example": 1791820800
+      },
+      "ActionId": {
+        "name": "actionId",
+        "in": "path",
+        "required": true,
+        "description": "The action's `id`. Any value that isn't the id of one of this App's actions answers 404 `not_found`.",
+        "schema": { "type": "string", "format": "uuid" }
+      },
+      "EventId": {
+        "name": "Verily-Event-Id",
+        "in": "header",
+        "required": true,
+        "description": "The same as `id` in the body.",
+        "schema": { "$ref": "#/components/schemas/EventId" }
+      },
+      "DeliveryAttempt": {
+        "name": "Verily-Delivery-Attempt",
+        "in": "header",
+        "required": true,
+        "description": "1 for the first call with this event, and one more for each call after it.",
+        "schema": { "type": "integer", "minimum": 1, "maximum": 12 }
+      },
+      "Signature": {
+        "name": "Verily-Signature",
+        "in": "header",
+        "required": true,
+        "description": "`t=<Unix time>,v1=<signature>`. The signature is the HMAC-SHA256, in hex, of `<Unix time>.<body>` with the whole webhook secret as its key. For 24 hours after the secret was rotated there is a second `v1` from the one before. Check it with the bytes that arrived, before you do anything with the body.",
+        "schema": {
+          "type": "string",
+          "pattern": "^t=[0-9]+,v1=[0-9a-f]{64}(,v1=[0-9a-f]{64})?$"
+        }
+      }
+    },
+    "headers": {
+      "NoStore": {
+        "description": "No cache may keep the answer.",
+        "required": true,
+        "schema": { "const": "no-store" }
+      }
+    },
+    "requestBodies": {
+      "Revision": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["expectedRevision"],
+              "properties": {
+                "expectedRevision": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483648,
+                  "description": "The action's `revision` when you last read it."
+                }
+              }
+            },
+            "example": { "expectedRevision": 1 }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "`invalid_credentials`: the key is missing, wrong, or revoked, or its App is revoked or stopped for safety, or the App's owner has no working account any more. `invalid_timestamp`: send one `Verily-Timestamp` with the current time, and check your server's clock.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["invalid_credentials", "invalid_timestamp"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "This App has nothing with that id.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["not_found"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "UnknownPath": {
+        "description": "There is no such path under `/api/v1/`, whatever the method.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["unknown_path"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "A path under `/api/v1/` doesn't take this method.",
+        "headers": {
+          "Allow": {
+            "description": "The methods that the path takes, separated by commas.",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["method_not_allowed"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "TimedOut": {
+        "description": "For 30 seconds nothing more of the body arrived. Send the whole request again.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["timed_out"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "The body is larger than 16 KiB.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["payload_too_large"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "The body wasn't sent as `Content-Type: application/json`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["unsupported_media_type"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "WrongRequest": {
+        "description": "`invalid_json`: send one whole JSON object. `invalid_field`: correct the field that the message names.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["invalid_json", "invalid_field"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "The App has made too many requests. Wait for the number of seconds in `Retry-After`.",
+        "headers": {
+          "Retry-After": {
+            "description": "In how many seconds to try again.",
+            "required": true,
+            "schema": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["rate_limited"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Verily failed. Send the same request again later.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["internal_error"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "Verily is busy. Send the same request again.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Refusal" },
+                { "properties": { "error": { "enum": ["unavailable"] } } }
+              ]
+            }
+          }
+        }
+      },
+      "Delivered": {
+        "description": "Any 2xx within 10 seconds, and its body is ignored. After anything else Verily sends the same event again, with the same `id`: 30 seconds later, then after twice as long each time up to 2 hours, at most 12 times in all. So act on each `id` once."
+      }
+    },
+    "schemas": {
+      "Refusal": {
+        "type": "object",
+        "required": ["error", "message"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "A stable code for your server to act on."
+          },
+          "message": {
+            "type": "string",
+            "description": "What to change, for a developer. It can be reworded, and never repeats what you sent."
+          }
+        }
+      },
+      "Key": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+        "description": "3 to 64 lowercase letters, digits, or hyphens. It starts and ends with a letter or digit."
+      },
+      "Subject": {
+        "type": "string",
+        "pattern": "^vls_[A-Za-z0-9_-]{22}$",
+        "description": "A person's id for this App. Another App gets another one for the same person."
+      },
+      "EventId": {
+        "type": "string",
+        "pattern": "^vev_[A-Za-z0-9_-]{22}$",
+        "description": "The event's id. It stays the same when Verily sends the event again."
+      },
+      "SentTime": {
+        "type": "string",
+        "format": "date-time",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](\\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$",
+        "description": "An RFC 3339 time with an offset or `Z`, and at most six digits after the second."
+      },
+      "Time": {
+        "type": "string",
+        "format": "date-time",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "description": "An RFC 3339 time in UTC, in whole seconds."
+      },
+      "Confirmation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["eventId", "action", "subject", "occurredAt"],
+        "properties": {
+          "eventId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+            "description": "Your own id for what happened: 1 to 128 letters, digits, dots, underscores, colons, or hyphens."
+          },
+          "action": {
+            "$ref": "#/components/schemas/Key",
+            "description": "The action's `actionKey`, or for an action made in Verily, the key on the App's page."
+          },
+          "subject": { "$ref": "#/components/schemas/Subject" },
+          "occurredAt": {
+            "$ref": "#/components/schemas/SentTime",
+            "description": "When the person did it: an RFC 3339 time with an offset or `Z`, and at most six digits after the second."
+          },
+          "attempt": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "description": "The `attempt` of an `attempt.verify` call that you answered with `pending`, in lowercase. An action with `pull` verification is confirmed only with it. Leave it out otherwise, and don't send null."
+          }
+        }
+      },
+      "ConfirmationAccepted": {
+        "type": "object",
+        "required": ["status", "eventId", "attemptStatus"],
+        "properties": {
+          "status": { "enum": ["accepted", "duplicate"] },
+          "eventId": { "type": "string" },
+          "attemptStatus": {
+            "enum": [
+              "collectingEvidence",
+              "verifying",
+              "pendingReview",
+              "verified",
+              "rejected",
+              "capacityReached"
+            ],
+            "description": "What became of the person's attempt. `capacityReached` means that the action was full."
+          }
+        }
+      },
+      "ConfirmationRejected": {
+        "type": "object",
+        "required": ["status", "eventId", "error", "message", "duplicate"],
+        "properties": {
+          "status": { "const": "rejected" },
+          "eventId": { "type": "string" },
+          "error": {
+            "type": "string",
+            "description": "A stable code for your server to act on."
+          },
+          "message": {
+            "type": "string",
+            "description": "Why, for a developer. It can be reworded."
+          },
+          "duplicate": {
+            "type": "boolean",
+            "description": "`true` when this repeats a decision that was stored before."
+          }
+        }
+      },
+      "ConfirmationConflict": {
+        "type": "object",
+        "required": ["status", "eventId", "error", "message"],
+        "properties": {
+          "status": { "const": "rejected" },
+          "eventId": { "type": "string" },
+          "error": { "enum": ["event_conflict"] },
+          "message": {
+            "type": "string",
+            "description": "Why, for a developer. It can be reworded."
+          }
+        }
+      },
+      "ActionDraft": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actionKey", "title", "description", "recurrence", "timeZone", "requirements"],
+        "properties": {
+          "actionKey": {
+            "$ref": "#/components/schemas/Key",
+            "description": "Your own key for the action: 3 to 64 lowercase letters, digits, or hyphens. It starts and ends with a letter or digit."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "\\S",
+            "description": "1 to 120 characters. Spaces at both ends are removed first."
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "pattern": "\\S",
+            "description": "1 to 1,000 characters. Spaces at both ends are removed first."
+          },
+          "recurrence": {
+            "enum": ["once", "daily"],
+            "description": "Whether a person can do it once, or once a day."
+          },
+          "timeZone": {
+            "type": "string",
+            "description": "An IANA time zone, such as `Europe/London`. A daily action's days begin and end in it."
+          },
+          "maxVerifiedCompletions": {
+            "type": ["integer", "null"],
+            "minimum": 1,
+            "maximum": 1000000,
+            "description": "How many times the action can be completed, by everybody together. There is no limit without it."
+          },
+          "opensAt": {
+            "oneOf": [{ "$ref": "#/components/schemas/SentTime" }, { "type": "null" }],
+            "description": "When people can start: an RFC 3339 time with an offset or `Z`, and at most six digits after the second. In UTC, its year has four digits."
+          },
+          "closesAt": {
+            "oneOf": [{ "$ref": "#/components/schemas/SentTime" }, { "type": "null" }],
+            "description": "When it's over, in the same form as `opensAt`. It must be after `opensAt`."
+          },
+          "requirements": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "description": "Exactly one, which this App verifies.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["requirementKey", "title", "instructions"],
+              "properties": {
+                "requirementKey": { "$ref": "#/components/schemas/Key" },
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120,
+                  "pattern": "\\S",
+                  "description": "1 to 120 characters. Spaces at both ends are removed first."
+                },
+                "instructions": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1000,
+                  "pattern": "\\S",
+                  "description": "What to do, in 1 to 1,000 characters. Spaces at both ends are removed first."
+                },
+                "isRequired": {
+                  "enum": [true, null],
+                  "default": true,
+                  "description": "Only `true`, because an action needs a required proof."
+                },
+                "verification": {
+                  "enum": ["push", "pull", null],
+                  "default": "push",
+                  "description": "With `push` you confirm people yourself. With `pull` Verily asks your webhook."
+                }
+              }
+            }
+          }
+        }
+      },
+      "Action": {
+        "type": "object",
+        "required": [
+          "id",
+          "actionKey",
+          "revision",
+          "status",
+          "title",
+          "recurrence",
+          "timeZone",
+          "maxVerifiedCompletions",
+          "opensAt",
+          "closesAt",
+          "publishedAt",
+          "requirements"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "actionKey": { "type": "string" },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Send it as `expectedRevision` to publish or pause the action."
+          },
+          "status": { "enum": ["draft", "active", "paused", "completed"] },
+          "title": { "type": "string" },
+          "recurrence": { "enum": ["once", "daily"] },
+          "timeZone": { "type": "string" },
+          "maxVerifiedCompletions": { "type": ["integer", "null"] },
+          "opensAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "In UTC."
+          },
+          "closesAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "In UTC."
+          },
+          "publishedAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "When it first went live, in UTC."
+          },
+          "requirements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "requirementKey", "verification"],
+              "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "requirementKey": { "type": "string" },
+                "verification": { "enum": ["push", "pull"] }
+              }
+            }
+          }
+        }
+      },
+      "ActionAnswer": {
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+          "action": { "$ref": "#/components/schemas/Action" }
+        }
+      },
+      "ActionList": {
+        "type": "object",
+        "required": ["actions", "hasMore"],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "$ref": "#/components/schemas/Action" }
+          },
+          "hasMore": {
+            "type": "boolean",
+            "description": "Whether there are older ones. Get them with the last one's `id` as `before`."
+          }
+        }
+      },
+      "LinkExchange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "redirectUri"],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "The `code` from the address that the person came back to."
+          },
+          "redirectUri": {
+            "type": "string",
+            "description": "The registered address that the person came back to, exactly as it's registered."
+          },
+          "externalUserId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+            "description": "Your own id for the person, if you want Verily to keep it with the link: 1 to 128 characters without control characters. Spaces at both ends are removed first. If the link already has another one, the answer is `invalid_grant`. Leave it out otherwise, and don't send null."
+          }
+        }
+      },
+      "Link": {
+        "type": "object",
+        "required": ["subject"],
+        "properties": {
+          "subject": { "$ref": "#/components/schemas/Subject" },
+          "linkId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Only if you sent `externalUserId`."
+          },
+          "externalUserId": {
+            "type": "string",
+            "description": "Only if you sent `externalUserId`."
+          }
+        },
+        "dependentRequired": {
+          "linkId": ["externalUserId"],
+          "externalUserId": ["linkId"]
+        }
+      },
+      "VerificationRequestDraft": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "check", "shareEvidence", "redirectUri", "expiresInSeconds"],
+        "description": "Leave out an optional field instead of sending null.",
+        "properties": {
+          "kind": { "enum": ["video", "photo", "audio", "location"] },
+          "check": {
+            "enum": ["captureOnly", "content"],
+            "description": "`captureOnly` checks only how the proof was made. `content` also checks that it shows what the `instructions` say."
+          },
+          "shareEvidence": {
+            "type": "boolean",
+            "description": "Whether you want to download the capture. The person sees this before they agree."
+          },
+          "redirectUri": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "One of the App's return addresses, exactly as it's registered, in at most 512 bytes of UTF-8."
+          },
+          "expiresInSeconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 280,
+            "pattern": "\\S",
+            "description": "What to show, in at most 280 characters. The person reads it. Spaces at both ends are removed first."
+          },
+          "place": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["latitude", "longitude", "radiusMeters"],
+            "description": "The receipt says whether the person was inside, not where they were.",
+            "properties": {
+              "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+              "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+              "radiusMeters": { "type": "number", "minimum": 10, "maximum": 5000 }
+            }
+          },
+          "liveChallenge": {
+            "enum": ["spokenWord", "none"],
+            "description": "Whether the person says a word that Verily picks while they record. It's `spokenWord` for video and audio unless you send `none`."
+          },
+          "state": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[^\\\\\\u0000-\\u001f\\u007f-\\u009f]*$",
+            "description": "Comes back unchanged with the person: 1 to 256 bytes of UTF-8 without control characters or `\\`. Always send one, made up anew for each request, and compare it."
+          }
+        },
+        "allOf": [
+          {
+            "if": { "required": ["check"], "properties": { "check": { "const": "content" } } },
+            "then": { "required": ["instructions"] }
+          },
+          {
+            "if": { "required": ["kind"], "properties": { "kind": { "const": "location" } } },
+            "then": {
+              "required": ["place"],
+              "properties": {
+                "check": { "const": "captureOnly" },
+                "shareEvidence": { "const": false },
+                "liveChallenge": { "const": "none" }
+              }
+            }
+          },
+          {
+            "if": { "required": ["kind"], "properties": { "kind": { "const": "photo" } } },
+            "then": { "properties": { "liveChallenge": { "const": "none" } } }
+          }
+        ]
+      },
+      "VerificationRequest": {
+        "type": "object",
+        "required": ["requestId", "url", "appUrl", "status", "expiresAt"],
+        "properties": {
+          "requestId": { "type": "string", "format": "uuid" },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Where to send the person. It always works, also on a computer."
+          },
+          "appUrl": {
+            "type": "string",
+            "format": "uri",
+            "description": "Opens the Verily app at once, and does nothing on a phone that doesn't have it."
+          },
+          "status": { "const": "open" },
+          "expiresAt": { "$ref": "#/components/schemas/Time" }
+        }
+      },
+      "ReceiptQuestion": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The `code` from the address that the person came back to, in at most 128 bytes. Leave it out to ask with the App key alone, and don't send null."
+          }
+        }
+      },
+      "ReceiptAnswer": {
+        "type": "object",
+        "required": ["requestId", "status", "receipt"],
+        "properties": {
+          "requestId": { "type": "string", "format": "uuid" },
+          "status": {
+            "enum": ["verified", "rejected", "pendingReview", "declined", "expired"],
+            "description": "`verified` is the only one that means yes."
+          },
+          "receipt": { "$ref": "#/components/schemas/Receipt" },
+          "evidence": {
+            "type": "object",
+            "required": ["url", "expiresAt"],
+            "description": "Only if you asked for `shareEvidence` and the person sent a capture.",
+            "properties": {
+              "url": {
+                "type": "string",
+                "format": "uri",
+                "description": "Where to download the capture. It works for 5 minutes."
+              },
+              "expiresAt": { "$ref": "#/components/schemas/Time" }
+            }
+          }
+        }
+      },
+      "Receipt": {
+        "type": "string",
+        "contentMediaType": "application/jwt",
+        "contentSchema": { "$ref": "#/components/schemas/ReceiptClaims" },
+        "description": "A compact JWS, signed with `EdDSA`. Its header is `{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"…\"}`, where `kid` is one of the keys in `/.well-known/jwks.json`, and its payload is `ReceiptClaims`."
+      },
+      "ReceiptClaims": {
+        "type": "object",
+        "required": ["iss", "aud", "jti", "iat", "kind", "status", "checks"],
+        "properties": {
+          "iss": { "const": "https://verily.fun" },
+          "aud": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The App ID from the App's page. Check that it's yours."
+          },
+          "sub": {
+            "$ref": "#/components/schemas/Subject",
+            "description": "Who answered. Left out if nobody did, or if they declined."
+          },
+          "jti": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The `requestId`. Check that it's the request you made."
+          },
+          "iat": {
+            "type": "integer",
+            "description": "When it was signed, as Unix time in seconds. Of two receipts for the same request, the later one counts."
+          },
+          "kind": { "enum": ["video", "photo", "audio", "location"] },
+          "status": { "enum": ["verified", "rejected", "pendingReview", "declined", "expired"] },
+          "checks": {
+            "type": "object",
+            "required": [
+              "liveCapture",
+              "deviceIntegrity",
+              "captureSignature",
+              "place",
+              "liveChallenge",
+              "content"
+            ],
+            "properties": {
+              "liveCapture": { "$ref": "#/components/schemas/Check" },
+              "deviceIntegrity": { "$ref": "#/components/schemas/Check" },
+              "captureSignature": { "$ref": "#/components/schemas/Check" },
+              "place": { "enum": ["inside", "outside", "notChecked"] },
+              "liveChallenge": { "$ref": "#/components/schemas/Check" },
+              "content": { "$ref": "#/components/schemas/Check" }
+            }
+          },
+          "submittedAt": {
+            "$ref": "#/components/schemas/Time",
+            "description": "When the proof reached Verily, not when it was recorded."
+          },
+          "evidence": {
+            "type": "object",
+            "required": ["sha256", "mimeType"],
+            "description": "Only for a capture.",
+            "properties": {
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "mimeType": { "type": "string" }
+            }
+          }
+        }
+      },
+      "Check": { "enum": ["passed", "failed", "notChecked"] },
+      "ReceiptKeys": {
+        "type": "object",
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kty", "crv", "alg", "use", "kid", "x"],
+              "properties": {
+                "kty": { "const": "OKP" },
+                "crv": { "const": "Ed25519" },
+                "alg": { "const": "EdDSA" },
+                "use": { "const": "sig" },
+                "kid": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{43}$",
+                  "description": "The key's RFC 7638 thumbprint."
+                },
+                "x": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" }
+              }
+            }
+          }
+        }
+      },
+      "PullCheck": {
+        "type": "object",
+        "required": ["id", "type", "attempt", "action", "subject", "reference", "requestedAt"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/EventId" },
+          "type": { "const": "attempt.verify" },
+          "attempt": { "type": "string", "format": "uuid" },
+          "action": {
+            "type": "string",
+            "description": "The action's `actionKey`."
+          },
+          "subject": { "$ref": "#/components/schemas/LinkedPerson" },
+          "reference": {
+            "type": ["string", "null"],
+            "maxLength": 120,
+            "pattern": "^[A-Za-z0-9 ._@#:/+-]*$",
+            "description": "What the person typed for you to find them by, such as an order number. They can leave it out."
+          },
+          "requestedAt": { "$ref": "#/components/schemas/Time" }
+        }
+      },
+      "Verdict": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["verdict"],
+        "properties": {
+          "verdict": { "enum": ["accepted", "rejected", "pending"] },
+          "reason": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,64}$",
+            "description": "A short code of your own. Verily checks its form and doesn't keep it. Leave it out otherwise, and don't send null."
+          }
+        }
+      },
+      "Event": {
+        "type": "object",
+        "required": ["id", "type", "createdAt", "data"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/EventId" },
+          "type": { "type": "string" },
+          "createdAt": { "$ref": "#/components/schemas/Time" },
+          "data": { "type": "object" }
+        }
+      },
+      "LinkedPerson": {
+        "type": "string",
+        "description": "The person's `subject`. A link that is older than these ids has the App's own id for the person instead."
+      },
+      "AttemptResult": {
+        "type": "object",
+        "required": ["attempt", "action", "revision", "subject", "period", "status", "settledAt"],
+        "properties": {
+          "attempt": { "type": "string", "format": "uuid" },
+          "action": {
+            "type": "string",
+            "description": "The action's `actionKey`."
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The action's revision."
+          },
+          "subject": { "$ref": "#/components/schemas/LinkedPerson" },
+          "period": {
+            "type": "string",
+            "pattern": "^(once|[0-9]{4}-[0-9]{2}-[0-9]{2})$",
+            "description": "The day that it counts for, in the action's time zone, or `once` for an action that isn't daily."
+          },
+          "status": { "enum": ["verified", "rejected"] },
+          "settledAt": { "$ref": "#/components/schemas/Time" }
+        }
+      },
+      "Payout": {
+        "type": "object",
+        "required": ["payout", "attempt", "action", "subject", "amountAtoms", "mint", "releasedAt"],
+        "properties": {
+          "payout": { "type": "string", "format": "uuid" },
+          "attempt": { "type": "string", "format": "uuid" },
+          "action": {
+            "type": "string",
+            "description": "The action's `actionKey`."
+          },
+          "subject": { "$ref": "#/components/schemas/LinkedPerson" },
+          "amountAtoms": {
+            "type": "string",
+            "pattern": "^[0-9]+$",
+            "description": "The amount in the token's smallest unit. It's text, because it can be larger than a JSON number holds exactly."
+          },
+          "mint": {
+            "type": "string",
+            "description": "The Solana address of the token."
+          },
+          "releasedAt": { "$ref": "#/components/schemas/Time" }
+        }
+      },
+      "VerificationResult": {
+        "type": "object",
+        "required": ["request", "status"],
+        "properties": {
+          "request": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The `requestId`."
+          },
+          "status": { "enum": ["verified", "rejected", "declined", "expired"] },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt",
+            "description": "Left out by a server that has no key to sign with."
+          }
+        }
+      }
+    }
+  }
+}

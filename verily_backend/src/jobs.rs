@@ -2018,8 +2018,10 @@ mod tests {
 			subject: Some("vls_AAAAAAAAAAAAAAAAAAAAAA".into()),
 			created_at: now,
 		};
+		let question = pull_question(&row, &attempt, &action, &link, None);
+		crate::openapi::check_call("attempt.verify", question.to_string().as_bytes());
 		assert_eq!(
-			pull_question(&row, &attempt, &action, &link, None),
+			question,
 			serde_json::json!({
 				"id": webhook_event_id(Uuid::from_u128(1)),
 				"type": "attempt.verify",

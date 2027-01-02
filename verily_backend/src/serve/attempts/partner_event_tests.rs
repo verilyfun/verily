@@ -97,11 +97,15 @@ impl Partner {
 	}
 
 	async fn events(&self) -> Vec<VerilyAppWebhookDeliveryRow> {
-		VerilyAppWebhookDeliveryRow::query()
+		let events = VerilyAppWebhookDeliveryRow::query()
 			.order_by(|row| row.id.asc())
 			.all(&self.db)
 			.await
-			.unwrap()
+			.unwrap();
+		for event in &events {
+			crate::openapi::check_event(&event.event_type, &data(event));
+		}
+		events
 	}
 
 	async fn call(&self, event: &VerilyAppWebhookDeliveryRow, number: i64) -> rpc::Result<()> {
@@ -120,6 +124,7 @@ impl Partner {
 			assert_eq!(url, "https://127.0.0.1/hook");
 			assert_eq!(keys.current, "test");
 			assert_eq!(event.attempt, Some(number));
+			crate::openapi::check_call(event.kind, body);
 			let body = String::from_utf8(body.to_vec()).unwrap();
 			sent.lock().unwrap().push(format!("{} {body}", event.kind));
 			answer
@@ -566,6 +571,7 @@ async fn an_outcome_that_an_appeal_changed_is_not_sent_after_the_new_one() {
 	let mut attempt = partner.attempt("walker@example.com").await;
 	partner.link(&attempt).await;
 	attempt.status = "rejected".into();
+	attempt.rejection_code = Some("proof_rejected".into());
 	attempt.save(&partner.db).await.unwrap();
 	events::attempt_settled(&partner.db, &partner.action, &attempt)
 		.await

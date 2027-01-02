@@ -3,6 +3,8 @@
 
 #[path = "support/agent.rs"]
 mod agent;
+#[path = "support/openapi.rs"]
+mod openapi;
 
 use std::fmt::Write as _;
 use std::task::Poll;
@@ -18,9 +20,12 @@ use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::extract::Request;
+use leptoskit_axum::axum::http::Method;
+use leptoskit_axum::axum::http::StatusCode;
 use leptoskit_axum::axum::http::header;
 use leptoskit_axum::axum::middleware::map_request;
 use leptoskit_axum::serve_listener_with;
+use openapi::DOCUMENT;
 use serde_json::Value;
 use serde_json::json;
 use tokio::io::AsyncReadExt as _;
@@ -54,6 +59,7 @@ impl Client {
 			async move { request.map(|body| watch_body(body, tell)) }
 		});
 		let router: Router = app.host.router.clone().layer(watched);
+		let router = openapi::checked(router);
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let address = listener.local_addr().unwrap();
 		tokio::spawn(serve_listener_with(
@@ -167,8 +173,20 @@ async fn list_tools(app: &App, cookie: &str) -> Request {
 async fn a_request_that_stops_halfway_ends_on_every_route() {
 	let app = App::start(&config()).await;
 	let cookie = app.sign_in("reader@example.com").await;
-	for request in [
-		exchange_link(),
+	let hiker = json!({"name":"Hiker", "slug":"hiker", "webhook_url":null});
+	let created = browser(post("/rpc/create_app", &hiker), &cookie);
+	let key = app.json(created, StatusCode::OK).await["api_key_once"].clone();
+	// Every route that reads a body from an App. Most look at its key first.
+	let mut operations = DOCUMENT.operations("paths");
+	operations.retain(|operation| operation.method == Method::POST);
+	let partner = operations.iter().map(|operation| {
+		let request = post(&operation.path, &json!({"eventId":"evt_123"}));
+		let mut request = bearer(request, key.as_str().unwrap());
+		let now = chrono::Utc::now().timestamp().into();
+		request.headers_mut().insert("verily-timestamp", now);
+		request
+	});
+	let others = [
 		list_actions(&cookie),
 		list_tools(&app, &cookie).await,
 		browser(
@@ -176,7 +194,8 @@ async fn a_request_that_stops_halfway_ends_on_every_route() {
 			"",
 		),
 		post("/oauth/register", &json!({"redirect_uris":[CALLBACK]})),
-	] {
+	];
+	for request in partner.chain(others) {
 		let path = request.uri().path().to_owned();
 		let (head, body) = wire(request).await;
 		let mut client = Client::connect(&app).await;
@@ -205,6 +224,7 @@ async fn a_request_that_stops_halfway_ends_on_every_route() {
 			);
 		}
 	}
+	openapi::every_answer_is_given_by(&[]);
 }
 
 #[tokio::test]

@@ -559,7 +559,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let auth = Auth::builder(&db, Keys::single("test", [7; 32]));
 	let host = verily_backend::start(&db, auth, None, verily_backend::Options::new(&db)).unwrap();
-	let router = host.router.clone();
+	let router = openapi::checked(host.router.clone());
 
 	// 1. /api/v1/health and /.well-known/jwks.json
 	let health = router
@@ -1994,4 +1994,12 @@ async fn venue_code_is_single_use_across_participants_with_fresh_windows() {
 		replay_err.to_string().contains("venueCodeUsed"),
 		"expected venueCodeUsed on replay, got: {replay_err}"
 	);
+}
+
+/// The document lists no answer that these routes never give.
+#[test]
+fn every_answer_in_the_document_is_one_that_a_route_gives() {
+	openapi::every_answer_is_given_by(&[
+		partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end,
+	]);
 }

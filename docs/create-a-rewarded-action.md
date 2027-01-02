@@ -651,7 +651,8 @@ Your App vouches for them, not Verily.
 This is a different kind of action from the one above. An API action has
 exactly one proof, your App's word, and it can't check a place or a photo.
 [Verily for other apps](platform.md) is the full reference, with every field,
-limit, and error code.
+limit, and error code. Your server's `/api/v1/openapi.json` has the same for a
+tool, [as an OpenAPI document](platform.md#verily-apps).
 
 If you want one person to prove one thing with a photo, a recording, or a
 location check, and there's no reward, use a
@@ -906,7 +907,8 @@ call.
 
 The agent works in your server's code, or runs the calls itself. It follows
 [the table of steps](#run-an-action) and does the ones marked "Your server". It
-stops and asks you at step 2, if there's a reward, and at step 8.
+stops and asks you at step 2, if there's a reward, and at step 8. It can read what
+each call takes and answers from `/api/v1/openapi.json`, without the key.
 
 Read the `error` code when a call is refused. Six of them need a person:
 

@@ -5,6 +5,7 @@
 mod actions;
 mod address;
 pub(crate) mod confirmation;
+mod openapi;
 mod refusal;
 mod turns;
 mod verification;
@@ -29,6 +30,7 @@ use ed25519_dalek::SigningKey;
 use ed25519_dalek::VerifyingKey;
 use hmac::Hmac;
 use hmac::Mac;
+use leptoskit_auth::Auth;
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::body::Body;
@@ -73,6 +75,7 @@ use crate::schema::NewVerilyAppLinkRow;
 use crate::schema::VerilyAppKeyRow;
 use crate::schema::VerilyAppLinkCodeRow;
 use crate::schema::VerilyAppRow;
+use crate::serve::Backend;
 use crate::serve::BackendHandle;
 use crate::serve::external;
 
@@ -516,6 +519,7 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 			"/api/v1/verification-requests/{request_id}/receipt",
 			post(verification::receipt),
 		)
+		.route("/api/v1/openapi.json", get(openapi::document))
 		// Only for the routes above. The rest aren't an App's to call.
 		.method_not_allowed_fallback(wrong_method)
 		// Without these an App that mistypes a path gets the web app's page.
@@ -532,6 +536,12 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 				.layer(middleware::map_response(private_evidence_response)),
 		)
 		.with_state(state)
+}
+
+/// Where this server's app is, for an address in an answer.
+fn origin(backend: &Backend) -> &str {
+	let origin = backend.auth.as_ref().and_then(Auth::origin);
+	origin.unwrap_or("https://verily.fun")
 }
 
 /// The router adds the `Allow` header.
@@ -1167,6 +1177,8 @@ async fn get_local_evidence(
 
 #[cfg(test)]
 mod tests {
+	use serde_json::json;
+
 	use super::*;
 
 	/// What an App does: find the key by `kid`, then check the signature.
@@ -1407,6 +1419,7 @@ mod tests {
 		let signed = request(now);
 		assert_eq!(signed.body().unwrap().as_bytes().unwrap(), BODY);
 		let headers = signed.headers();
+		crate::openapi::check_call_headers(event.kind, headers);
 		assert_eq!(
 			headers["verily-signature"],
 			format!("t=1791820800,v1={CURRENT},v1={PREVIOUS}")
@@ -1616,5 +1629,32 @@ mod tests {
 		assert_eq!(parse_pull_check_verdict(b""), None);
 		let oversized = vec![b' '; MAX_PULL_CHECK_RESPONSE_BYTES + 1];
 		assert_eq!(parse_pull_check_verdict(&oversized), None);
+	}
+
+	#[test]
+	fn the_document_takes_the_verdicts_that_the_server_takes() {
+		let document = &crate::openapi::DOCUMENT;
+		let verdict = document.part("/components/schemas/Verdict");
+		let [longest, too_long] = [64, 65].map(|length| "a".repeat(length));
+		for (answer, taken) in [
+			(json!({"verdict": "accepted"}), true),
+			(json!({"verdict": "rejected"}), true),
+			(json!({"verdict": "pending"}), true),
+			(json!({"verdict": "approved"}), false),
+			(json!({"verdict": null}), false),
+			(json!({"verdict": "accepted", "reason": longest}), true),
+			(json!({"verdict": "accepted", "reason": too_long}), false),
+			(json!({"verdict": "accepted", "reason": "walk_1"}), true),
+			(json!({"verdict": "accepted", "reason": "Walk"}), false),
+			(json!({"verdict": "accepted", "reason": ""}), false),
+			(json!({"verdict": "accepted", "reason": null}), false),
+			(json!({"verdict": "accepted", "extra": true}), false),
+			(json!({"reason": "walk_1"}), false),
+			(json!(["accepted"]), false),
+		] {
+			let parsed = parse_pull_check_verdict(answer.to_string().as_bytes());
+			assert_eq!(parsed.is_some(), taken, "{answer}");
+			assert_eq!(document.fits(&verdict, &answer).is_ok(), taken, "{answer}");
+		}
 	}
 }
