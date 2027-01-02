@@ -3728,48 +3728,62 @@ async fn an_answer_after_the_end_keeps_to_the_limits_of_the_reward() {
 	}
 }
 
-/// Every answer comes both ways in the same moment, and so do everybody's.
+/// Half of them are answered by the call to the App and half by a confirmation, all
+/// in the same moment.
 #[tokio::test]
 #[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_late_answers_test with PostGIS"]
 async fn postgres_answers_that_arrive_at_once_keep_to_the_limits_of_the_reward() {
 	const PEOPLE: usize = 8;
-	const PAYOUTS: i64 = 3;
+	// More than one half of them, so each way has to pay somebody.
+	const PAYOUTS: i64 = 5;
+	const TRIES: usize = 100;
 	let world = world_on(empty_postgres("verily_late_answers_test").await);
 	let walk = Walk::on(world, ConfirmationMode::Pull).await;
 	let mut walkers = Vec::new();
-	for n in 0..PEOPLE {
+	for (n, how) in ANSWERS.into_iter().cycle().take(PEOPLE).enumerate() {
 		let who = walk.walker(&format!("walker-{n}")).await;
 		walk.asks(&who).await;
-		walk.call(&who, 1, 200, r#"{"verdict":"pending"}"#).await;
 		let check = walk.waiting(&who).await.id;
-		walkers.push((who, check));
+		if matches!(how, Answer::ByConfirming) {
+			walk.call(&who, 1, 200, r#"{"verdict":"pending"}"#).await;
+		}
+		walkers.push((who, how, check));
 	}
 	change_pool(&walk.world, &walk.action, |pool| pool.max_payouts = PAYOUTS).await;
 	end_reward(&walk.world, &walk.ada, &walk.action).await;
 
-	futures_util::future::join_all(walkers.iter().map(async |(who, check)| {
-		let call = async {
-			let accepted = r#"{"verdict":"accepted"}"#;
-			while let Err(error) = walk.call_about(*check, 2, 200, accepted).await {
-				assert!(error.is_contended(), "{error:?}");
+	futures_util::future::join_all(walkers.iter().map(async |(who, how, check)| {
+		let happened = Utc::now();
+		// Whoever was in another's way tries again, like Verily's job and an App.
+		for _ in 0..TRIES {
+			match how {
+				Answer::ToTheCall => {
+					let accepted = r#"{"verdict":"accepted"}"#;
+					match walk.call_about(*check, 1, 200, accepted).await {
+						Ok(()) => return,
+						Err(error) => assert!(error.is_contended(), "{error:?}"),
+					}
+				}
+				Answer::ByConfirming => {
+					let (status, said) = walk.send(who, Some(&who.attempt), happened).await;
+					if status == StatusCode::ACCEPTED {
+						return;
+					}
+					assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{said}");
+				}
 			}
-		};
-		let confirm = async {
-			let (status, said) = walk.send(who, Some(&who.attempt), Utc::now()).await;
-			let late = status == StatusCode::CONFLICT;
-			assert!(late || status == StatusCode::ACCEPTED, "{status}: {said}");
-		};
-		tokio::join!(call, confirm);
+		}
+		panic!("{how:?} didn't get through in {TRIES} tries");
 	}))
 	.await;
 
 	let mut won = 0;
-	for (who, _) in &walkers {
+	for (who, how, _) in &walkers {
 		let outcome = attempt_row(&walk.world, &who.attempt).await.reward_outcome;
-		let outcome = outcome.unwrap();
+		let outcome = outcome.unwrap_or_else(|| panic!("{how:?} settled nothing"));
 		assert!(
 			["won", "pool_empty"].contains(&outcome.as_str()),
-			"{outcome}"
+			"{how:?}: {outcome}"
 		);
 		assert_outcome(&walk.world, &who.attempt, &outcome).await;
 		won += i64::from(outcome == "won");
