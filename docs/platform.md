@@ -324,11 +324,11 @@ without `attempt` returns 422 `pull_requires_attempt`, an unknown attempt 404
 `unknown_attempt`, and an attempt with no open check 409 `no_open_pull_check`.
 It counts for as long as the check is open, also when the attempt's day is over
 or the action has closed or is paused by then. If the action is full by then, the
-`attemptStatus` is `capacityReached`. `occurredAt` is when they did it, not when
-you answer. It can be more than 24 hours ago, but it has to be on the attempt's
-own day (or it's `occurred_outside_period`), after they linked the App and
-started, and between the action's opening and closing (or it's
-`occurred_outside_window`).
+`attemptStatus` is `capacityReached`, or `pendingReview` while a person still has
+to check the attempt. `occurredAt` is when they did it, not when you answer. It
+can be more than 24 hours ago, but it has to be on the attempt's own day (or it's
+`occurred_outside_period`), after they linked the App and started, and between the
+action's opening and closing (or it's `occurred_outside_window`).
 
 **Pull (verification webhook).** When a participant taps **I did it** on a
 pull action, Verily asks the App:

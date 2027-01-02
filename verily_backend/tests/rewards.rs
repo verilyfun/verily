@@ -3099,16 +3099,11 @@ async fn a_look_without_an_answer_leaves_the_reward_as_it_was() {
 	assert_eq!(after, before);
 }
 
-/// The end reads the pool before a reservation commits, and locks and saves it
-/// after that. The mutation is serializable, so Postgres refuses the lock and
-/// the operation runs again, instead of giving the same index out twice.
-#[tokio::test]
-#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_early_end_test with PostGIS"]
-async fn postgres_an_end_keeps_the_index_a_reservation_takes_meanwhile() {
+async fn empty_postgres(name: &str) -> Db {
 	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
 	let parsed = url::Url::parse(&url).unwrap();
 	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
-	assert_eq!(parsed.path(), "/verily_early_end_test");
+	assert_eq!(parsed.path().trim_start_matches('/'), name);
 	assert!(parsed.query().is_none());
 	let db = Db::connect(&url).await.unwrap();
 	assert_eq!(
@@ -3119,7 +3114,16 @@ async fn postgres_an_end_keeps_the_index_a_reservation_takes_meanwhile() {
 	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
 		.await
 		.unwrap();
-	let world = world_on(db);
+	db
+}
+
+/// The end reads the pool before a reservation commits, and locks and saves it
+/// after that. The mutation is serializable, so Postgres refuses the lock and
+/// the operation runs again, instead of giving the same index out twice.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_early_end_test with PostGIS"]
+async fn postgres_an_end_keeps_the_index_a_reservation_takes_meanwhile() {
+	let world = world_on(empty_postgres("verily_early_end_test").await);
 	let ada = world.person("ada@example.com").await;
 	let (action, _, _) = funded_action(&world, &ada, "End the reward").await;
 	let pool = pool_row(&world, &action).await.chain_pool_id;
@@ -3482,7 +3486,10 @@ const ANSWERS: [Answer; 2] = [Answer::ToTheCall, Answer::ByConfirming];
 
 impl Walk {
 	async fn new(rewards: Rewards, mode: ConfirmationMode) -> Self {
-		let world = world_with(rewards).await;
+		Self::on(world_with(rewards).await, mode).await
+	}
+
+	async fn on(world: World, mode: ConfirmationMode) -> Self {
 		let ada = world.person("ada@example.com").await;
 		let app = CreateApp {
 			name: "club".into(),
@@ -3543,18 +3550,28 @@ impl Walk {
 
 	/// Call number `calls` to the App about `who`, which says `body`.
 	async fn call(&self, who: &Walker, calls: i64, code: u16, body: &str) {
+		let check = self.waiting(who).await.id;
+		self.call_about(check, calls, code, body).await.unwrap();
+	}
+
+	async fn call_about(
+		&self,
+		check: leptoskit_db::Id<VerilyAppPullCheckRow>,
+		calls: i64,
+		code: u16,
+		body: &str,
+	) -> leptoskit_rpc::Result<()> {
 		let post = async |_: &str, (): &(), _: Uuid, _: &[u8]| Ok((code, body.as_bytes().to_vec()));
 		verily_backend::jobs::ask_app(
 			&self.world.db.system("ask the App"),
 			&self.world.backend,
-			self.waiting(who).await.id,
+			check,
 			None,
 			calls,
 			|_| Ok(()),
 			&post,
 		)
 		.await
-		.unwrap();
 	}
 
 	async fn answer(&self, who: &Walker, how: Answer) {
@@ -3569,6 +3586,16 @@ impl Walk {
 
 	/// The App confirms `who`, for `attempt` if that is what it was asked.
 	async fn confirm(&self, who: &Walker, attempt: Option<&str>, at: chrono::DateTime<Utc>) {
+		let (status, said) = self.send(who, attempt, at).await;
+		assert_eq!(status, StatusCode::ACCEPTED, "{said}");
+	}
+
+	async fn send(
+		&self,
+		who: &Walker,
+		attempt: Option<&str>,
+		at: chrono::DateTime<Utc>,
+	) -> (StatusCode, String) {
 		let action = leptoskit_db::Id::from_uuid(self.action.parse().unwrap());
 		let action = ActionRow::get(&self.world.db, action).await.unwrap();
 		let mut body = serde_json::json!({
@@ -3591,7 +3618,7 @@ impl Walk {
 		let answer = router.oneshot(request).await.unwrap();
 		let status = answer.status();
 		let said = to_bytes(answer.into_body(), 4096).await.unwrap();
-		assert_eq!(status, StatusCode::ACCEPTED, "{said:?}");
+		(status, String::from_utf8(said.to_vec()).unwrap())
 	}
 }
 
@@ -3701,6 +3728,57 @@ async fn an_answer_after_the_end_keeps_to_the_limits_of_the_reward() {
 	}
 }
 
+/// Every answer comes both ways in the same moment, and so do everybody's.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_late_answers_test with PostGIS"]
+async fn postgres_answers_that_arrive_at_once_keep_to_the_limits_of_the_reward() {
+	const PEOPLE: usize = 8;
+	const PAYOUTS: i64 = 3;
+	let world = world_on(empty_postgres("verily_late_answers_test").await);
+	let walk = Walk::on(world, ConfirmationMode::Pull).await;
+	let mut walkers = Vec::new();
+	for n in 0..PEOPLE {
+		let who = walk.walker(&format!("walker-{n}")).await;
+		walk.asks(&who).await;
+		walk.call(&who, 1, 200, r#"{"verdict":"pending"}"#).await;
+		let check = walk.waiting(&who).await.id;
+		walkers.push((who, check));
+	}
+	change_pool(&walk.world, &walk.action, |pool| pool.max_payouts = PAYOUTS).await;
+	end_reward(&walk.world, &walk.ada, &walk.action).await;
+
+	futures_util::future::join_all(walkers.iter().map(async |(who, check)| {
+		let call = async {
+			let accepted = r#"{"verdict":"accepted"}"#;
+			while let Err(error) = walk.call_about(*check, 2, 200, accepted).await {
+				assert!(error.is_contended(), "{error:?}");
+			}
+		};
+		let confirm = async {
+			let (status, said) = walk.send(who, Some(&who.attempt), Utc::now()).await;
+			let late = status == StatusCode::CONFLICT;
+			assert!(late || status == StatusCode::ACCEPTED, "{status}: {said}");
+		};
+		tokio::join!(call, confirm);
+	}))
+	.await;
+
+	let mut won = 0;
+	for (who, _) in &walkers {
+		let outcome = attempt_row(&walk.world, &who.attempt).await.reward_outcome;
+		let outcome = outcome.unwrap();
+		assert!(
+			["won", "pool_empty"].contains(&outcome.as_str()),
+			"{outcome}"
+		);
+		assert_outcome(&walk.world, &who.attempt, &outcome).await;
+		won += i64::from(outcome == "won");
+	}
+	assert_eq!(won, PAYOUTS);
+	let pool = pool_row(&walk.world, &walk.action).await;
+	assert_eq!(pool.payouts_reserved, PAYOUTS);
+}
+
 /// Nobody asked it, so nobody but the App says when that was.
 #[tokio::test]
 async fn what_an_app_confirms_by_itself_is_paid_only_if_it_arrives_by_the_end() {
@@ -3750,6 +3828,9 @@ async fn a_large_reward_waits_for_a_reviewer_only_if_the_app_was_asked_in_time()
 			}
 			let waits = attempt_row(&walk.world, &bea.attempt).await;
 			assert_eq!(waits.status, "pending_review", "{how:?}");
+			let queue = walk.world.call(&rex.identity, ListReviewQueue {}).await;
+			let pays: Vec<_> = queue.unwrap().into_iter().map(|row| row.pays).collect();
+			assert_eq!(pays, [Some("2.5 USDC".to_owned())], "{how:?}");
 			decide_all(&walk.world, &rex, true).await;
 			assert_outcome(&walk.world, &bea.attempt, "won").await;
 		}

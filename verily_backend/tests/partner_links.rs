@@ -3221,6 +3221,21 @@ async fn nothing_new_is_taken_or_shown_after_the_end_without_an_open_check() {
 			assert_eq!(answer["error"], error, "{case}");
 			let sys = world.db.system("look for proof");
 			assert!(!Evidence::query().exists(&sys).await.unwrap(), "{case}");
+
+			// That it's over is all there is to say, also while nobody can use
+			// the App because its owner is locked out.
+			let sys = world.db.system("lock somebody out in a test");
+			let until = Utc::now() + chrono::Duration::minutes(15);
+			sys.execute(Statement::new(
+				"UPDATE auth_accounts SET locked_until = $1 WHERE id = $2",
+				vec![
+					leptoskit_db::Value::Timestamp(until),
+					leptoskit_db::Value::Uuid(asked.owner.account().uuid()),
+				],
+			))
+			.await
+			.unwrap();
+			assert_not_found(asked.page().await);
 		}
 	}
 }

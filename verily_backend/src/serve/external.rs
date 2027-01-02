@@ -312,7 +312,12 @@ pub async fn app_proof_status(
 		.db()
 		.connection()
 		.system("check linked participant and partner eligibility");
-	let Some(link) = eligible_link(&system, &app, &attempt).await? else {
+	let link = match eligible_link(&system, &app, &attempt).await {
+		// Somebody's account can't be used now, so the App can't answer either.
+		Err(error) if over && error.status() < 500 && !error.is_contended() => None,
+		link => link?,
+	};
+	let Some(link) = link else {
 		if over {
 			return Err(unavailable());
 		}

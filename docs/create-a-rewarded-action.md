@@ -801,7 +801,8 @@ These catch people out:
 - **Send the confirmation soon.** It's refused more than 24 hours after
   `occurredAt`, and once the action is paused, full or past its end. For a
   daily action it also has to arrive within two hours after the day of
-  `occurredAt` ends, in the action's time zone.
+  `occurredAt` ends, in the action's time zone. Only the answer to a question from
+  Verily, which names its `attempt`, [may come later](platform.md#verification-push-or-pull).
 - **You can't confirm yourself.** Test with a second account.
 - **An `eventId` is answered once.** Use a new one after you fix a refused
   confirmation. Send the same one again only to repeat a request whose answer

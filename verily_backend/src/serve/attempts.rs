@@ -96,6 +96,7 @@ use crate::schema::NewEvidenceDecision;
 use crate::schema::NewEvidenceVerificationJobRow;
 use crate::schema::NewSpokenChallengeRow;
 use crate::schema::SpokenChallengeRow;
+use crate::schema::VerilyAppPullCheckRow;
 
 #[cfg(all(test, debug_assertions))]
 mod partner_event_tests;
@@ -1985,13 +1986,15 @@ pub(super) async fn proof_received_at(
 ) -> rpc::Result<Option<DateTime<Utc>>> {
 	let mut latest = None;
 	for proof in proofs {
-		let rows = connection
-			.fetch(Statement::new(
-				format!("SELECT {PROOF_RECEIVED_AT} FROM evidence proof WHERE proof.id = $1"),
-				vec![Value::Uuid(proof.uuid())],
-			))
-			.await
-			.map_err(db)?;
+		let rows = Statement::new(
+			format!("SELECT {PROOF_RECEIVED_AT} FROM evidence proof WHERE proof.id = $1"),
+			vec![Value::Uuid(proof.uuid())],
+		)
+		.reads::<Evidence>()
+		.reads::<VerilyAppPullCheckRow>()
+		.fetch(connection)
+		.await
+		.map_err(db)?;
 		let Some([received]) = rows.first().map(Vec::as_slice) else {
 			return Err(rpc::Error::retry("backendUnavailable"));
 		};
