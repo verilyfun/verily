@@ -60,6 +60,7 @@ use verily_app::ops::ListAppDeliveries;
 use verily_app::ops::ListAppProofRequests;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::ListMyApps;
+use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::PauseAction;
 use verily_app::ops::PublishAction;
@@ -2425,6 +2426,14 @@ impl Asked {
 		Ok(known.map(|(_, phase)| phase))
 	}
 
+	/// The App that Me says they wait for, and whether they can go on by themselves.
+	async fn waits(&self) -> (Option<String>, bool) {
+		let mine = ListMyAttempts {};
+		let mut mine = self.world.call(&self.walker.identity, mine).await.unwrap();
+		let mine = mine.pop().unwrap();
+		(mine.waiting_for, mine.can_continue)
+	}
+
 	/// Changes the action's row, standing in for time or a creator.
 	async fn change_action(&self, change: impl FnOnce(&mut ActionRow)) {
 		let sys = self.world.db.system("change an action in a test");
@@ -2983,6 +2992,69 @@ async fn what_an_app_was_asked_in_time_counts_whenever_it_answers() {
 			let page = asked.page().await.unwrap();
 			assert_eq!(page, Some(AppProofPhase::Outcome(attempt)), "{case}");
 		}
+	}
+}
+
+/// Me can't say "Not finished" about what an App is still asked.
+#[tokio::test]
+async fn me_names_the_app_that_can_still_answer() {
+	let hiker = || Some("hiker".to_owned());
+	let again = asked().await;
+	assert_eq!(again.waits().await, (hiker(), true));
+	// The App can't be reached, so they have to ask once more.
+	again.call(12, Ok((500, ""))).await.unwrap();
+	assert_eq!(again.waits().await, (None, true));
+
+	for since in OVER.into_iter().chain([Since::Full]) {
+		for said in [ACCEPTED, PENDING] {
+			let asked = asked().await;
+			let then = hours_ago(5);
+			asked.asked_before(then, since).await;
+			assert_eq!(asked.waits().await, (hiker(), false), "{since:?}");
+			asked.call(1, said).await.unwrap();
+			if said == PENDING {
+				assert_eq!(asked.waits().await, (hiker(), false), "{since:?}");
+				let answer = asked.confirmed("evt:late", then).await;
+				read(answer, StatusCode::ACCEPTED).await;
+			}
+			assert_eq!(asked.waits().await, (None, false), "{since:?}");
+		}
+	}
+}
+
+/// Whoever can't answer any more is nobody to wait for, and the rest of the list
+/// is still there.
+#[tokio::test]
+async fn me_waits_for_no_app_that_cannot_answer() {
+	for stop in ["unlinked", "App turned off", "held", "creator locked out"] {
+		let asked = asked().await;
+		let world = &asked.world;
+		match stop {
+			"unlinked" => asked.unlink().await,
+			"held" => hold(world, &asked.owner, "attempt", &asked.opened.attempt_id).await,
+			"creator locked out" => {
+				let sys = world.db.system("disable an account in a test");
+				sys.execute(Statement::new(
+					"UPDATE auth_accounts SET disabled_at = $1 WHERE id = $2",
+					vec![
+						leptoskit_db::Value::Timestamp(Utc::now()),
+						leptoskit_db::Value::Uuid(asked.owner.account().uuid()),
+					],
+				))
+				.await
+				.unwrap();
+			}
+			_ => {
+				let off = UpdateApp {
+					app_id: asked.app.app.id.clone(),
+					name: "hiker".into(),
+					webhook_url: None,
+					active: false,
+				};
+				world.call(&asked.owner.identity, off).await.unwrap();
+			}
+		}
+		assert_eq!(asked.waits().await.0, None, "{stop}");
 	}
 }
 

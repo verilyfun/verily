@@ -610,6 +610,7 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 			"reason",
 			"started_at",
 			"status",
+			"waiting_for",
 		]
 	);
 	// Its creator gets counts instead of the attempt, and only counts.

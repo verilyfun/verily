@@ -2396,6 +2396,7 @@ mod tests {
 				reason: None,
 				no_reward: None,
 				can_continue: false,
+				waiting_for: None,
 			}],
 		);
 		let answer = move |_: Args<IssueSpokenChallenge>| {
@@ -2449,6 +2450,7 @@ mod tests {
 			reason: None,
 			no_reward: None,
 			can_continue: status == AttemptStatus::CollectingEvidence,
+			waiting_for: None,
 		}
 	}
 
@@ -3884,6 +3886,7 @@ mod tests {
 			reason: None,
 			no_reward: None,
 			can_continue: status == AttemptStatus::CollectingEvidence,
+			waiting_for: None,
 			appeal_until: None,
 			appeal_proof_gone: false,
 			appeal_answer: None,

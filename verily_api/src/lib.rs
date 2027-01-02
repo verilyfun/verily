@@ -333,6 +333,10 @@ pub struct AttemptRow {
 	/// leads back to this attempt, unless an App asked for it.
 	#[serde(default)]
 	pub can_continue: bool,
+	/// The name of the App that was asked about this attempt and whose answer still
+	/// counts, also once no more proof can be sent.
+	#[serde(default)]
+	pub waiting_for: Option<String>,
 }
 
 /// Why an attempt's proof wasn't accepted, or waits for a person. What a

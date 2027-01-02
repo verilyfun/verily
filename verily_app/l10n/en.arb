@@ -8740,7 +8740,7 @@
   },
   "actionPullWaitingTitle": "Waiting for {appName}",
   "@actionPullWaitingTitle": {
-    "description": "The App said it is still deciding.",
+    "description": "An App has to answer: the title of the page after it said that it is still deciding, and where an attempt stands in Me.",
     "placeholders": {
       "appName": {
         "type": "String"

@@ -419,7 +419,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{appName} is checking and will confirm on its own. You can leave this page; it updates when {appName} answers.`
 	fn action_pull_waiting_body(&self, app_name: &str) -> String;
-	/// The App said it is still deciding.
+	/// An App has to answer: the title of the page after it said that it is still deciding, and where an attempt stands in Me.
 	///
 	/// `Waiting for {appName}`
 	fn action_pull_waiting_title(&self, app_name: &str) -> String;

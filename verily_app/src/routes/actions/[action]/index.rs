@@ -2826,6 +2826,7 @@ mod tests {
 			reason: None,
 			no_reward: None,
 			can_continue: status == AttemptStatus::CollectingEvidence,
+			waiting_for: None,
 		}
 	}
 

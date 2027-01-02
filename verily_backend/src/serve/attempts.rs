@@ -135,7 +135,7 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 			.await
 			.map_err(db)?;
 		let answer = answers.remove(&attempt.id);
-		rows.push(progress::attempt_row(cx.db(), &attempt, action.as_ref(), answer).await?);
+		rows.push(progress::attempt_row(cx, &attempt, action.as_ref(), answer).await?);
 	}
 	Ok(rows)
 }
