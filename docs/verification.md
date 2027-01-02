@@ -844,7 +844,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - Every 5 minutes a job is queued for each person whose reminder is due. It looks
     again before it sends, because they may have linked a wallet meanwhile. The
     time is stored on their account once an email went out. Somebody who can't be
-    emailed gets one job a day until the reward ends.
+    emailed gets one job a day until the reward ends, and another one when their
+    account changes.
   - One that was earned less than a day before it ends brings none by itself. It
     can still be the first that ends, which the reminder about another one names.
   - One that a reviewer holds brings none. Neither does one that staff keep from

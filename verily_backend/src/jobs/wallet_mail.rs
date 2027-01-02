@@ -34,13 +34,21 @@ const AHEAD: Duration = Duration::days(4);
 /// How long after one reminder the next one goes out.
 const AGAIN: Duration = Duration::days(2);
 
-/// Who is due a reminder at `now`, and when the first of their rewards ends. With
-/// an `account`, whether that one is.
+/// Somebody who is due a reminder.
+struct Due {
+	account: Id<AuthAccount>,
+	/// When the first of their rewards ends.
+	ends: Timestamp,
+	/// When their account last changed, as it does when they turn the emails on.
+	changed: Timestamp,
+}
+
+/// Who is due a reminder at `now`. With an `account`, whether that one is.
 async fn due(
 	db: &Db,
 	account: Option<Id<AuthAccount>>,
 	now: Timestamp,
-) -> Result<Vec<(Id<AuthAccount>, Timestamp)>, DbError> {
+) -> Result<Vec<Due>, DbError> {
 	let sqlite = matches!(db.dialect(), Dialect::Sqlite);
 	let bind = if sqlite { "?" } else { "$" };
 	// A case names its target in text, and SQLite keeps an id in bytes.
@@ -70,7 +78,8 @@ async fn due(
 	let rows = db
 		.fetch(Statement {
 			sql: format!(
-				"SELECT p.account_id, MIN(p.payable_until), MIN(pool.refund_after)
+				"SELECT p.account_id, MIN(p.payable_until), MIN(pool.refund_after),
+			 MAX(a.updated_at)
 			 FROM reward_payouts p
 			 JOIN reward_pools pool ON pool.id = p.pool_id
 			 JOIN accounts a ON a.id = p.account_id
@@ -94,13 +103,14 @@ async fn due(
 		.await?;
 	rows.into_iter()
 		.map(|row| {
-			let [account, payable_until, refund_after] = <[Value; 3]>::try_from(row)
-				.map_err(|_| DecodeError::custom("expected an account and two dates"))?;
+			let [account, payable_until, refund_after, changed] = <[Value; 4]>::try_from(row)
+				.map_err(|_| DecodeError::custom("expected an account and three dates"))?;
 			let ends = Timestamp::from_value(payable_until)?;
-			Ok((
-				Id::from_value(account)?,
-				ends.min(Timestamp::from_value(refund_after)?),
-			))
+			Ok(Due {
+				account: Id::from_value(account)?,
+				ends: ends.min(Timestamp::from_value(refund_after)?),
+				changed: Timestamp::from_value(changed)?,
+			})
 		})
 		.collect()
 }
@@ -119,10 +129,11 @@ pub(crate) async fn start_wallet_reminders(cx: &rpc::JobCx) -> rpc::Result<()> {
 /// When the database fails.
 pub async fn queue_wallet_reminders(db: &Db, now: Timestamp) -> rpc::Result<()> {
 	let db = &db.system("queue reminders to link a wallet");
-	for (account_id, ends) in due(db, None, now).await? {
+	for one in due(db, None, now).await? {
 		// Somebody who can't be emailed stays due, and so does one whose job gave up.
-		// With the days that are left in the key, each gets one job a day.
-		let days = (ends - now).num_days();
+		// With the days that are left in the key, each gets one job a day. A job that
+		// ran while they had the emails turned off doesn't use up that day.
+		let (account_id, days) = (one.account, (one.ends - now).num_days());
 		rpc::server::jobs::enqueue(
 			db,
 			RemindToLinkWallet {
@@ -131,8 +142,9 @@ pub async fn queue_wallet_reminders(db: &Db, now: Timestamp) -> rpc::Result<()> 
 			},
 		)
 		.key(format!(
-			"wallet-reminder:{account_id}:{}:{days}",
-			ends.to_rfc3339()
+			"wallet-reminder:{account_id}:{}:{days}:{}",
+			one.ends.to_rfc3339(),
+			one.changed.to_rfc3339()
 		))
 		.await?;
 	}
@@ -169,7 +181,7 @@ pub async fn tell_winner(
 ) -> rpc::Result<()> {
 	let db = &db.system("remind somebody to link a wallet");
 	// They may have linked one since this was queued, or turned these emails off.
-	let Some((_, ends)) = due(db, Some(account), now).await?.pop() else {
+	let Some(Due { ends, .. }) = due(db, Some(account), now).await?.pop() else {
 		return Ok(());
 	};
 	let wanted = |profile: &Account| profile.emails_about_results;

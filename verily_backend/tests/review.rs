@@ -4777,14 +4777,20 @@ async fn whoever_turns_the_emails_on_again_gets_the_reminder_that_is_due() {
 		now + hour * 20,
 	)
 	.await;
-	for (on, later, jobs) in [(false, hour, 0), (true, hour * 2, 1)] {
+	let turn = async |on| {
 		let setting = SetResultEmails { on };
 		world.call(&ada.identity, setting).await.unwrap();
-		let now = now + later;
-		queue_wallet_reminders(&world.db, now).await.unwrap();
-		assert_eq!(wallet_jobs(&world, &ada).await, jobs, "{on}");
-		remind(&world, &ada, now).await.unwrap();
-		assert_eq!(post.sent.messages().len(), jobs, "{on}");
+	};
+	// The first job waits for a mailer that's down when they turn them off.
+	queue_wallet_reminders(&world.db, now).await.unwrap();
+	for (on, jobs, sent) in [(false, 1, 0), (true, 2, 1)] {
+		turn(on).await;
+		for later in [now + hour, now + hour * 2] {
+			queue_wallet_reminders(&world.db, later).await.unwrap();
+			assert_eq!(wallet_jobs(&world, &ada).await, jobs, "{on}");
+		}
+		remind(&world, &ada, now + hour * 2).await.unwrap();
+		assert_eq!(post.sent.messages().len(), sent, "{on}");
 	}
 }
 
