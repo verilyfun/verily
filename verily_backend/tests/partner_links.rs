@@ -2402,6 +2402,22 @@ impl Asked {
 			.unwrap();
 	}
 
+	/// The App confirms what it said is pending.
+	async fn confirm(&self) {
+		let mut body = event(&self.subject);
+		body["action"] = json!("pull-walk");
+		body["attempt"] = json!(self.opened.attempt_id);
+		let answer = deliver(&self.world, &self.app, &body).await;
+		read(answer, StatusCode::ACCEPTED).await;
+	}
+
+	/// Whether an email about a result is due to whoever asked.
+	async fn is_emailed(&self) -> bool {
+		let sys = self.world.db.system("read which email is due");
+		let account = Account::get(&sys, self.walker.account()).await.unwrap();
+		account.results_email_at.is_some()
+	}
+
 	/// Makes the check and the link a day old, and sweeps.
 	async fn a_day_later(&self) {
 		self.asked_at(Utc::now() - chrono::Duration::hours(25))
@@ -2555,14 +2571,7 @@ async fn a_pending_question_says_when_the_app_confirmed_it_later() {
 		asked.decided().await,
 		state("pending", 1, "collecting_evidence", &[])
 	);
-	let mut body = event(&asked.subject);
-	body["action"] = json!("pull-walk");
-	body["attempt"] = json!(asked.opened.attempt_id);
-	read(
-		deliver(&asked.world, &asked.app, &body).await,
-		StatusCode::ACCEPTED,
-	)
-	.await;
+	asked.confirm().await;
 	assert_eq!(
 		asked.told().await,
 		(1, Some(200), None, Some("pending".into()))
@@ -3131,6 +3140,77 @@ async fn what_an_app_confirms_hours_later_sends_no_email_about_a_result() {
 	assert_eq!(attempt.status, "verified");
 	let account = Account::get(&sys, walker.account()).await.unwrap();
 	assert_eq!(account.results_email_at, None);
+}
+
+/// How long ago somebody asked an App, and whether an answer now is emailed.
+fn waits() -> [(chrono::Duration, bool); 2] {
+	let wait = chrono::Duration::minutes(10);
+	[(wait, true), (wait - chrono::Duration::seconds(30), false)]
+}
+
+#[tokio::test]
+async fn what_an_app_answers_ten_minutes_after_it_was_asked_is_emailed() {
+	const REJECTED: Said = Ok((200, r#"{"verdict":"rejected"}"#));
+	for (ago, emailed) in waits() {
+		for (said, attempt) in [
+			(ACCEPTED, "verified"),
+			(REJECTED, "rejected"),
+			(PENDING, "verified"),
+		] {
+			let asked = asked().await;
+			asked.asked_at(Utc::now() - ago).await;
+			asked.call(1, said).await.unwrap();
+			if said == PENDING {
+				assert!(!asked.is_emailed().await, "nothing is decided yet");
+				asked.confirm().await;
+			}
+			assert_eq!(asked.decided().await.2, attempt);
+			assert_eq!(asked.is_emailed().await, emailed, "{said:?} after {ago}");
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_day_without_an_answer_from_the_app_is_emailed() {
+	for said in [PENDING, Ok((500, ""))] {
+		let asked = asked().await;
+		let _ = asked.call(1, said).await;
+		asked.a_day_later().await;
+		assert_eq!(asked.decided().await.3, ["app_verification_expired"]);
+		assert!(asked.is_emailed().await, "{said:?}");
+	}
+}
+
+/// An App that never answered was asked again, and somebody else asked it later.
+#[tokio::test]
+async fn an_apps_answer_counts_from_when_that_person_last_asked() {
+	for (ago, emailed) in waits() {
+		let mut asked = asked().await;
+		asked.call(12, Err("timeout")).await.unwrap();
+		asked
+			.asked_at(Utc::now() - chrono::Duration::hours(1))
+			.await;
+		let again = ask(&asked.opened);
+		let world = &asked.world;
+		world.call(&asked.walker.identity, again).await.unwrap();
+		let sys = world.db.system("find the next pull check");
+		let next = VerilyAppPullCheckRow::query()
+			.filter(|check| check.status.eq("pending"))
+			.one(&sys)
+			.await
+			.unwrap();
+		let action = ActionRow::query().one(&sys).await.unwrap().id.to_string();
+		let other = world.person("other@example.test").await;
+		let opened = begin(world, &other, &action).await;
+		link(world, &other, &asked.app, "other").await;
+		world.call(&other.identity, ask(&opened)).await.unwrap();
+
+		asked.check = next.id;
+		asked.asked_at(Utc::now() - ago).await;
+		asked.call(1, ACCEPTED).await.unwrap();
+		assert_eq!(asked.row().await.status, "verified");
+		assert_eq!(asked.is_emailed().await, emailed, "{ago}");
+	}
 }
 
 #[tokio::test]

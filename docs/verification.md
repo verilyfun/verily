@@ -820,8 +820,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   (`verily_backend/src/jobs/result_mail.rs`).
   - An email is due when an attempt is verified, rejected or finds the action
     full, 10 minutes or more after the last proof arrived (`STILL_LOOKING`).
-    Sooner, they still have the page open. Every answer to an appeal makes one due
-    too, also when the attempt then waits for a reviewer.
+    Sooner, they still have the page open. What they asked an App counts from when
+    they last asked, so an App that answers late or never brings an email too. An
+    App that confirms without being asked brings none. Every answer to an appeal
+    makes one due too, also when the attempt then waits for a reviewer.
   - It goes out 10 minutes after the result, or 24 hours after the one before.
     The results that come until then are in the same email. One that comes after
     that, while it's sent or tried again, makes a new one due. An email says that
@@ -831,7 +833,9 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     The job tries again like the one about appeals, so the same email can come
     twice here too. An email that is a day late is queued no more.
   - Whoever gets them turns them off and on under **Your attempts** in **Me**
-    (`set_result_emails`).
+    (`set_result_emails`). While they're on, the pages of an action and of its
+    proof say that an email comes to somebody who waits there, also for an App
+    that they asked (`verily_app/src/emails.rs`).
 - **A reward that waits for a wallet** is emailed to whoever earned it, before it
   can't be paid any more (`verily_backend/src/jobs/wallet_mail.rs`).
   - A reminder is due when a payout is `awaitingWallet`, was earned 24 hours ago

@@ -349,8 +349,12 @@ mod tests {
 	use super::*;
 	use crate::handoff;
 	use crate::handoff::Device;
+	use crate::model::AppProofPhase;
+	use crate::model::AttemptStatus;
+	use crate::model::EmailSetting;
 	use crate::ops::AppProofStatus;
 	use crate::ops::CountWaitingAppeals;
+	use crate::ops::GetResultEmails;
 	use crate::ops::ListMyActions;
 	use crate::ops::ListMyApps;
 	use crate::ops::ListMyAttempts;
@@ -531,11 +535,23 @@ mod tests {
 			};
 			client.set_query_data(&query_scope::<AppProofStatus>(), proof.into(), None);
 		};
-		let capture = Capture {
+		let capture = Route::from(Capture {
 			attempt: "attempt".into(),
 			requirement: "photo".into(),
+		});
+		assert_asks_once(capture.clone(), no_app, ListMyAttempts {}, Vec::new());
+
+		// Whoever waits for a reviewer is told whether an email comes.
+		let held = |client: &QueryClient| {
+			let proof = AppProofStatus {
+				attempt_id: "attempt".into(),
+				requirement_id: "photo".into(),
+			};
+			let phase = AppProofPhase::Outcome(AttemptStatus::PendingReview);
+			let scope = query_scope::<AppProofStatus>();
+			client.set_query_data(&scope, proof.into(), Some(("Hiker".into(), phase)));
 		};
-		assert_asks_once(capture.into(), no_app, ListMyAttempts {}, Vec::new());
+		assert_asks_once(capture, held, GetResultEmails {}, EmailSetting::On);
 	}
 
 	#[test]

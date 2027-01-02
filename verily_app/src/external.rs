@@ -9,6 +9,7 @@ use leptoskit::rpc::client::{Args, mutation_scope};
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::emails;
 use crate::l10n::use_l10n;
 use crate::model::{AppProofPhase, AttemptStatus, valid_pull_reference};
 use crate::ops::{
@@ -113,12 +114,18 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 		),
 	};
 
+	let emailed = emails::later_result(state == AppProofPhase::Checking);
 	let code = matches!(state, AppProofPhase::LinkFirst | AppProofPhase::AwaitPush)
 		.then(|| link_code(route, &partner, mutation_scope::<AppLinkCode>()));
 	Some(chrome::Page(
 		Fragment::new()
 			.with(chrome::Heading(title, None))
-			.with(chrome::Body(body))
+			.with(
+				View()
+					.class(theme::STACK)
+					.child(chrome::Body(body))
+					.children(emailed.map(chrome::Body)),
+			)
 			.with(code)
 			.with(if state == AppProofPhase::Expired {
 				outcome_button(route, navigation, AttemptStatus::Rejected)
@@ -346,6 +353,10 @@ fn outcome_page(
 			l10n.action_capacity_body().to_owned(),
 		),
 	};
+	let emailed = emails::later_result(matches!(
+		status,
+		AttemptStatus::Verifying | AttemptStatus::PendingReview
+	));
 	let stamp = (status == AttemptStatus::Verified).then(|| {
 		View()
 			.test_id("verified-stamp")
@@ -356,7 +367,8 @@ fn outcome_page(
 	let content = Fragment::new()
 		.with(stamp)
 		.with(chrome::Title(title))
-		.with(chrome::Body(body));
+		.with(chrome::Body(body))
+		.with(emailed.map(chrome::Body));
 	let card = if status == AttemptStatus::PendingReview {
 		chrome::RoleCard(Role::Review, 807, content)
 	} else {
@@ -416,7 +428,8 @@ mod tests {
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
 
-	use crate::partner_test::{button, tester};
+	use crate::emails::tests::assert_tells_who_waits;
+	use crate::partner_test::{button, serving, tester};
 
 	fn status() -> Args<AppProofStatus> {
 		Args::new(AppProofStatus {
@@ -517,6 +530,44 @@ mod tests {
 					usize::from(status == phase)
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn somebody_who_waits_for_an_app_they_asked_reads_that_an_email_comes() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		let asked = l10n.action_pull_waiting_body("Hiker");
+		for (phase, wait) in [
+			(AppProofPhase::Checking, Some(asked.as_str())),
+			(
+				AppProofPhase::Outcome(AttemptStatus::Verifying),
+				Some(l10n.action_checking_body()),
+			),
+			(
+				AppProofPhase::Outcome(AttemptStatus::PendingReview),
+				Some(l10n.proof_reason_needs_review()),
+			),
+			(AppProofPhase::LinkFirst, None),
+			// Nobody asked the App, so its answer sends no email.
+			(AppProofPhase::AwaitPush, None),
+			(AppProofPhase::Ready, None),
+			(AppProofPhase::Retry, None),
+			(AppProofPhase::Expired, None),
+			(
+				AppProofPhase::Outcome(AttemptStatus::CollectingEvidence),
+				None,
+			),
+			(AppProofPhase::Outcome(AttemptStatus::Verified), None),
+			(AppProofPhase::Outcome(AttemptStatus::Rejected), None),
+			(AppProofPhase::Outcome(AttemptStatus::CapacityReached), None),
+		] {
+			assert_tells_who_waits(wait, |client| {
+				let proof = Some(("Hiker".to_owned(), phase));
+				let known = proof.clone();
+				let (server, _) = serving::<AppProofStatus>(move || Ok(known.clone()));
+				client.set_query_data(&server, status(), proof);
+				screen(client.clone())
+			});
 		}
 	}
 
