@@ -30,6 +30,7 @@ use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
 use leptoskit_db::Table;
+use leptoskit_db::Tx;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use leptoskit_rpc::Job;
@@ -1555,7 +1556,26 @@ async fn finish_pull(
 		)
 		.await?;
 	}
+	if changed == 1 && status == "failed" {
+		email_about_no_answer(&tx, row).await?;
+	}
 	tx.commit().await?;
+	Ok(())
+}
+
+/// Lets somebody who left know that their App can't be asked any more. The attempt
+/// goes on without a result, so nothing else tells them.
+async fn email_about_no_answer(tx: &Tx, row: &VerilyAppPullCheckRow) -> rpc::Result<()> {
+	if row.created_at + result_mail::STILL_LOOKING > Utc::now() {
+		return Ok(());
+	}
+	let waits = Attempt::query()
+		.filter(|attempt| attempt.id.eq(row.attempt_id) & attempt.status.eq("collecting_evidence"))
+		.first(tx)
+		.await?;
+	if let Some(attempt) = waits {
+		result_mail::due(tx, attempt.participant_id).await?;
+	}
 	Ok(())
 }
 

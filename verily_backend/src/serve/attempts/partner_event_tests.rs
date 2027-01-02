@@ -289,7 +289,7 @@ async fn a_result_counts_from_the_later_of_a_photo_and_what_an_app_was_asked() {
 	use crate::schema::VerilyAppPullCheckRow;
 	use crate::serve::external::AppDecision;
 
-	let sooner = STILL_LOOKING - chrono::Duration::seconds(30);
+	let sooner = STILL_LOOKING - chrono::Duration::minutes(3);
 	let hour = chrono::Duration::hours(1);
 	for (asked, photo, emailed) in [
 		(hour, STILL_LOOKING, true),

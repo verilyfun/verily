@@ -1,4 +1,5 @@
-//! The email that tells somebody that there's a result for proof they sent.
+//! The email that tells somebody that there's a result for something they did, or
+//! that an App they asked didn't answer.
 //!
 //! Most results come while they still look at the app, and send none. A later one
 //! notes on their account that an email is due, for ten minutes later, or for a day
@@ -26,8 +27,9 @@ use crate::serve::emails;
 use crate::serve::emails::APART;
 use crate::serve::emails::GATHER;
 
-/// Whoever sent proof still has the page open for this long after the last of it
-/// arrived, so a result that comes sooner sends no email.
+/// Somebody still has the page open for this long after the last of their proof
+/// arrived, or after they last asked an App. A result that comes sooner sends no
+/// email.
 pub(crate) const STILL_LOOKING: Duration = Duration::minutes(10);
 /// An email that was due longer ago than this gets no job any more.
 const LATEST: Duration = Duration::hours(24);
@@ -184,12 +186,13 @@ pub async fn tell_participant(
 fn email(to: String, origin: &str) -> Mail {
 	let days = TIME_TO_APPEAL.num_days();
 	let text = format!(
-		"Verily or the action's creator has decided about proof you sent.\n\n\
-		 See what it says: {origin}/me\n\n\
+		"There's a result for something you did with Verily, or an App that you asked didn't \
+		 answer.\n\n\
+		 See how it stands: {origin}/me\n\n\
 		 If it wasn't accepted, you may be able to appeal, for {days} days after the decision. \
 		 If you earned a reward and haven't linked a wallet yet, link one to get it. You need \
 		 Verily on an Android phone for that.\n\n\
 		 Verily sends this at most once a day. You can turn it off on that page.\n"
 	);
-	Mail::plain(to, "There's a result for proof you sent", text)
+	Mail::plain(to, "There's news about something you did with Verily", text)
 }

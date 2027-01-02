@@ -5928,9 +5928,9 @@
   "@emailsSaveFailed": {
     "description": "Shown under emailsStop or emailsStart when turning the emails off or on fails."
   },
-  "emailsLaterResult": "If it takes a while, Verily emails you when there's a result.",
+  "emailsLaterResult": "If it takes a while, Verily emails you when there's news.",
   "@emailsLaterResult": {
-    "description": "Right under the text that somebody reads while Verily, a person or an App checks their proof, such as actionCheckingBody, actionReviewBody or actionPullWaitingBody. A result that comes within ten minutes sends no email. Nothing is said when they turned the emails off or Verily can't email them."
+    "description": "Right under the text that somebody reads while Verily, a person or an App checks their proof, such as actionCheckingBody, actionReviewBody or actionPullWaitingBody. News is a result, or that an App can't be reached. What comes within ten minutes sends no email. Nothing is said when they turned the emails off or Verily can't email them."
   },
   "appTitle": "Verily",
   "@appTitle": {

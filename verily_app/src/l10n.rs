@@ -4203,9 +4203,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `A whole number above zero.`
 	fn editor_whole_number_invalid(&self) -> &'static str;
-	/// Right under the text that somebody reads while Verily, a person or an App checks their proof, such as actionCheckingBody, actionReviewBody or actionPullWaitingBody. A result that comes within ten minutes sends no email. Nothing is said when they turned the emails off or Verily can't email them.
+	/// Right under the text that somebody reads while Verily, a person or an App checks their proof, such as actionCheckingBody, actionReviewBody or actionPullWaitingBody. News is a result, or that an App can't be reached. What comes within ten minutes sends no email. Nothing is said when they turned the emails off or Verily can't email them.
 	///
-	/// `If it takes a while, Verily emails you when there's a result.`
+	/// `If it takes a while, Verily emails you when there's news.`
 	fn emails_later_result(&self) -> &'static str;
 	/// Shown under emailsStop or emailsStart when turning the emails off or on fails.
 	///
@@ -10628,7 +10628,7 @@ impl Messages for En {
 		"A whole number above zero."
 	}
 	fn emails_later_result(&self) -> &'static str {
-		"If it takes a while, Verily emails you when there's a result."
+		"If it takes a while, Verily emails you when there's news."
 	}
 	fn emails_save_failed(&self) -> &'static str {
 		"We couldn't save that. Try again."

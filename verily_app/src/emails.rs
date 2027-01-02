@@ -114,6 +114,7 @@ pub(crate) mod tests {
 		wait: Option<&str>,
 		draw: impl Fn(&QueryClient) -> WidgetTester,
 	) {
+		let line = "If it takes a while, Verily emails you when there's news.";
 		let scope = query_scope::<GetResultEmails>();
 		let key = Args::new(GetResultEmails {});
 		for known in [
@@ -135,7 +136,6 @@ pub(crate) mod tests {
 					crate::test_runtime::advance(Duration::from_secs(60));
 					ui.pump();
 				}
-				let line = "If it takes a while, Verily emails you when there's a result.";
 				let lines = ui.find_all(&Finder::text(line));
 				let told = wait.filter(|_| known == Some(EmailSetting::On));
 				assert_eq!(lines.len(), usize::from(told.is_some()), "{case}");
@@ -157,6 +157,12 @@ pub(crate) mod tests {
 					..lines[0].props.clone()
 				};
 				assert_eq!(same, above.props, "{case}");
+			}
+			// It can also arrive once the page is there.
+			if known.is_none() && wait.is_some() {
+				client.set_query_data(&scope, key.clone(), EmailSetting::On);
+				ui.pump();
+				assert_eq!(ui.find_all(&Finder::text(line)).len(), 1, "{case}");
 			}
 		}
 	}

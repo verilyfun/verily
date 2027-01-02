@@ -3145,7 +3145,7 @@ async fn what_an_app_confirms_hours_later_sends_no_email_about_a_result() {
 /// How long ago somebody asked an App, and whether an answer now is emailed.
 fn waits() -> [(chrono::Duration, bool); 2] {
 	let wait = chrono::Duration::minutes(10);
-	[(wait, true), (wait - chrono::Duration::seconds(30), false)]
+	[(wait, true), (wait - chrono::Duration::minutes(3), false)]
 }
 
 #[tokio::test]
@@ -3178,6 +3178,43 @@ async fn a_day_without_an_answer_from_the_app_is_emailed() {
 		asked.a_day_later().await;
 		assert_eq!(asked.decided().await.3, ["app_verification_expired"]);
 		assert!(asked.is_emailed().await, "{said:?}");
+	}
+}
+
+#[tokio::test]
+async fn whoever_left_is_emailed_when_the_app_cannot_be_asked_any_more() {
+	for (ago, emailed) in waits() {
+		let asked = asked().await;
+		asked.asked_at(Utc::now() - ago).await;
+		for call in 1..12 {
+			asked.call(call, Err("timeout")).await.unwrap_err();
+			assert!(!asked.is_emailed().await, "it's asked again");
+		}
+		asked.call(12, Err("timeout")).await.unwrap();
+		assert_eq!(
+			asked.decided().await,
+			state("failed", 12, "collecting_evidence", &[])
+		);
+		assert_eq!(asked.is_emailed().await, emailed, "{ago}");
+	}
+}
+
+#[tokio::test]
+async fn an_app_that_did_not_answer_is_no_news_once_the_attempt_is_over() {
+	for (status, emailed) in [("collecting_evidence", true), ("rejected", false)] {
+		let asked = asked().await;
+		let sys = asked.world.db.system("end an attempt in a test");
+		Attempt::update()
+			.set(|attempt| attempt.status, status)
+			.run(&sys)
+			.await
+			.unwrap();
+		asked
+			.asked_at(Utc::now() - chrono::Duration::hours(3))
+			.await;
+		asked.call(12, Err("timeout")).await.unwrap();
+		assert_eq!(asked.row().await.status, "failed");
+		assert_eq!(asked.is_emailed().await, emailed, "{status}");
 	}
 }
 

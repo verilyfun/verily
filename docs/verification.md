@@ -821,13 +821,16 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - An email is due when an attempt is verified, rejected or finds the action
     full, 10 minutes or more after the last proof arrived (`STILL_LOOKING`).
     Sooner, they still have the page open. What they asked an App counts from when
-    they last asked, so an App that answers late or never brings an email too. An
-    App that confirms without being asked brings none. Every answer to an appeal
-    makes one due too, also when the attempt then waits for a reviewer.
+    they last asked, so an App that answers late or never brings an email too. So
+    does one that Verily couldn't reach, although the attempt then goes on. An
+    App that confirms without being asked brings none, unless a reviewer decides
+    about it later. Every answer to an appeal makes one due too, also when the
+    attempt then waits for a reviewer.
   - It goes out 10 minutes after the result, or 24 hours after the one before.
     The results that come until then are in the same email. One that comes after
     that, while it's sent or tried again, makes a new one due. An email says that
-    there's a result and where to read it, and nothing about what it is.
+    there's a result or that an App didn't answer, and where to read it. It says
+    nothing about what it is.
   - The time is stored on their account in the transaction that stores the
     result, and every minute a job is queued for each email whose time has come.
     The job tries again like the one about appeals, so the same email can come
