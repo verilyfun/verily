@@ -30,6 +30,8 @@ use support::assert_forbidden;
 use support::assert_invalid;
 use support::assert_not_found;
 use support::assert_unauthorized;
+use support::openapi;
+use support::router;
 use support::save_draft;
 use support::world;
 use tokio::task::JoinSet;
@@ -72,7 +74,6 @@ use verily_app::ops::RevokeAppLink;
 use verily_app::ops::RotateAppKey;
 use verily_app::ops::RotateAppWebhookSecret;
 use verily_app::ops::UpdateApp;
-use verily_backend::partner_http::router;
 use verily_backend::schema::Account;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::Attempt;
@@ -2318,7 +2319,8 @@ async fn asked() -> Asked {
 impl Asked {
 	/// Call number `calls`, answered with `said`.
 	async fn call(&self, calls: i64, said: Said) -> leptoskit_rpc::Result<()> {
-		let post = async |_: &str, (): &(), _: uuid::Uuid, _: &[u8]| {
+		let post = async |_: &str, (): &(), _: uuid::Uuid, body: &[u8]| {
+			openapi::check_call("attempt.verify", body);
 			said.map(|(code, body)| (code, body.as_bytes().to_vec()))
 		};
 		verily_backend::jobs::ask_app(
@@ -2631,6 +2633,33 @@ async fn a_question_says_why_an_answer_did_not_count() {
 			(row.status.as_str(), row.attempts, row.failure.as_deref()),
 			("pending", call, why)
 		);
+	}
+}
+
+/// An App that checks its calls with the document must not refuse one because
+/// of somebody's name.
+#[tokio::test]
+async fn what_a_person_types_reaches_the_app_in_any_script() {
+	let asked = asked().await;
+	for (call, typed) in (1..).zip(["José 7", "заказ 12", "注文 #٣"]) {
+		assert!(verily_api::valid_pull_reference(typed), "{typed}");
+		let post = async |_: &str, (): &(), _: uuid::Uuid, body: &[u8]| {
+			openapi::check_call("attempt.verify", body);
+			let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+			assert_eq!(body["reference"], typed);
+			Err("timeout")
+		};
+		verily_backend::jobs::ask_app(
+			&asked.world.db.system("ask the App"),
+			&asked.world.backend,
+			asked.check,
+			Some(typed),
+			call,
+			|_| Ok(()),
+			&post,
+		)
+		.await
+		.unwrap_err();
 	}
 }
 
@@ -6292,6 +6321,57 @@ async fn events_never_complete_an_action_more_often_than_it_allows() {
 	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
 }
 
+/// A proof belongs to the link that it came through. So an App that sends an old
+/// event again hears nothing about a link that has changed since.
+#[tokio::test]
+async fn an_accepted_event_is_repeated_only_while_its_link_stays_as_it_was() {
+	for links_again in [false, true] {
+		let world = world().await;
+		let owner = world.person("owner@example.test").await;
+		let person = world.person("walker@example.test").await;
+		let app = register(&world, &owner, "hiker").await;
+		let action = publish(&world, &app).await;
+		begin(&world, &person, &action).await;
+		let linked = async || {
+			let code = grant(&world, &person, &app).await;
+			let link = read(exchange(&world, &app, &code).await, StatusCode::OK).await;
+			link["subject"].as_str().unwrap().to_owned()
+		};
+		let subject = linked().await;
+		let event = event(&subject);
+		for status in ["accepted", "duplicate"] {
+			let answer = deliver(&world, &app, &event).await;
+			assert_eq!(read(answer, StatusCode::ACCEPTED).await["status"], status);
+		}
+
+		if links_again {
+			let revoke = RevokeAppLink {
+				app_id: app.app.id.clone(),
+			};
+			world.call(&person.identity, revoke).await.unwrap();
+			let gone = deliver(&world, &app, &event).await;
+			let gone = read(gone, StatusCode::NOT_FOUND).await;
+			assert_eq!(gone["error"], "unknown_subject");
+			// Verily forgot the old subject.
+			assert_ne!(linked().await, subject);
+		} else {
+			// The App gives the same link its own id for the person.
+			assert_eq!(link(&world, &person, &app, "member").await, subject);
+		}
+		let (status, error) = if links_again {
+			(StatusCode::NOT_FOUND, "unknown_subject")
+		} else {
+			(StatusCode::CONFLICT, "event_conflict")
+		};
+		let changed = deliver(&world, &app, &event).await;
+		assert_eq!(read(changed, status).await["error"], error);
+
+		let sys = world.db.system("read the attempt");
+		let attempt = Attempt::query().one(&sys).await.unwrap();
+		assert_eq!(attempt.status, "verified");
+	}
+}
+
 #[tokio::test]
 async fn concurrent_payloads_for_one_event_id_settle_on_one_durable_answer() {
 	let world = world().await;
@@ -6902,4 +6982,21 @@ async fn a_fault_of_verilys_own_says_so_and_nothing_else() {
 	}
 	assert_eq!((words.len(), again.len()), (1, 1), "{words:?} {again:?}");
 	assert!(!words.first().unwrap().contains("private"), "{words:?}");
+}
+
+/// The document lists no answer that these routes never give.
+#[test]
+fn every_answer_in_the_document_is_one_that_a_route_gives() {
+	openapi::every_answer_is_given_by(&[
+		every_route_refuses_the_same_fault_in_the_same_words,
+		a_fault_of_verilys_own_says_so_and_nothing_else,
+		a_wrong_field_is_named_with_its_rule_and_never_repeated,
+		a_clock_that_reads_before_the_window_start_cannot_reopen_it,
+		an_owner_sees_what_became_of_each_confirmation_but_not_of_whom,
+		an_answer_about_an_attempt_says_when_it_happened_in_that_attempts_time,
+		only_the_bound_partner_can_answer_a_waiting_pull_for_the_exact_attempt,
+		a_code_that_cannot_be_redeemed_never_says_why,
+		a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused,
+		ambiguous_or_disabled_accounts_cannot_supply_partner_proof,
+	]);
 }

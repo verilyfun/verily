@@ -3561,7 +3561,10 @@ impl Walk {
 		code: u16,
 		body: &str,
 	) -> leptoskit_rpc::Result<()> {
-		let post = async |_: &str, (): &(), _: Uuid, _: &[u8]| Ok((code, body.as_bytes().to_vec()));
+		let post = async |_: &str, (): &(), _: Uuid, question: &[u8]| {
+			openapi::check_call("attempt.verify", question);
+			Ok((code, body.as_bytes().to_vec()))
+		};
 		verily_backend::jobs::ask_app(
 			&self.world.db.system("ask the App"),
 			&self.world.backend,
@@ -3614,8 +3617,7 @@ impl Walk {
 			.body(Body::from(body.to_string()))
 			.unwrap();
 		let (db, backend) = (self.world.db.clone(), self.world.backend.clone());
-		let router = verily_backend::partner_http::router(db, backend);
-		let answer = router.oneshot(request).await.unwrap();
+		let answer = router(db, backend).oneshot(request).await.unwrap();
 		let status = answer.status();
 		let said = to_bytes(answer.into_body(), 4096).await.unwrap();
 		(status, String::from_utf8(said.to_vec()).unwrap())

@@ -31,6 +31,8 @@ use serde_json::json;
 use solana_kit_core::Address;
 use support::Person;
 use support::World;
+use support::openapi;
+use support::router;
 use support::save_draft;
 use support::world;
 use support::world_on;
@@ -51,7 +53,6 @@ use verily_app::ops::RevokeAppKey;
 use verily_app::ops::SaveAction;
 use verily_app::ops::UpdateApp;
 use verily_backend::jobs::run_escrow_watch_sweep;
-use verily_backend::partner_http::router;
 use verily_backend::schema::Account;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::NewAccountClosureRow;
@@ -1978,8 +1979,10 @@ async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "gym").await;
-	create(&world, &app, &sit_ups()).await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
 	let long = format!("actionKey=leaked-{}", "x".repeat(60));
+	// Each of the two is right by itself.
+	let both = format!("actionKey=daily-situps&before={id}");
 	for (query, named) in [
 		("before", "before must be the id of"),
 		("before=", "before must be the id of"),
@@ -1992,6 +1995,7 @@ async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
 			"actionKey=daily-situps&before=leaked",
 			"actionKey and before can't be sent together",
 		),
+		(&both, "actionKey and before can't be sent together"),
 		("actionKey", "actionKey must be 3 to 64"),
 		("actionKey=", "actionKey must be 3 to 64"),
 		("actionKey=Leaked", "actionKey must be 3 to 64"),
@@ -2177,4 +2181,26 @@ async fn an_unexpected_failure_stores_nothing_and_says_nothing_about_itself() {
 	assert_eq!(answers[0]["error"], "internal_error");
 	assert!(!answers[0].to_string().contains("private"));
 	assert!(answers.iter().all(|answer| *answer == answers[0]));
+}
+
+/// The document lists no answer that these routes never give.
+#[test]
+fn every_answer_in_the_document_is_one_that_a_route_gives() {
+	openapi::every_answer_is_given_by(&[
+		action_requests_and_confirmations_spend_one_budget,
+		a_wrong_query_is_named_with_its_rule_and_never_repeated,
+		an_action_goes_live_pauses_and_resumes_by_revision,
+		an_action_that_is_not_the_apps_looks_like_no_action,
+		a_reward_locks_its_draft_and_goes_live_only_once_funded,
+		an_app_cannot_keep_a_reward_on_an_action_that_has_closed,
+		an_app_cannot_open_an_action_too_late_to_earn_its_reward,
+		pull_verification_needs_a_webhook_to_save_and_to_publish,
+		a_draft_whose_reward_has_ended_is_left_to_its_creator,
+		a_key_the_creator_uses_elsewhere_is_taken,
+		a_published_key_keeps_its_terms,
+		an_action_held_for_safety_review_cannot_go_live,
+		an_app_publishes_a_draft_only_until_it_closes,
+		an_update_keeps_the_draft_reward_the_creator_added_in_the_app,
+		text_that_instructs_a_model_is_refused_whole_in_every_field,
+	]);
 }

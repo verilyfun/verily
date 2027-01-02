@@ -98,6 +98,14 @@ Each route's own codes are listed with that route below. Only
 minute, over action reads, action writes, and confirmations together, so another
 key doesn't add more. Verification requests have [their own limit](#request).
 
+**The same for a tool.** `GET /api/v1/openapi.json` describes the API as an
+OpenAPI 3.1 document: every route below with its fields, limits, answers, and
+codes, and every call that Verily makes to your webhook. It needs no key. Load it
+into a tool that writes a client or checks requests, or give its address to
+whoever writes your integration. It names the server that you read it from, so
+read it from the one that your App is on. Where a schema can't say a rule, its
+description does.
+
 ## Trust tiers
 
 Participants see which kind of proof an action asks for before they start.
@@ -129,14 +137,14 @@ Content-Type: application/json
 {"actionKey":"daily-situps","title":"Daily sit-ups","description":"Twenty sit-ups, every day.","recurrence":"daily","timeZone":"Europe/London","requirements":[{"requirementKey":"situps","title":"Do the sit-ups","instructions":"Log them in the app.","verification":"push"}]}
 ```
 
-- The body is strict: `actionKey`, `title` (1 to 120 characters, and at most 160
-  bytes of UTF-8), `description` (1 to 1,000 characters), `recurrence` (`once` or
-  `daily`), `timeZone` (an IANA name), optional `maxVerifiedCompletions` (1 to
-  1,000,000), `opensAt`, and `closesAt` (RFC 3339 with an offset, and at most six
-  digits after the second), and exactly one requirement with `requirementKey`,
-  `title` (1 to 120 characters), `instructions` (1 to 1,000 characters), optional
-  `isRequired` (only `true`, the default), and optional `verification` (`push`,
-  the default, or `pull`). The App never names an app id; the requirement is bound
+- The body is strict: `actionKey`, `title` (1 to 120 characters),
+  `description` (1 to 1,000 characters), `recurrence` (`once` or `daily`),
+  `timeZone` (an IANA name), optional `maxVerifiedCompletions` (1 to 1,000,000),
+  `opensAt`, and `closesAt` (RFC 3339 with an offset, and at most six digits after
+  the second), and exactly one requirement with `requirementKey`, `title` (1 to
+  120 characters), `instructions` (1 to 1,000 characters), optional `isRequired`
+  (only `true`, the default), and optional `verification` (`push`, the default, or
+  `pull`). The App never names an app id; the requirement is bound
   to the calling App.
 - `actionKey` and `requirementKey` are 3 to 64 lowercase letters, digits, or
   hyphens, and start and end with a letter or digit.
@@ -204,8 +212,9 @@ Content-Type: application/json
 ### Linking participants
 
 Verily never shares account ids. Each participant gets a pairwise **subject**
-per App: `vls_` plus 22 base64url characters (128 random bits), stable, and
-different for every App so two Apps cannot correlate people.
+per App: `vls_` plus 22 base64url characters (128 random bits), stable until they
+unlink the App, and different for every App so two Apps cannot correlate people.
+Someone who unlinks the App and links it again has a new subject.
 
 - **Link code.** The participant starts the action, taps **Show my link code**
   on the step that waits for the App, and pastes the code into the App. The code
@@ -247,6 +256,11 @@ different for every App so two Apps cannot correlate people.
   printable ASCII characters without a backslash, which phones refuse in an
   address. It comes back unchanged, so check that it's the one you sent.
 
+  An App can send its own id for the person along with the code, as
+  `externalUserId` (1 to 128 characters). Verily keeps it with the link, and the
+  answer then has `externalUserId` and a `linkId` too. If the link already has
+  another one, the answer is 400 `invalid_grant`.
+
 ### Verification: push or pull
 
 Each `external` requirement chooses how its App verifies it.
@@ -282,10 +296,11 @@ codes:
   action closed after `occurredAt` and before the event arrived) or
   `no_open_pull_check`.
 - 422 `occurred_at_out_of_range` (more than 24 hours ago or 5 minutes ahead),
-  `occurred_outside_period` (for a daily action, its day ended more than two hours
-  ago in the action's time zone), `occurred_outside_window` (before the
-  participant linked the App or started, before the action opened or after it
-  closed, or the action is paused or full now), or `pull_requires_attempt`.
+  `occurred_outside_period` (for a daily action, its day in the action's time
+  zone ended more than two hours ago or hasn't begun), `occurred_outside_window`
+  (before the participant linked the App or started, before the action opened or
+  after it closed, or the action is paused or full now), or
+  `pull_requires_attempt`.
 
 An event with `attempt` answers a pull check. It can come later than that, as
 described below.
@@ -299,10 +314,12 @@ rejection such as `unknown_subject` or `occurred_outside_window` — is recorded
 and replayed for every retry carrying the same normalized fields (`action`,
 `subject`, `occurredAt` at microsecond precision, and `attempt`). A rejection
 carries `"duplicate": true` when it replays the receipt and `false` when it
-records one. If the participant has unlinked the App since an accepted event, a
-retry answers 404 `unknown_subject`, because Verily no longer knows that
-subject. The attempt keeps its result. Reusing the id with different fields is
-409 `event_conflict`. A rejection receipt keeps the decision and a fingerprint
+records one. An accepted event is replayed only while the participant's link stays
+as it was. If they have unlinked the App since, a retry answers 404
+`unknown_subject`, because Verily no longer knows that subject, also after they
+link the App again. If the App has added an `externalUserId` to the link since, a
+retry answers 409 `event_conflict`. The attempt keeps its result. Reusing the id
+with different fields is 409 `event_conflict` too. A rejection receipt keeps the decision and a fingerprint
 of those fields, never the event body.
 
 Only a decision is stored. Any other refusal below 500 leaves the id unused, so
@@ -336,6 +353,7 @@ pull action, Verily asks the App:
 ```http
 POST <webhook URL>
 Verily-Event: attempt.verify
+Verily-Event-Id: vev_…
 Verily-Signature: t=1791820800,v1=<hex HMAC-SHA256(secret, t + "." + body)>
 Content-Type: application/json
 
@@ -343,8 +361,8 @@ Content-Type: application/json
 ```
 
 - `reference` is an optional, bounded string the participant typed (for
-  example a username or order number): at most 120 letters, digits, spaces,
-  and `._@#:/+-`, validated server-side. It is `null` when absent; the body
+  example a username or order number): at most 120 letters and digits of any
+  script, spaces, and `._@#:/+-`, validated server-side. It is `null` when absent; the body
   always has all seven keys.
 - The App answers within 10 seconds with HTTP 200 and exactly
   `{"verdict":"accepted"|"rejected"|"pending"}`, optionally with
@@ -399,8 +417,8 @@ Content-Type: application/json
   `{"payout","attempt","action","subject","amountAtoms","mint","releasedAt"}`,
   never the recipient wallet or the release signature, either of which would
   tie a subject to an on-chain identity; `verification_request.completed`
-  `{"request","status","receipt"}` with the signed receipt; `webhook.test`
-  `{}`.
+  `{"request","status","receipt"}` with the signed receipt, which a server
+  without a receipt key leaves out; `webhook.test` `{}`.
 - To see whether your server gets its calls, select **Send a test** on the App's
   page. It sends a `webhook.test` event to the saved address at once, signed
   like every other event, and the page says what your server answered. A test

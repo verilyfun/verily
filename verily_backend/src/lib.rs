@@ -26,6 +26,9 @@ pub mod jobs;
 pub mod mail;
 pub mod map_land;
 mod mounts;
+#[cfg(test)]
+#[path = "../tests/support/openapi.rs"]
+mod openapi;
 pub mod partner_http;
 pub mod schema;
 mod secrets;

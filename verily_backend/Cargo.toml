@@ -56,6 +56,8 @@ default = ["server"]
 server = []
 
 [dev-dependencies]
+# Checks the App API against its OpenAPI document. It has no HTTP client.
+boon = "0.6"
 ciborium = "0.2"
 futures-util = { version = "0.3", default-features = false }
 leptoskit_auth = { workspace = true, features = ["axum", "rpc", "sqlite"] }
