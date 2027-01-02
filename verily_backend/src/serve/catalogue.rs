@@ -1232,9 +1232,14 @@ pub(super) fn accepts_proof(action: &ActionRow, now: chrono::DateTime<Utc>) -> b
 }
 
 fn within_limits(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
-	action.opens_at.is_none_or(|opens| opens <= now)
-		&& action.closes_at.is_none_or(|closes| closes > now)
-		&& !is_full(action)
+	within_dates(action, now) && !is_full(action)
+}
+
+/// Whether `at` is between its open and close times. It can be paused or full
+/// all the same.
+pub(super) fn within_dates(action: &ActionRow, at: chrono::DateTime<Utc>) -> bool {
+	action.opens_at.is_none_or(|opens| opens <= at)
+		&& action.closes_at.is_none_or(|closes| closes > at)
 }
 
 /// Whether it has every verified completion its creator asked for.
@@ -1246,7 +1251,7 @@ pub(super) fn is_full(action: &ActionRow) -> bool {
 
 /// Whether the action can be started, or the most lasting reason it can't. A
 /// closed action isn't called paused, because resuming it wouldn't open it.
-fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
+pub(super) fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
 	let is = |status| action.status == name(&status);
 	if is(ActionDefinitionStatus::Completed) {
 		ActionAvailability::Completed

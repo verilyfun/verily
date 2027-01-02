@@ -1771,13 +1771,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock.`
 	fn apps_reason_out_of_range(&self) -> &'static str;
-	/// Reason: occurredAt was outside the current daily period and its grace.
+	/// Reason: occurredAt was outside the current daily period and its grace, or on another day than the attempt it names. “occurredAt” and “attempt” are names of fields.
 	///
-	/// `It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends.`
+	/// `It happened on another day in the action's time zone. “occurredAt” is when they did it, not when you send it. An event without “attempt” has to come within two hours after that day.`
 	fn apps_reason_outside_period(&self) -> &'static str;
 	/// Reason: occurredAt was before the link, the start or the action's dates, or after them, or the action is paused, full or ended.
 	///
-	/// `It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events.`
+	/// `It happened before this person had linked your App and started the action, or the action wasn't open. While it's paused or full, it only takes answers to what Verily asked.`
 	fn apps_reason_outside_window(&self) -> &'static str;
 	/// Reason: the attempt is no longer waiting for proof, or the action closed after the event happened.
 	///
@@ -8700,10 +8700,10 @@ impl Messages for En {
 		"Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock."
 	}
 	fn apps_reason_outside_period(&self) -> &'static str {
-		"It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends."
+		"It happened on another day in the action's time zone. “occurredAt” is when they did it, not when you send it. An event without “attempt” has to come within two hours after that day."
 	}
 	fn apps_reason_outside_window(&self) -> &'static str {
-		"It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events."
+		"It happened before this person had linked your App and started the action, or the action wasn't open. While it's paused or full, it only takes answers to what Verily asked."
 	}
 	fn apps_reason_unavailable(&self) -> &'static str {
 		"This person's attempt already has a result or is being checked, or the action wasn't open when Verily got this."

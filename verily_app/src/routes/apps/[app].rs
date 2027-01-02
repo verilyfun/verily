@@ -4556,11 +4556,11 @@ mod tests {
 			),
 			(
 				"occurred_outside_period",
-				"It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends.",
+				"It happened on another day in the action's time zone. “occurredAt” is when they did it, not when you send it. An event without “attempt” has to come within two hours after that day.",
 			),
 			(
 				"occurred_outside_window",
-				"It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events.",
+				"It happened before this person had linked your App and started the action, or the action wasn't open. While it's paused or full, it only takes answers to what Verily asked.",
 			),
 			(
 				"action_unavailable",

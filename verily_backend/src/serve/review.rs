@@ -317,13 +317,7 @@ async fn pays(
 	if status_of(&attempt.status) != AttemptStatus::Verified && is_full(action) {
 		return Ok(None);
 	}
-	let Some(newest) = Evidence::query()
-		.filter(|row| row.attempt_id.eq(attempt.id))
-		.order_by(|row| row.submitted_at.desc())
-		.first(connection)
-		.await
-		.map_err(db)?
-	else {
+	let Some(received_at) = all_proof_received_at(connection, attempt.id).await? else {
 		return Ok(None);
 	};
 	let pool = verily_rewards::store::winnable_pool(
@@ -331,11 +325,27 @@ async fn pays(
 		attempt.action_id,
 		attempt.id.uuid(),
 		attempt.participant_id.uuid(),
-		newest.submitted_at,
+		received_at,
 	)
 	.await
 	.map_err(into_rpc)?;
 	Ok(pool.map(|pool| amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol)))
+}
+
+/// From when all the proof of an attempt counts, or `None` without any.
+async fn all_proof_received_at(
+	connection: &impl Read,
+	attempt: Id<Attempt>,
+) -> rpc::Result<Option<DateTime<Utc>>> {
+	let proofs: Vec<_> = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt))
+		.all(connection)
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|proof| proof.id)
+		.collect();
+	proof_received_at(connection, &proofs).await
 }
 
 /// Proof of a pending attempt that a person has to decide, and why.
@@ -821,14 +831,7 @@ async fn settle_lost_reward(
 	backend: &Backend,
 	attempt: &mut Attempt,
 ) -> rpc::Result<bool> {
-	let proofs: Vec<_> = Evidence::query()
-		.filter(|row| row.attempt_id.eq(attempt.id))
-		.all(db)
-		.await?
-		.into_iter()
-		.map(|proof| proof.id)
-		.collect();
-	let received_at = proof_received_at(db, &proofs)
+	let received_at = all_proof_received_at(db, attempt.id)
 		.await?
 		.unwrap_or_else(Utc::now);
 	let wins = verily_rewards::store::wins_reviewed_payout(

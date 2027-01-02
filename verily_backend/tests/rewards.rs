@@ -18,6 +18,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::Duration;
 use chrono::Utc;
+use leptoskit_axum::axum::body::Body;
+use leptoskit_axum::axum::body::to_bytes;
+use leptoskit_axum::axum::http::Request;
+use leptoskit_axum::axum::http::StatusCode;
 use leptoskit_db::Db;
 use leptoskit_db::Read as _;
 use leptoskit_db::Statement;
@@ -25,6 +29,7 @@ use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
 use solana_kit_core::transaction::Transaction;
 use support::*;
+use tower::ServiceExt as _;
 use uuid::Uuid;
 use verily_api::ActionAvailability;
 use verily_api::ActionCard;
@@ -53,8 +58,10 @@ use verily_api::RewardEscrowMismatch;
 use verily_api::RewardEscrowStage;
 use verily_api::RewardEscrowView;
 use verily_api::RewardSupport;
+use verily_api::VerilyAppCreated;
 use verily_api::VerilyAppRow;
 use verily_api::WinLimit;
+use verily_app::ops::AppLinkCode;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CloseAccount;
@@ -76,11 +83,13 @@ use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListMyPayouts;
+use verily_app::ops::ListReviewAppeals;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::PauseAction;
 use verily_app::ops::PrepareRewardClose;
 use verily_app::ops::PrepareRewardFunding;
 use verily_app::ops::PublishAction;
+use verily_app::ops::RequestAppVerification;
 use verily_app::ops::ResolveAppeal;
 use verily_app::ops::ReviewAttempt;
 use verily_app::ops::SaveAction;
@@ -96,6 +105,7 @@ use verily_backend::schema::Evidence;
 use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
+use verily_backend::schema::VerilyAppPullCheckRow;
 use verily_backend::schema::VerilyAppRow as StoredApp;
 use verily_rewards::Rewards;
 use verily_rewards::RunMode;
@@ -3089,16 +3099,11 @@ async fn a_look_without_an_answer_leaves_the_reward_as_it_was() {
 	assert_eq!(after, before);
 }
 
-/// The end reads the pool before a reservation commits, and locks and saves it
-/// after that. The mutation is serializable, so Postgres refuses the lock and
-/// the operation runs again, instead of giving the same index out twice.
-#[tokio::test]
-#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_early_end_test with PostGIS"]
-async fn postgres_an_end_keeps_the_index_a_reservation_takes_meanwhile() {
+async fn empty_postgres(name: &str) -> Db {
 	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
 	let parsed = url::Url::parse(&url).unwrap();
 	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
-	assert_eq!(parsed.path(), "/verily_early_end_test");
+	assert_eq!(parsed.path().trim_start_matches('/'), name);
 	assert!(parsed.query().is_none());
 	let db = Db::connect(&url).await.unwrap();
 	assert_eq!(
@@ -3109,7 +3114,16 @@ async fn postgres_an_end_keeps_the_index_a_reservation_takes_meanwhile() {
 	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
 		.await
 		.unwrap();
-	let world = world_on(db);
+	db
+}
+
+/// The end reads the pool before a reservation commits, and locks and saves it
+/// after that. The mutation is serializable, so Postgres refuses the lock and
+/// the operation runs again, instead of giving the same index out twice.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_early_end_test with PostGIS"]
+async fn postgres_an_end_keeps_the_index_a_reservation_takes_meanwhile() {
+	let world = world_on(empty_postgres("verily_early_end_test").await);
 	let ada = world.person("ada@example.com").await;
 	let (action, _, _) = funded_action(&world, &ada, "End the reward").await;
 	let pool = pool_row(&world, &action).await.chain_pool_id;
@@ -3443,6 +3457,459 @@ async fn an_ended_reward_keeps_its_limits_and_the_indexes_it_gave_out() {
 	assert_outcome(&world, &attempts[2], "pool_empty").await;
 	assert_eq!(no_reward(&world, &dot).await, Some(NoReward::AllTaken));
 	assert_eq!(pool_row(&world, &action).await.payouts_reserved, 2);
+}
+
+/// A live action that pays, and that an App confirms.
+struct Walk {
+	world: World,
+	ada: Person,
+	app: VerilyAppCreated,
+	action: String,
+}
+
+/// Somebody who started it, and whom its App knows.
+struct Walker {
+	person: Person,
+	attempt: String,
+	proof: String,
+	subject: String,
+}
+
+/// How an App says yes to what it was asked.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+	ToTheCall,
+	ByConfirming,
+}
+
+const ANSWERS: [Answer; 2] = [Answer::ToTheCall, Answer::ByConfirming];
+
+impl Walk {
+	async fn new(rewards: Rewards, mode: ConfirmationMode) -> Self {
+		Self::on(world_with(rewards).await, mode).await
+	}
+
+	async fn on(world: World, mode: ConfirmationMode) -> Self {
+		let ada = world.person("ada@example.com").await;
+		let app = CreateApp {
+			name: "club".into(),
+			slug: "club".into(),
+			webhook_url: Some("https://partner.example/verify".into()),
+		};
+		let app = world.call(&ada.identity, app).await.unwrap();
+		let draft = confirmed_by(&app.app, mode, "Walk with us");
+		let (action, _, _) = funded_draft(&world, &ada, draft).await;
+		let published = publish_draft(&world, &ada, &action, true).await;
+		assert!(published.unwrap().is_live());
+		Self {
+			world,
+			ada,
+			app,
+			action,
+		}
+	}
+
+	async fn walker(&self, name: &str) -> Walker {
+		let person = self.world.person(&format!("{name}@example.com")).await;
+		let (attempt, proofs) = start(&self.world, &person, &self.action).await;
+		let proof = proofs[0].id.clone();
+		let code = AppLinkCode {
+			attempt_id: attempt.clone(),
+			requirement_id: proof.clone(),
+		};
+		let subject = self.world.call(&person.identity, code).await.unwrap();
+		Walker {
+			person,
+			attempt,
+			proof,
+			subject,
+		}
+	}
+
+	/// `who` asks the App. Returns when that was.
+	async fn asks(&self, who: &Walker) -> chrono::DateTime<Utc> {
+		let request = RequestAppVerification {
+			attempt_id: who.attempt.clone(),
+			requirement_id: who.proof.clone(),
+			reference: None,
+		};
+		let asked = self.world.call(&who.person.identity, request).await;
+		asked.unwrap();
+		self.waiting(who).await.created_at
+	}
+
+	/// What `who` asked and nobody has answered yet.
+	async fn waiting(&self, who: &Walker) -> VerilyAppPullCheckRow {
+		let attempt = leptoskit_db::Id::from_uuid(who.attempt.parse().unwrap());
+		VerilyAppPullCheckRow::query()
+			.filter(|row| row.attempt_id.eq(attempt) & row.status.eq("pending"))
+			.one(&self.world.db.system("find what an App was asked"))
+			.await
+			.unwrap()
+	}
+
+	/// Call number `calls` to the App about `who`, which says `body`.
+	async fn call(&self, who: &Walker, calls: i64, code: u16, body: &str) {
+		let check = self.waiting(who).await.id;
+		self.call_about(check, calls, code, body).await.unwrap();
+	}
+
+	async fn call_about(
+		&self,
+		check: leptoskit_db::Id<VerilyAppPullCheckRow>,
+		calls: i64,
+		code: u16,
+		body: &str,
+	) -> leptoskit_rpc::Result<()> {
+		let post = async |_: &str, (): &(), _: Uuid, _: &[u8]| Ok((code, body.as_bytes().to_vec()));
+		verily_backend::jobs::ask_app(
+			&self.world.db.system("ask the App"),
+			&self.world.backend,
+			check,
+			None,
+			calls,
+			|_| Ok(()),
+			&post,
+		)
+		.await
+	}
+
+	async fn answer(&self, who: &Walker, how: Answer) {
+		match how {
+			Answer::ToTheCall => self.call(who, 1, 200, r#"{"verdict":"accepted"}"#).await,
+			Answer::ByConfirming => {
+				self.call(who, 1, 200, r#"{"verdict":"pending"}"#).await;
+				self.confirm(who, Some(&who.attempt), Utc::now()).await;
+			}
+		}
+	}
+
+	/// The App confirms `who`, for `attempt` if that is what it was asked.
+	async fn confirm(&self, who: &Walker, attempt: Option<&str>, at: chrono::DateTime<Utc>) {
+		let (status, said) = self.send(who, attempt, at).await;
+		assert_eq!(status, StatusCode::ACCEPTED, "{said}");
+	}
+
+	async fn send(
+		&self,
+		who: &Walker,
+		attempt: Option<&str>,
+		at: chrono::DateTime<Utc>,
+	) -> (StatusCode, String) {
+		let action = leptoskit_db::Id::from_uuid(self.action.parse().unwrap());
+		let action = ActionRow::get(&self.world.db, action).await.unwrap();
+		let mut body = serde_json::json!({
+			"eventId": format!("evt:{}", who.attempt),
+			"action": action.action_key,
+			"subject": who.subject,
+			"occurredAt": at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+		});
+		if let Some(attempt) = attempt {
+			body["attempt"] = attempt.into();
+		}
+		let request = Request::post("/api/v1/confirmations")
+			.header("authorization", format!("Bearer {}", self.app.api_key_once))
+			.header("content-type", "application/json")
+			.header("verily-timestamp", Utc::now().timestamp())
+			.body(Body::from(body.to_string()))
+			.unwrap();
+		let (db, backend) = (self.world.db.clone(), self.world.backend.clone());
+		let router = verily_backend::partner_http::router(db, backend);
+		let answer = router.oneshot(request).await.unwrap();
+		let status = answer.status();
+		let said = to_bytes(answer.into_body(), 4096).await.unwrap();
+		(status, String::from_utf8(said.to_vec()).unwrap())
+	}
+}
+
+#[tokio::test]
+async fn what_an_app_was_asked_by_the_end_is_paid_when_it_answers_after_it() {
+	let tick = Duration::milliseconds(1);
+	for how in ANSWERS {
+		for status in ["funded", "ended"] {
+			for (end, outcome) in [
+				(tick, "won"),
+				(Duration::zero(), "won"),
+				(-tick, "pool_closed"),
+			] {
+				let walk = Walk::new(planted_rewards(), ConfirmationMode::Pull).await;
+				let bea = walk.walker("bea").await;
+				let asked = walk.asks(&bea).await;
+				change_pool(&walk.world, &walk.action, |pool| {
+					status.clone_into(&mut pool.status);
+					pool.expires_at = asked + end;
+					pool.refund_after = asked + Duration::days(3);
+				})
+				.await;
+				walk.answer(&bea, how).await;
+				assert!(received_at(&walk.world, &bea.attempt).await > asked);
+				assert_outcome(&walk.world, &bea.attempt, outcome).await;
+			}
+		}
+	}
+}
+
+/// Asking early and letting that fail doesn't keep a place in the reward.
+#[tokio::test]
+async fn whoever_asks_their_app_again_after_the_end_is_not_paid() {
+	for how in ANSWERS {
+		for (again_after_the_end, outcome) in [(false, "won"), (true, "pool_closed")] {
+			let walk = Walk::new(planted_rewards(), ConfirmationMode::Pull).await;
+			let bea = walk.walker("bea").await;
+			walk.asks(&bea).await;
+			// The last call there is.
+			walk.call(&bea, 12, 500, "").await;
+			if !again_after_the_end {
+				walk.asks(&bea).await;
+			}
+			end_reward(&walk.world, &walk.ada, &walk.action).await;
+			if again_after_the_end {
+				walk.asks(&bea).await;
+			}
+			walk.answer(&bea, how).await;
+			assert_outcome(&walk.world, &bea.attempt, outcome).await;
+		}
+	}
+}
+
+#[tokio::test]
+async fn nobody_is_paid_once_refunds_open_however_early_they_asked_their_app() {
+	for how in ANSWERS {
+		for (refunds_open, outcome) in [(false, "won"), (true, "pool_closed")] {
+			let walk = Walk::new(planted_rewards(), ConfirmationMode::Pull).await;
+			let bea = walk.walker("bea").await;
+			walk.asks(&bea).await;
+			end_reward(&walk.world, &walk.ada, &walk.action).await;
+			if refunds_open {
+				change_pool(&walk.world, &walk.action, |pool| {
+					pool.refund_after = Utc::now();
+				})
+				.await;
+			}
+			walk.answer(&bea, how).await;
+			assert_outcome(&walk.world, &bea.attempt, outcome).await;
+		}
+	}
+}
+
+#[tokio::test]
+async fn an_answer_after_the_end_keeps_to_the_limits_of_the_reward() {
+	for how in ANSWERS {
+		let walk = Walk::new(planted_rewards(), ConfirmationMode::Pull).await;
+		let world = &walk.world;
+		let [bea, cal, dot] = [
+			walk.walker("bea").await,
+			walk.walker("cal").await,
+			walk.walker("dot").await,
+		];
+		for who in [&bea, &cal, &dot] {
+			walk.asks(who).await;
+		}
+		// Cal already won the most that one person can.
+		let pool = pool_row(world, &walk.action).await;
+		assert_eq!(pool.max_wins_per_account, 1);
+		verily_rewards::store::reserve_payout(
+			&world.db.system("plant an earlier reservation"),
+			&world.rewards,
+			pool.chain_pool_id,
+			Uuid::new_v4(),
+			cal.person.account().uuid(),
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+		change_pool(world, &walk.action, |pool| pool.max_payouts = 2).await;
+		end_reward(world, &walk.ada, &walk.action).await;
+		for (who, outcome) in [(&cal, "account_limit"), (&bea, "won"), (&dot, "pool_empty")] {
+			walk.answer(who, how).await;
+			assert_outcome(world, &who.attempt, outcome).await;
+		}
+		assert_eq!(pool_row(world, &walk.action).await.payouts_reserved, 2);
+	}
+}
+
+/// Half of them are answered by the call to the App and half by a confirmation, all
+/// in the same moment.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_late_answers_test with PostGIS"]
+async fn postgres_answers_that_arrive_at_once_keep_to_the_limits_of_the_reward() {
+	const PEOPLE: usize = 8;
+	// More than one half of them, so each way has to pay somebody.
+	const PAYOUTS: i64 = 5;
+	const TRIES: usize = 100;
+	let world = world_on(empty_postgres("verily_late_answers_test").await);
+	let walk = Walk::on(world, ConfirmationMode::Pull).await;
+	let mut walkers = Vec::new();
+	for (n, how) in ANSWERS.into_iter().cycle().take(PEOPLE).enumerate() {
+		let who = walk.walker(&format!("walker-{n}")).await;
+		walk.asks(&who).await;
+		let check = walk.waiting(&who).await.id;
+		if matches!(how, Answer::ByConfirming) {
+			walk.call(&who, 1, 200, r#"{"verdict":"pending"}"#).await;
+		}
+		walkers.push((who, how, check));
+	}
+	change_pool(&walk.world, &walk.action, |pool| pool.max_payouts = PAYOUTS).await;
+	end_reward(&walk.world, &walk.ada, &walk.action).await;
+
+	futures_util::future::join_all(walkers.iter().map(async |(who, how, check)| {
+		let happened = Utc::now();
+		// Whoever was in another's way tries again, like Verily's job and an App.
+		for _ in 0..TRIES {
+			match how {
+				Answer::ToTheCall => {
+					let accepted = r#"{"verdict":"accepted"}"#;
+					match walk.call_about(*check, 1, 200, accepted).await {
+						Ok(()) => return,
+						Err(error) => assert!(error.is_contended(), "{error:?}"),
+					}
+				}
+				Answer::ByConfirming => {
+					let (status, said) = walk.send(who, Some(&who.attempt), happened).await;
+					if status == StatusCode::ACCEPTED {
+						return;
+					}
+					assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{said}");
+				}
+			}
+		}
+		panic!("{how:?} didn't get through in {TRIES} tries");
+	}))
+	.await;
+
+	let mut won = 0;
+	for (who, how, _) in &walkers {
+		let outcome = attempt_row(&walk.world, &who.attempt).await.reward_outcome;
+		let outcome = outcome.unwrap_or_else(|| panic!("{how:?} settled nothing"));
+		assert!(
+			["won", "pool_empty"].contains(&outcome.as_str()),
+			"{how:?}: {outcome}"
+		);
+		assert_outcome(&walk.world, &who.attempt, &outcome).await;
+		won += i64::from(outcome == "won");
+	}
+	assert_eq!(won, PAYOUTS);
+	let pool = pool_row(&walk.world, &walk.action).await;
+	assert_eq!(pool.payouts_reserved, PAYOUTS);
+}
+
+/// Nobody asked it, so nobody but the App says when that was.
+#[tokio::test]
+async fn what_an_app_confirms_by_itself_is_paid_only_if_it_arrives_by_the_end() {
+	for (end, outcome) in [
+		(None, "won"),
+		(Some("funded"), "pool_closed"),
+		(Some("ended"), "pool_closed"),
+	] {
+		let walk = Walk::new(planted_rewards(), ConfirmationMode::Push).await;
+		let bea = walk.walker("bea").await;
+		let happened = Utc::now();
+		if let Some(status) = end {
+			change_pool(&walk.world, &walk.action, |pool| {
+				status.clone_into(&mut pool.status);
+				pool.expires_at = happened + Duration::milliseconds(1);
+				pool.refund_after = happened + Duration::days(3);
+			})
+			.await;
+			tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+		}
+		walk.confirm(&bea, None, happened).await;
+		assert_outcome(&walk.world, &bea.attempt, outcome).await;
+	}
+}
+
+#[tokio::test]
+async fn a_large_reward_waits_for_a_reviewer_only_if_the_app_was_asked_in_time() {
+	for how in ANSWERS {
+		for in_time in [true, false] {
+			let mut rewards = planted_rewards();
+			rewards.review_threshold_atoms = 1;
+			let walk = Walk::new(rewards, ConfirmationMode::Pull).await;
+			let rex = walk.world.person("rex@example.com").await;
+			walk.world.grant_reviewer(&rex).await;
+			let bea = walk.walker("bea").await;
+			if in_time {
+				walk.asks(&bea).await;
+			}
+			end_reward(&walk.world, &walk.ada, &walk.action).await;
+			if !in_time {
+				walk.asks(&bea).await;
+			}
+			walk.answer(&bea, how).await;
+			if !in_time {
+				assert_outcome(&walk.world, &bea.attempt, "pool_closed").await;
+				continue;
+			}
+			let waits = attempt_row(&walk.world, &bea.attempt).await;
+			assert_eq!(waits.status, "pending_review", "{how:?}");
+			let queue = walk.world.call(&rex.identity, ListReviewQueue {}).await;
+			let pays: Vec<_> = queue.unwrap().into_iter().map(|row| row.pays).collect();
+			assert_eq!(pays, [Some("2.5 USDC".to_owned())], "{how:?}");
+			decide_all(&walk.world, &rex, true).await;
+			assert_outcome(&walk.world, &bea.attempt, "won").await;
+		}
+	}
+}
+
+/// Nobody can overrule an App, but a reviewer who turned down a large reward can
+/// be wrong about it.
+#[tokio::test]
+async fn an_appeal_about_what_an_app_confirmed_after_the_end_pays_what_it_names() {
+	for how in ANSWERS {
+		for (refunds_open, label, outcome) in [
+			(false, Some("2.5 USDC"), "won"),
+			(true, None, "pool_closed"),
+		] {
+			let mut rewards = planted_rewards();
+			rewards.review_threshold_atoms = 1;
+			let walk = Walk::new(rewards, ConfirmationMode::Pull).await;
+			let world = &walk.world;
+			let rex = world.person("rex@example.com").await;
+			world.grant_reviewer(&rex).await;
+			let bea = walk.walker("bea").await;
+			walk.asks(&bea).await;
+			end_reward(world, &walk.ada, &walk.action).await;
+			walk.answer(&bea, how).await;
+			decide_all(world, &rex, false).await;
+			assert_eq!(attempt_row(world, &bea.attempt).await.status, "rejected");
+			let appeal = SubmitAppeal {
+				attempt_id: bea.attempt.clone(),
+				reason: "I was there.".to_owned(),
+			};
+			let appeal = world.call(&bea.person.identity, appeal).await.unwrap();
+			if refunds_open {
+				change_pool(world, &walk.action, |pool| pool.refund_after = Utc::now()).await;
+			}
+			let listed = world
+				.call(&rex.identity, ListReviewAppeals { after: None })
+				.await;
+			assert_eq!(listed.unwrap()[0].reward_label.as_deref(), label);
+			let accept = ResolveAppeal {
+				appeal_id: appeal.id,
+				overturn: true,
+				note: "We saw you.".to_owned(),
+			};
+			world.call(&rex.identity, accept).await.unwrap();
+			assert_outcome(world, &bea.attempt, outcome).await;
+		}
+	}
+}
+
+/// People who are partway through stop there, but asking was all they had to do.
+#[tokio::test]
+async fn what_an_app_was_asked_before_a_pause_is_still_paid() {
+	for how in ANSWERS {
+		let walk = Walk::new(planted_rewards(), ConfirmationMode::Pull).await;
+		let bea = walk.walker("bea").await;
+		walk.asks(&bea).await;
+		let pause = PauseAction {
+			action_id: walk.action.clone(),
+			paused: true,
+		};
+		walk.world.call(&walk.ada.identity, pause).await.unwrap();
+		walk.answer(&bea, how).await;
+		assert_outcome(&walk.world, &bea.attempt, "won").await;
+	}
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use leptoskit_db::Tx;
 use leptoskit_db::{Statement, Value};
 use leptoskit_rpc as rpc;
 use leptoskit_rpc::server::jobs::{JobRow, JobState};
+use verily_api::ActionAvailability;
 use verily_api::AppProofPhase;
 use verily_api::AttemptStatus;
 use verily_api::ProofMeasurement;
@@ -28,7 +29,9 @@ use super::apps::in_use;
 use super::apps::unsafe_display_char;
 use super::attempts::owned_attempt;
 use super::attempts::status_of;
+use super::catalogue::availability;
 use super::catalogue::is_open;
+use super::catalogue::within_dates;
 use super::me;
 use super::measurement;
 use super::parse_id;
@@ -209,6 +212,26 @@ fn can_pull(app: &VerilyAppRow) -> bool {
 			.is_some_and(|url| crate::partner_http::validate_outbound_url(url).is_ok())
 }
 
+/// Whether the attempt still takes new proof: its action is open and its period
+/// still runs.
+fn is_running(action: &ActionRow, attempt: &Attempt, now: DateTime<Utc>) -> bool {
+	is_open(action, now) && period_key(action, now) == attempt.period_key
+}
+
+/// Whether nobody can ask the App about this attempt again, because its period or
+/// its action is over. A paused action can open again.
+pub(crate) async fn is_over(db: &impl Read, attempt: &Attempt) -> rpc::Result<bool> {
+	let action = ActionRow::get(db, attempt.action_id).await?;
+	let now = Utc::now();
+	Ok(period_key(&action, now) != attempt.period_key
+		|| !matches!(
+			availability(&action, now),
+			ActionAvailability::Open | ActionAvailability::Paused
+		))
+}
+
+/// How long an App has to answer after it was asked. What it answers in that time
+/// counts, also once the attempt takes no new proof.
 pub(crate) const PULL_LIFETIME: Duration = Duration::hours(24);
 
 // A link can be revoked and recreated within the same timestamp tick.
@@ -260,6 +283,9 @@ async fn latest_check(
 
 /// Phone proof returns None. For app proof the name is public, but an
 /// unlinked participant gets no status until they connect their account.
+///
+/// Once the attempt takes no new proof, all there is to say is that the App they
+/// asked in time can still answer.
 pub async fn app_proof_status(
 	cx: &rpc::QueryCx,
 	attempt_id: String,
@@ -278,19 +304,23 @@ pub async fn app_proof_status(
 		return Ok(None);
 	}
 	let app = confirming_app(cx.db(), &action, &rules).await?;
-	let now = Utc::now();
 	let status = status_of(&attempt.status);
-	if status == AttemptStatus::CollectingEvidence
-		&& (!is_open(&action, now) || period_key(&action, now) != attempt.period_key)
-	{
-		return Err(unavailable());
-	}
+	let over =
+		status == AttemptStatus::CollectingEvidence && !is_running(&action, &attempt, Utc::now());
 	// Account eligibility needs an elevated read only after checking ownership.
 	let system = cx
 		.db()
 		.connection()
 		.system("check linked participant and partner eligibility");
-	let Some(link) = eligible_link(&system, &app, &attempt).await? else {
+	let link = match eligible_link(&system, &app, &attempt).await {
+		// Somebody's account can't be used now, so the App can't answer either.
+		Err(error) if over && error.status() < 500 && !error.is_contended() => None,
+		link => link?,
+	};
+	let Some(link) = link else {
+		if over {
+			return Err(unavailable());
+		}
 		return Ok(Some((app.name, AppProofPhase::LinkFirst)));
 	};
 	let phase = if status != AttemptStatus::CollectingEvidence {
@@ -319,6 +349,9 @@ pub async fn app_proof_status(
 	} else {
 		AppProofPhase::AwaitPush
 	};
+	if over && phase != AppProofPhase::Checking {
+		return Err(unavailable());
+	}
 	Ok(Some((app.name, phase)))
 }
 
@@ -335,11 +368,9 @@ pub async fn app_link_code(
 	let action = ActionRow::get(cx.tx(), attempt.action_id).await?;
 	let rules = requirements(&action)?;
 	let rule = requirement(&rules)?;
-	let now = Utc::now();
 	if rule.id != parse_id(&requirement_id)?
 		|| status_of(&attempt.status) != AttemptStatus::CollectingEvidence
-		|| !is_open(&action, now)
-		|| period_key(&action, now) != attempt.period_key
+		|| !is_running(&action, &attempt, Utc::now())
 	{
 		return Err(unavailable());
 	}
@@ -380,6 +411,9 @@ pub async fn app_link_code(
 
 /// The serializable mutation deduplicates the check and enqueues its first
 /// call atomically. No participant-supplied address or verdict crosses here.
+///
+/// A check is only stored while the attempt takes new proof. So a stored one
+/// means that they asked in time, and nothing that reads it asks that again.
 pub async fn request_app_verification(
 	cx: &rpc::MutationCx,
 	attempt_id: String,
@@ -395,7 +429,10 @@ pub async fn request_app_verification(
 	let system = cx
 		.tx()
 		.system("check eligibility for the participant's app proof")?;
-	check_pull(&system, &attempt, &action, rule, &requirement_id).await?;
+	if !is_running(&action, &attempt, Utc::now()) {
+		return Err(unavailable());
+	}
+	check_pull(&system, &attempt, rule, &requirement_id).await?;
 	let link = eligible_link(&system, &app, &attempt)
 		.await?
 		.ok_or_else(unavailable)?;
@@ -490,7 +527,8 @@ struct ConfirmationTarget {
 
 /// A late event may still count for the period it happened in, but only for two
 /// hours after that period ended, so one burst of delayed deliveries cannot
-/// credit several consecutive periods.
+/// credit several consecutive periods. The answer to a pull check has
+/// [`PULL_LIFETIME`] instead.
 const LATE_PERIOD_GRACE: Duration = Duration::hours(2);
 
 /// The instant the period holding `instant` ends: the next local midnight for a
@@ -541,6 +579,9 @@ type TargetDecision = Result<ConfirmationTarget, Rejection>;
 /// the App hears. Resolving a target only reads. The checks that depend on
 /// state a later request changes — and are therefore worth recording — answer
 /// with a [`Rejection`].
+///
+/// An event that names its attempt answers a pull check. It can come as late as
+/// that check waits, and `record_confirmation` looks whether it still does.
 async fn confirmation_target(
 	tx: &Tx,
 	app: &VerilyAppRow,
@@ -549,7 +590,8 @@ async fn confirmation_target(
 	replay: bool,
 ) -> rpc::Result<TargetDecision> {
 	let occurred = body.occurred_at;
-	if !replay && (occurred < now - Duration::hours(24) || occurred > now + Duration::minutes(5)) {
+	let too_old = body.attempt.is_none() && occurred < now - Duration::hours(24);
+	if !replay && (too_old || occurred > now + Duration::minutes(5)) {
 		return Ok(Err(Rejection::EventAge));
 	}
 	// The database enforces unique (creator, key) and unique subject.
@@ -581,18 +623,19 @@ async fn confirmation_target(
 		return Ok(Err(Rejection::PullRequiresAttempt));
 	}
 	let period = period_key(&action, occurred);
-	if !replay && !period_creditable(&action, occurred, now) {
+	if !replay && body.attempt.is_none() && !period_creditable(&action, occurred, now) {
 		return Ok(Err(Rejection::EventPeriod));
 	}
 	let attempt = Attempt::query()
 		.filter(|a| {
-			a.action_id.eq(action.id)
-				& a.participant_id.eq(link.account_id)
-				& a.period_key.eq(period)
+			let which = match body.attempt {
+				Some(id) => a.id.eq(Id::from_uuid(id)),
+				None => a.period_key.eq(period.clone()),
+			};
+			a.action_id.eq(action.id) & a.participant_id.eq(link.account_id) & which
 		})
 		.first(tx)
-		.await?
-		.filter(|a| body.attempt.is_none_or(|id| id == a.id.uuid()));
+		.await?;
 	let Some(attempt) = attempt else {
 		return Ok(Err(Rejection::UnknownAttempt));
 	};
@@ -607,12 +650,21 @@ async fn confirmation_target(
 		{
 			return Ok(Err(Rejection::NoOpenPullCheck));
 		}
+		if attempt.period_key != period {
+			return Ok(Err(Rejection::EventPeriod));
+		}
+		// Whether it's paused or full by now says nothing about when they asked.
+		let was_open = if pull {
+			within_dates(&action, occurred)
+		} else {
+			is_open(&action, occurred)
+		};
 		if occurred < attempt.started_at
 			|| occurred < link.created_at
 			|| action
 				.published_at
 				.is_none_or(|published| occurred < published)
-			|| !is_open(&action, occurred)
+			|| !was_open
 		{
 			return Ok(Err(Rejection::EventWindow));
 		}
@@ -731,13 +783,14 @@ async fn confirm_delivery(
 		}
 		return Err(rpc::Error::conflict("confirmationConflict"));
 	}
-	if !is_open(&action, now) || attempt.status != "collecting_evidence" {
+	let pull = rule.app_verification_mode == Some(AppVerificationMode::Pull);
+	if attempt.status != "collecting_evidence" || (!pull && !is_open(&action, now)) {
 		return Ok(Delivery::Rejected {
 			rejection: Rejection::AttemptClosed,
 			durable: true,
 		});
 	}
-	if rule.app_verification_mode != Some(AppVerificationMode::Pull) {
+	if !pull {
 		super::moderation::check_safety(tx, &attempt).await?;
 	}
 	record_confirmation(
@@ -904,6 +957,9 @@ pub(crate) async fn decide(
 
 /// Validate a queued pull before disclosing a link and again after the
 /// network round trip. A stale check must never answer a push requirement.
+///
+/// Whether the action is still open, or the attempt's period still runs, doesn't
+/// matter here. Both held when they asked, or there would be no check.
 pub(crate) async fn pull_target(
 	db: &impl Read,
 	row: &VerilyAppPullCheckRow,
@@ -915,7 +971,7 @@ pub(crate) async fn pull_target(
 	if !can_pull(&app) || !in_use(db, &app).await? || row.status != "pending" {
 		return Err(unavailable());
 	}
-	check_pull(db, &attempt, &action, &rule, &row.requirement_id).await?;
+	check_pull(db, &attempt, &rule, &row.requirement_id).await?;
 	let link = eligible_link(db, &app, &attempt)
 		.await?
 		.filter(|link| link.created_at <= row.created_at)
@@ -929,16 +985,12 @@ pub(crate) async fn pull_target(
 async fn check_pull(
 	db: &impl Read,
 	attempt: &Attempt,
-	action: &ActionRow,
 	rule: &ActionRequirementView,
 	requirement_id: &str,
 ) -> rpc::Result<()> {
-	let now = Utc::now();
 	if rule.id.to_string() != requirement_id
 		|| rule.app_verification_mode != Some(AppVerificationMode::Pull)
 		|| attempt.status != "collecting_evidence"
-		|| !is_open(action, now)
-		|| period_key(action, now) != attempt.period_key
 	{
 		return Err(unavailable());
 	}

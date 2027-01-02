@@ -776,8 +776,8 @@ pub async fn winnable_pool(
 	Ok(reward.map(|(pool, _)| pool))
 }
 
-/// An attempt that may win a payout, and when the server had the last of its
-/// proof.
+/// An attempt that may win a payout, and from when the last of its proof counts,
+/// as for [`reserve_payout`].
 #[derive(Clone, Copy, Debug)]
 pub struct Contender {
 	pub action_id: leptoskit_db::Id<ActionRow>,
@@ -806,8 +806,8 @@ pub async fn winnable_pools(
 
 type RewardWithinReach = Option<(RewardPoolRow, Option<RewardPayoutRow>)>;
 
-/// A pool that still pays for proof received then, with the payout this attempt
-/// already has. Nothing when it has none and couldn't win one.
+/// A pool that still pays for proof that counts from then, with the payout this
+/// attempt already has. Nothing when it has none and couldn't win one.
 async fn reward_within_reach(
 	connection: &impl Read,
 	action_id: leptoskit_db::Id<ActionRow>,
@@ -1507,8 +1507,10 @@ fn atoms(amount: u64) -> i64 {
 /// a payout.
 ///
 /// `proof_received_at` is when the server received the last proof the decision
-/// rests on, by the server's own clock. A new index is refused as `poolEnded`
-/// when that is after the pool's end, or once refunds have opened.
+/// rests on, by the server's own clock. What a partner app answers counts from
+/// when the person last asked it, and what it confirms unasked from when that
+/// arrived. A new index is refused as `poolEnded` when that is after the pool's
+/// end, or once refunds have opened.
 pub async fn reserve_payout(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -1529,12 +1531,12 @@ pub async fn reserve_payout(
 	)
 }
 
-/// Whether proof the server received at `proof_received_at` can take a payout
-/// at `now`.
+/// Whether proof that counts from `proof_received_at` can take a payout at
+/// `now`.
 ///
 /// Ending early moves `expires_at` to that moment, so proof already waiting
-/// for review or appeal keeps the refund delay it was promised. The program
-/// releases nothing from `refund_after` on.
+/// for review, for appeal or for a partner app's answer keeps the refund delay
+/// it was promised. The program releases nothing from `refund_after` on.
 fn is_payable(pool: &RewardPoolRow, proof_received_at: Timestamp, now: Timestamp) -> bool {
 	matches!(
 		parse_status(&pool.status),

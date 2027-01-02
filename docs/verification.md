@@ -822,7 +822,7 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     full, 10 minutes or more after the last proof arrived (`STILL_LOOKING`).
     Sooner, they still have the page open. What they asked an App counts from when
     they last asked, so an App that answers late or never brings an email too. So
-    does one that Verily couldn't reach, although the attempt then goes on. An
+    does one that Verily couldn't reach, although the attempt can then go on. An
     App that confirms without being asked brings none, unless a reviewer decides
     about it later. Every answer to an appeal makes one due too, also when the
     attempt then waits for a reviewer.
