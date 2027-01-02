@@ -2636,6 +2636,33 @@ async fn a_question_says_why_an_answer_did_not_count() {
 	}
 }
 
+/// An App that checks its calls with the document must not refuse one because
+/// of somebody's name.
+#[tokio::test]
+async fn what_a_person_types_reaches_the_app_in_any_script() {
+	let asked = asked().await;
+	for (call, typed) in (1..).zip(["José 7", "заказ 12", "注文 #٣"]) {
+		assert!(verily_api::valid_pull_reference(typed), "{typed}");
+		let post = async |_: &str, (): &(), _: uuid::Uuid, body: &[u8]| {
+			openapi::check_call("attempt.verify", body);
+			let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+			assert_eq!(body["reference"], typed);
+			Err("timeout")
+		};
+		verily_backend::jobs::ask_app(
+			&asked.world.db.system("ask the App"),
+			&asked.world.backend,
+			asked.check,
+			Some(typed),
+			call,
+			|_| Ok(()),
+			&post,
+		)
+		.await
+		.unwrap_err();
+	}
+}
+
 #[tokio::test]
 async fn a_question_that_verily_cannot_sign_says_so() {
 	let asked = asked().await;

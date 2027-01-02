@@ -357,8 +357,8 @@ Content-Type: application/json
 ```
 
 - `reference` is an optional, bounded string the participant typed (for
-  example a username or order number): at most 120 letters, digits, spaces,
-  and `._@#:/+-`, validated server-side. It is `null` when absent; the body
+  example a username or order number): at most 120 letters and digits of any
+  script, spaces, and `._@#:/+-`, validated server-side. It is `null` when absent; the body
   always has all seven keys.
 - The App answers within 10 seconds with HTTP 200 and exactly
   `{"verdict":"accepted"|"rejected"|"pending"}`, optionally with

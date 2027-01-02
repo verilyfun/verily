@@ -20,7 +20,7 @@
       "post": {
         "operationId": "confirm",
         "summary": "Confirm that a person did an action",
-        "description": "Tells Verily that something happened in your App. The person must have linked the App and started the action before `occurredAt`.\n\nAn `eventId` is answered once. Its first decision, accepted or rejected, is stored and repeated for every request with the same fields. Any other refusal below 500 leaves the `eventId` unused, so you can send the same event again. After a 500 or a 503, send it again too.",
+        "description": "Tells Verily that something happened in your App. The person must have linked the App and started the action before `occurredAt`.\n\nAn `eventId` is answered once. Its first decision, accepted or rejected, is stored and repeated for every request with the same fields. Only if the person has unlinked the App since an accepted event, it answers 404 `unknown_subject`. Any other refusal below 500 leaves the `eventId` unused, so you can send the same event again. After a 500 or a 503, send it again too.",
         "parameters": [
           { "$ref": "#/components/parameters/Timestamp" }
         ],
@@ -121,7 +121,7 @@
           "413": { "$ref": "#/components/responses/PayloadTooLarge" },
           "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
           "422": {
-            "description": "A decision: `occurred_at_out_of_range` (more than 24 hours ago or 5 minutes ahead), `occurred_outside_period` (for a daily action, its day ended more than two hours ago in the action's time zone), `occurred_outside_window` (before the person linked the App or started, before the action opened or after it closed, or the action is paused or full now), or `pull_requires_attempt`. Or the request itself is wrong: `invalid_json` or `invalid_field`, which store nothing.",
+            "description": "A decision: `occurred_at_out_of_range` (more than 5 minutes ahead, or without `attempt`, more than 24 hours ago), `occurred_outside_period` (for a daily action, its day ended more than two hours ago in the action's time zone), `occurred_outside_window` (before the person linked the App or started, before the action opened or after it closed, or the action is paused or full now), or `pull_requires_attempt`. Or the request itself is wrong: `invalid_json` or `invalid_field`, which store nothing.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1956,8 +1956,7 @@
           "reference": {
             "type": ["string", "null"],
             "maxLength": 120,
-            "pattern": "^[A-Za-z0-9 ._@#:/+-]*$",
-            "description": "What the person typed for you to find them by, such as an order number. They can leave it out."
+            "description": "What the person typed for you to find them by, such as an order number: letters and digits of any script, spaces, and `._@#:/+-`. It's null if they left it out."
           },
           "requestedAt": { "$ref": "#/components/schemas/Time" }
         }
