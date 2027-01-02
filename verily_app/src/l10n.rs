@@ -823,6 +823,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You can decide once you've said why, in a sentence. They'll read it.`
 	fn appeals_note_hint(&self) -> &'static str;
+	/// In place of appealsNoteHint while a recording wasn't opened yet, or its link ran out. meLinkReview opens it.
+	///
+	/// `You can decide once you've looked at the proof and said why, in a sentence. They'll read your answer.`
+	fn appeals_note_hint_look(&self) -> &'static str;
 	/// Label of the appeal resolution note.
 	///
 	/// `Your answer`
@@ -7940,6 +7944,9 @@ impl Messages for En {
 	}
 	fn appeals_note_hint(&self) -> &'static str {
 		"You can decide once you've said why, in a sentence. They'll read it."
+	}
+	fn appeals_note_hint_look(&self) -> &'static str {
+		"You can decide once you've looked at the proof and said why, in a sentence. They'll read your answer."
 	}
 	fn appeals_note_label(&self) -> &'static str {
 		"Your answer"

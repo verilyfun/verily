@@ -5872,6 +5872,10 @@
   "@appealsNoteHint": {
     "description": "Under the answer to an appeal. Accept and Reject are off until something is written, and the person who appealed reads it."
   },
+  "appealsNoteHintLook": "You can decide once you've looked at the proof and said why, in a sentence. They'll read your answer.",
+  "@appealsNoteHintLook": {
+    "description": "In place of appealsNoteHint while a recording wasn't opened yet, or its link ran out. meLinkReview opens it."
+  },
   "appealsSaveFailed": "We couldn't save that. Try again.",
   "@appealsSaveFailed": {
     "description": "Shown when an appeal decision fails, or turning the emails about appeals on or off."

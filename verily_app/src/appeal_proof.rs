@@ -45,6 +45,12 @@ impl Answer {
 	}
 }
 
+/// How long the links in an answer work. It stays fresh for that long, because
+/// another answer closes the recording and forgets that they looked at it. A
+/// browser draws the card, and so asks for its proof, again after every letter of
+/// what they write.
+const LINKS_WORK: Duration = Duration::from_mins(5);
+
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
 fn private_proof() -> QueryScope<String, Answer, FnError> {
 	QueryScope::new(|appeal_id: String| async move {
@@ -56,6 +62,7 @@ fn private_proof() -> QueryScope<String, Answer, FnError> {
 			})
 	})
 	.with_final_errors(is_final)
+	.with_stale_time(LINKS_WORK)
 	.with_gc_time(Duration::ZERO)
 }
 
@@ -111,6 +118,11 @@ impl Appealed {
 	/// Turning it down needs the same look, unless the recording is gone.
 	pub fn can_reject(&self) -> bool {
 		self.each_recording(|proof, seen| seen || link(proof).is_none())
+	}
+
+	/// Whether neither is possible before they look at a recording.
+	pub fn waits_for_a_look(&self) -> bool {
+		self.query.data().is_some() && !self.can_reject()
 	}
 
 	fn each_recording(&self, enough: impl Fn(&AppealProof, bool) -> bool) -> bool {
@@ -351,6 +363,9 @@ mod tests {
 		assert!(!ui.semantics().contains("private-version"));
 	}
 
+	const SAY_WHY: &str = "You can decide once you've said why, in a sentence. They'll read it.";
+	const LOOK_AND_SAY_WHY: &str = "You can decide once you've looked at the proof and said why, in a sentence. They'll read your answer.";
+
 	#[test]
 	fn a_decision_waits_for_the_recording_and_an_answer() {
 		let viewed = Inspection::seen(i64::MAX as u64);
@@ -394,15 +409,40 @@ mod tests {
 			let ui = page(proof(kind, linked), seen, note);
 			assert_eq!(enabled(&ui, "Accept"), accept, "{kind:?} {seen:?} {note}");
 			assert_eq!(enabled(&ui, "Reject"), reject, "{kind:?} {seen:?} {note}");
+			let look = linked && seen != viewed;
+			for (hint, shown) in [(SAY_WHY, !look), (LOOK_AND_SAY_WHY, look)] {
+				let found = ui.find(&Finder::text(hint)).is_ok();
+				assert_eq!(found, shown, "{kind:?} {seen:?}: {hint}");
+			}
+		}
+	}
+
+	#[test]
+	fn the_proof_is_read_again_only_once_its_links_have_run_out() {
+		crate::test_runtime::set_clock(1_767_225_600_000);
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		owner.with(|| {
+			shared.provide();
+			answer_without_recordings(&use_query_client(), "appeal");
+			use_appealed("appeal");
+		});
+		for (later, reads) in [(1, false), (298, false), (1, true)] {
+			crate::test_runtime::advance(Duration::from_secs(later));
+			owner.cleanup();
+			owner.with(|| {
+				shared.provide();
+				let reading = use_appealed("appeal").query.is_fetching();
+				assert_eq!(reading, reads, "after another {later} s");
+			});
 		}
 	}
 
 	#[test]
 	fn two_recordings_count_one_after_the_other_until_their_links_run_out() {
 		const NOW: i64 = 1_767_225_600_000;
-		const LIFETIME: Duration = Duration::from_mins(5);
 		crate::test_runtime::set_clock(NOW);
-		let until = NOW as u64 + LIFETIME.as_millis() as u64;
+		let until = NOW as u64 + LINKS_WORK.as_millis() as u64;
 		let recording = |id: &str| AppealProof {
 			id: id.into(),
 			media_expires_at_ms: Some(until as i64),
@@ -439,7 +479,7 @@ mod tests {
 		can_reject(true, "while the first opens again");
 		heard(seen[0], "closed", until);
 
-		crate::test_runtime::advance(LIFETIME.checked_sub(Duration::from_millis(1)).unwrap());
+		crate::test_runtime::advance(LINKS_WORK.checked_sub(Duration::from_millis(1)).unwrap());
 		can_reject(true, "just before the links run out");
 		crate::test_runtime::advance(Duration::from_millis(1));
 		can_reject(false, "once the links ran out");
