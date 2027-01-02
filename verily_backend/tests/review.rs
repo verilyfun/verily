@@ -34,6 +34,7 @@ use leptoskit_rpc::server::jobs::JobState;
 use leptoskit_rpc::testing::TestJobs;
 use solana_kit_core::crypto::Keypair;
 use support::*;
+use tokio::sync::Notify;
 use uuid::Uuid;
 use verily_api::ActionFilter;
 use verily_api::AppealItem;
@@ -3969,9 +3970,9 @@ async fn an_appeal_queues_one_email_for_ten_minutes_later() {
 	assert_eq!(post.sent.messages()[0].to, "creator@example.com");
 }
 
-/// What the job that emails `who` about results does at `now`.
-async fn mail_results(world: &World, who: &Person, now: Timestamp) -> leptoskit_rpc::Result<()> {
-	tell_participant(&world.db, &world.backend.0, who.account(), now).await
+/// What the job for the email about results that was due to `who` `at` does then.
+async fn mail_results(world: &World, who: &Person, at: Timestamp) -> leptoskit_rpc::Result<()> {
+	tell_participant(&world.db, &world.backend.0, who.account(), at, at).await
 }
 
 /// When an email about results is due to `who`, and when the last one went out.
@@ -4060,7 +4061,7 @@ async fn a_later_result_is_emailed_once_and_says_nothing_about_it() {
 
 			mail_results(&world, &ada, due - moment).await.unwrap();
 			assert_eq!(result_mail(&world, &ada).await, (Some(due), None));
-			assert_eq!(post.sent.messages().len(), 0, "it isn't due yet");
+			assert_eq!(post.sent.messages().len(), 0, "another one is due");
 			for _ in 0..2 {
 				mail_results(&world, &ada, due).await.unwrap();
 				assert_eq!(result_mail(&world, &ada).await, (None, Some(due)));
@@ -4147,12 +4148,11 @@ async fn a_result_waits_for_the_email_that_is_due_or_for_the_end_of_the_day() {
 		// It's about both results then.
 		(Some(minute), None, Some(minute)),
 		(Some(day), Some(Duration::zero()), Some(day)),
-		// Its job still tries.
-		(Some(-minute), None, Some(-minute)),
-		(Some(minute - day), Some(-day * 2), Some(minute - day)),
-		// Its job has given up.
-		(Some(-day - minute), None, None),
-		(Some(-day - minute), Some(-minute), Some(day - minute)),
+		// It may be on its way without this result, or never go out.
+		(Some(Duration::zero()), None, None),
+		(Some(-minute), Some(-day * 2), None),
+		(Some(-day * 2), None, None),
+		(Some(-minute), Some(-minute), Some(day - minute)),
 	] {
 		let case = format!("due {due:?}, last {last:?}");
 		let world = world().await;
@@ -4249,22 +4249,69 @@ async fn an_email_about_a_result_that_was_refused_stays_due() {
 	}
 }
 
-/// A mailer that takes so long that another result comes meanwhile.
-#[derive(Clone)]
+#[tokio::test]
+async fn a_result_counts_from_the_last_proof_if_nobody_said_that_it_was_done() {
+	let wait = chrono::Duration::minutes(10);
+	for (ago, emailed) in [(wait, true), (wait - chrono::Duration::seconds(30), false)] {
+		let world = world().await;
+		world.seed().await;
+		let ada = world.person("ada@example.com").await;
+		let rex = world.person("rex@example.com").await;
+		world.grant_reviewer(&rex).await;
+		let attempt = pending_attempt(&world, &ada, "book market").await;
+		let sys = world.db.system("move time in a test");
+		let mut attempt = Attempt::get(&sys, Id::from_uuid(attempt.parse().unwrap()))
+			.await
+			.unwrap();
+		attempt.submitted_at = None;
+		attempt.save(&sys).await.unwrap();
+		let now = leptoskit_db::now();
+		let stored = Statement::new(
+			"UPDATE evidence SET submitted_at = $1 WHERE attempt_id = $2",
+			vec![Value::Timestamp(now - ago), Value::Uuid(attempt.id.uuid())],
+		);
+		assert!(sys.execute(stored).await.unwrap() > 0);
+		let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+		let decision = review(&queue[0].id, true, "The word is easy to hear.");
+		world.call(&rex.identity, decision).await.unwrap();
+		assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+		assert_eq!(
+			result_mail(&world, &ada).await.0.is_some(),
+			emailed,
+			"{ago}"
+		);
+		attempt = Attempt::get(&sys, attempt.id).await.unwrap();
+		assert!(attempt.submitted_at >= Some(now));
+	}
+}
+
+#[tokio::test]
+async fn a_server_whose_clock_is_behind_sends_the_email_that_another_queued() {
+	let post = Post::default();
+	let world = mailing(world().await, Some(&post), ORIGIN);
+	let ada = world.person("ada@example.com").await;
+	let at = leptoskit_db::now();
+	let here = at - chrono::Duration::seconds(2);
+	set_result_mail(&world, &ada, Some(at), None).await;
+	tell_participant(&world.db, &world.backend.0, ada.account(), at, here)
+		.await
+		.unwrap();
+	assert_eq!(post.sent.messages().len(), 1);
+	assert_eq!(result_mail(&world, &ada).await, (None, Some(here)));
+}
+
+/// A mailer that says when an email reaches it, and answers once it's told to.
+#[derive(Clone, Default)]
 struct Slow {
-	db: Db,
-	next: Timestamp,
+	reached: Arc<Notify>,
+	answers: Arc<Notify>,
 }
 
 impl Mailer for Slow {
 	fn send(&self, _: Mail) -> MailFuture<'_> {
 		Box::pin(async {
-			Account::update()
-				.filter(|row| row.results_email_at.is_not_null())
-				.set(|row| row.results_email_at, Some(self.next))
-				.run(&self.db.system("another result in a test"))
-				.await
-				.unwrap();
+			self.reached.notify_one();
+			self.answers.notified().await;
 			Ok(())
 		})
 	}
@@ -4272,18 +4319,41 @@ impl Mailer for Slow {
 
 #[tokio::test]
 async fn a_result_that_comes_while_an_email_goes_out_gets_its_own() {
-	let now = leptoskit_db::now();
-	let world = world().await;
-	let next = now + chrono::Duration::days(1);
-	let slow = Slow {
-		db: world.db.clone(),
-		next,
-	};
+	another_result_while_an_email_goes_out(world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_result_mail_test with PostGIS"]
+async fn postgres_gives_a_result_that_comes_while_an_email_goes_out_its_own() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_result_mail_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	another_result_while_an_email_goes_out(world_on(db)).await;
+}
+
+async fn another_result_while_an_email_goes_out(world: World) {
+	let slow = Slow::default();
 	let world = mailing(world, Some(&slow), ORIGIN);
-	let ada = world.person("ada@example.com").await;
-	set_result_mail(&world, &ada, Some(now), None).await;
-	mail_results(&world, &ada, now).await.unwrap();
-	assert_eq!(result_mail(&world, &ada).await, (Some(next), None));
+	let appeal = OpenAppeal::new(&world, "book market").await;
+	let who = &appeal.participant;
+	let now = leptoskit_db::now();
+	set_result_mail(&world, who, Some(now), None).await;
+	let another = async {
+		slow.reached.notified().await;
+		let answer = appeal.resolve(false);
+		world.call(&appeal.creator.identity, answer).await.unwrap();
+		let (next, last) = result_mail(&world, who).await;
+		assert!(next > Some(now) && last.is_none());
+		slow.answers.notify_one();
+	};
+	let (sent, ()) = tokio::join!(mail_results(&world, who, now), another);
+	sent.unwrap();
+	let next = now + chrono::Duration::days(1);
+	assert_eq!(result_mail(&world, who).await, (Some(next), Some(now)));
 }
 
 /// The jobs that email somebody about results.
@@ -4321,8 +4391,10 @@ async fn every_minute_queues_the_emails_about_results_that_are_due_once() {
 	let queued = async || {
 		let jobs = result_jobs(&world).await;
 		Vec::from_iter(due.iter().map(|who| {
-			let arguments = serde_json::json!({ "account_id": who.account() });
-			let theirs = jobs.iter().filter(|job| job.arguments.0 == arguments);
+			let account = serde_json::json!(who.account());
+			let theirs = jobs
+				.iter()
+				.filter(|job| job.arguments.0["account_id"] == account);
 			theirs.count()
 		}))
 	};
@@ -4356,29 +4428,24 @@ async fn every_minute_queues_the_emails_about_results_that_are_due_once() {
 }
 
 #[tokio::test]
-async fn emails_that_verily_gave_up_on_do_not_hide_the_others() {
+async fn every_email_about_a_result_is_queued_when_there_is_more_than_a_page() {
 	let world = world().await;
-	let sys = world.db.system("fill a batch in a test");
-	let hour = chrono::Duration::hours(1);
-	let long_ago = Value::Timestamp(leptoskit_db::now() - hour);
+	let sys = world.db.system("fill a page in a test");
+	let now = Value::Timestamp(leptoskit_db::now());
 	for more in [
-		"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+		"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 501)
 		 INSERT INTO auth_accounts (id, created_at) SELECT randomblob(16), $1 FROM n",
 		"INSERT INTO accounts (id, display_name, created_at, updated_at, results_email_at)
 		 SELECT id, 'Somebody', $1, $1, $1 FROM auth_accounts",
 	] {
-		let more = Statement::new(more, vec![long_ago.clone()]);
-		assert_eq!(sys.execute(more).await.unwrap(), 500);
+		let more = Statement::new(more, vec![now.clone()]);
+		assert_eq!(sys.execute(more).await.unwrap(), 501);
 	}
-	let ada = world.person("ada@example.com").await;
-	set_result_mail(&world, &ada, Some(leptoskit_db::now()), None).await;
 	verily_backend::jobs::link_jobs();
 	let jobs = TestJobs::new(&world.db);
 	jobs.advance(std::time::Duration::from_mins(1)).await;
 	jobs.run_jobs_until_idle().await;
-	let arguments = serde_json::json!({ "account_id": ada.account() });
-	let queued = result_jobs(&world).await;
-	assert!(queued.iter().any(|job| job.arguments.0 == arguments));
+	assert_eq!(result_jobs(&world).await.len(), 501);
 }
 
 #[tokio::test]

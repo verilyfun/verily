@@ -820,16 +820,17 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   (`verily_backend/src/jobs/result_mail.rs`).
   - An email is due when an attempt is verified, rejected or finds the action
     full, 10 minutes or more after it was first sent (`STILL_LOOKING`). Sooner,
-    they still have the page open. Every answer to an appeal makes one due too,
+    they still have the page open. If their phone never said that it was done, the
+    time counts from their last proof. Every answer to an appeal makes one due too,
     also when the attempt then waits for a reviewer.
   - It goes out 10 minutes after the result, or 24 hours after the one before.
-    The results that come until then are in the same email. It says that there's
-    a result and where to read it, and nothing about what it is.
+    The results that come until then are in the same email. One that comes after
+    that, while it's sent or tried again, makes a new one due. An email says that
+    there's a result and where to read it, and nothing about what it is.
   - The time is stored on their account in the transaction that stores the
     result, and every minute a job is queued for each email whose time has come.
     The job tries again like the one about appeals, so the same email can come
-    twice here too. One that is a day late is given up, and the next result makes
-    a new one due.
+    twice here too. An email that is a day late is queued no more.
   - Whoever gets them turns them off and on under **Your attempts** in **Me**
     (`set_result_emails`).
 - **Moderation** (`report_content`, `review_moderation_case`,

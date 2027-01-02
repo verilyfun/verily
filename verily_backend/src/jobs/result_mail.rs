@@ -29,11 +29,16 @@ use crate::serve::emails::GATHER;
 /// Whoever sent proof still has the page open for this long, so a result that
 /// comes sooner sends no email.
 pub(crate) const STILL_LOOKING: Duration = Duration::minutes(10);
-/// The job of an email that was due longer ago than this has given up.
-const GIVEN_UP: Duration = Duration::hours(24);
+/// An email that was due longer ago than this gets no job any more.
+const LATEST: Duration = Duration::hours(24);
+/// How many emails are queued at once.
+const PAGE: u64 = 500;
 
-/// Notes that somebody gets an email about a result, unless one is due already,
-/// which will be about this one too. It's stored with the result or not at all.
+/// Notes that somebody gets an email about a result. It's stored with the result or
+/// not at all.
+///
+/// One that isn't due yet will be about this result too. One whose time has passed
+/// may be on its way without it, or never go out, so a new one takes its place.
 ///
 /// The condition is part of the update, so of two results at once only one notes an
 /// email, whatever the isolation of their transactions.
@@ -47,12 +52,12 @@ pub(crate) async fn due(
 	let noted = connection
 		.fetch(Statement::new(
 			"UPDATE accounts SET results_email_at = $1
-			 WHERE id = $2 AND (results_email_at IS NULL OR results_email_at < $3)
+			 WHERE id = $2 AND (results_email_at IS NULL OR results_email_at <= $3)
 			 RETURNING results_emailed_at",
 			vec![
 				Value::Timestamp(soon),
 				Value::Uuid(account.uuid()),
-				Value::Timestamp(now - GIVEN_UP),
+				Value::Timestamp(now),
 			],
 		))
 		.await?;
@@ -77,26 +82,40 @@ pub(crate) async fn due(
 #[rpc::job]
 pub(crate) async fn queue_result_emails(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let now = leptoskit_db::now();
-	// Newest first, because one whose job gave up stays due for the rest of its
-	// day and must not hide the others.
-	let accounts = Account::query()
-		.filter(|row| row.results_email_at.lte(now) & row.results_email_at.gte(now - GIVEN_UP))
-		.order_by(|row| row.results_email_at.desc())
-		.limit(500)
-		.all(&cx.db().system("queue emails about results"))
-		.await?;
-	for account in accounts {
-		let Some(at) = account.results_email_at else {
-			continue;
+	let db = &cx.db().system("queue emails about results");
+	let mut after = None;
+	// Page by page, because one whose job gave up stays due for the rest of its day
+	// and must not hide the others.
+	loop {
+		let page = Account::query()
+			.filter(|row| {
+				let due = row.results_email_at.lte(now) & row.results_email_at.gte(now - LATEST);
+				match after {
+					Some(id) => due & row.id.gt(id),
+					None => due,
+				}
+			})
+			.order_by(|row| row.id.asc())
+			.limit(PAGE)
+			.all(db)
+			.await?;
+		let Some(last) = page.last() else {
+			return Ok(());
 		};
-		// The key makes this a no-op for an email that has its job.
-		cx.enqueue(EmailAboutResults {
-			account_id: account.id,
-		})
-		.key(format!("result-email:{}:{}", account.id, at.to_rfc3339()))
-		.await?;
+		after = Some(last.id);
+		for account in page {
+			let Some(at) = account.results_email_at else {
+				continue;
+			};
+			// The key makes this a no-op for an email that has its job.
+			cx.enqueue(EmailAboutResults {
+				account_id: account.id,
+				at,
+			})
+			.key(format!("result-email:{}:{}", account.id, at.to_rfc3339()))
+			.await?;
+		}
 	}
-	Ok(())
 }
 
 /// Emails somebody that there's a result. The tries go on for a few hours.
@@ -104,14 +123,15 @@ pub(crate) async fn queue_result_emails(cx: &rpc::JobCx) -> rpc::Result<()> {
 pub(crate) async fn email_about_results(
 	cx: &rpc::JobCx,
 	account_id: Id<AuthAccount>,
+	at: Timestamp,
 ) -> rpc::Result<()> {
 	let backend = cx
 		.state::<BackendHandle>()
 		.ok_or_else(|| rpc::Error::retry("backendUnavailable"))?;
-	tell_participant(cx.db(), &backend.0, account_id, leptoskit_db::now()).await
+	tell_participant(cx.db(), &backend.0, account_id, at, leptoskit_db::now()).await
 }
 
-/// What the job does at `now`.
+/// What the job does at `now` for the email that was due `at`.
 ///
 /// # Errors
 ///
@@ -120,26 +140,44 @@ pub async fn tell_participant(
 	db: &Db,
 	backend: &Backend,
 	account: Id<AuthAccount>,
+	at: Timestamp,
 	now: Timestamp,
 ) -> rpc::Result<()> {
 	let db = &db.system("email somebody about a result");
-	let profile = Account::query()
-		.filter(|row| row.id.eq(account) & row.results_email_at.lte(now))
-		.first(db)
-		.await?;
-	let Some(at) = profile.and_then(|profile| profile.results_email_at) else {
+	// It went out already, or a later one took its place.
+	if !Account::query()
+		.filter(|row| row.id.eq(account) & row.results_email_at.eq(at))
+		.exists(db)
+		.await?
+	{
 		return Ok(());
-	};
+	}
 	let wanted = |profile: &Account| profile.emails_about_results;
 	let sent = emails::send(db, backend, account, now, wanted, email).await?;
-	// Without an email, the next result has no day to wait.
-	let mut done = Account::update()
-		.filter(|row| row.id.eq(account) & row.results_email_at.eq(at))
-		.set(|row| row.results_email_at, None);
 	if sent {
-		done = done.set(|row| row.results_emailed_at, Some(now));
+		// A result that came meanwhile has an email of its own, which now waits for
+		// the end of the day after this one.
+		db.execute(Statement::new(
+			"UPDATE accounts SET results_emailed_at = $1,
+			     results_email_at = CASE WHEN results_email_at = $2 THEN NULL
+			         WHEN results_email_at < $3 THEN $3 ELSE results_email_at END
+			 WHERE id = $4",
+			vec![
+				Value::Timestamp(now),
+				Value::Timestamp(at),
+				Value::Timestamp(now + APART),
+				Value::Uuid(account.uuid()),
+			],
+		))
+		.await?;
+	} else {
+		// Without an email, the next result has no day to wait.
+		Account::update()
+			.filter(|row| row.id.eq(account) & row.results_email_at.eq(at))
+			.set(|row| row.results_email_at, None)
+			.run(db)
+			.await?;
 	}
-	done.run(db).await?;
 	Ok(())
 }
 
