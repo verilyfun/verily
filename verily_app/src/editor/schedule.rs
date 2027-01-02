@@ -342,7 +342,7 @@ impl Schedule {
 		}
 	}
 
-	fn payouts(self) -> Option<i64> {
+	pub(super) fn payouts(self) -> Option<i64> {
 		positive(&self.payouts.get(), MAX_PAYOUTS)
 	}
 

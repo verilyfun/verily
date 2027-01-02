@@ -1488,13 +1488,22 @@
       }
     }
   },
-  "fundingNeedsAndroid": "To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.",
-  "@fundingNeedsAndroid": {
-    "description": "Shown on platforms that cannot sign the funding transaction, as soon as a reward has an amount. A code or the button approveOpenApp can follow."
+  "fundingNeedsWallet": "To fund this reward, open the draft in a browser that has a Solana wallet, or in Verily on an Android phone that has a Solana wallet app.",
+  "@fundingNeedsWallet": {
+    "description": "Shown where Verily finds no Solana wallet, as soon as a reward has an amount, and after an agent's request was confirmed. A code or the button approveOpenApp can follow."
   },
   "fundingCode": "Code that opens this draft on your phone",
   "@fundingCode": {
-    "description": "Read out for the QR code under fundingNeedsAndroid."
+    "description": "Read out for the QR code under fundingNeedsWallet."
+  },
+  "fundingAsks": "Your wallet will ask you to lock {total} in escrow on Solana's test network.",
+  "@fundingAsks": {
+    "description": "Above the button hubFund. The total is the whole budget, such as '50 USDC'.",
+    "placeholders": {
+      "total": {
+        "type": "String"
+      }
+    }
   },
   "fundingApprove": "Approve in your wallet",
   "@fundingApprove": {
@@ -1528,7 +1537,7 @@
   "@fundingDraftChanged": {
     "description": "Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing."
   },
-  "fundingOtherWallet": "You started funding this reward with another wallet, so nothing was sent from this one.",
+  "fundingOtherWallet": "You started funding this reward with another wallet, so nothing was sent from this one. If nothing came of that, you can use this one in about five minutes.",
   "@fundingOtherWallet": {
     "description": "Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one. What the check for the first one's escrow finds is shown below."
   },
@@ -3402,7 +3411,7 @@
   },
   "escrowNeedsWallet": "Only the wallet that funded this reward, {address}, can end it or take money back. To do that, open this action in Verily on an Android phone with that wallet.",
   "@escrowNeedsWallet": {
-    "description": "Creator's reward card in a browser or on an iPhone, where Verily can't open a wallet. The address is shortened.",
+    "description": "Creator's reward card in a browser or on an iPhone, where Verily can't ask a wallet for this yet. The address is shortened.",
     "placeholders": {
       "address": {
         "type": "String",
@@ -4980,7 +4989,7 @@
   },
   "meWalletFailureInBrowser": "That wallet didn't work here. Try another wallet or account.",
   "@meWalletFailureInBrowser": {
-    "description": "Wallet linking failed in a browser: the chosen wallet is gone, or its account can't sign."
+    "description": "The chosen wallet in a browser couldn't be asked to link or to fund a reward: it's gone, or no account of it can do that."
   },
   "meWalletFailureCancelled": "Linking was cancelled in your wallet.",
   "@meWalletFailureCancelled": {

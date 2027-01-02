@@ -1,6 +1,6 @@
 //! The way to the Verily app on a phone, for what no other build can do:
-//! capture proof live, confirm what an agent prepared, and open the wallet that
-//! funds a reward.
+//! capture proof live and confirm what an agent prepared. A browser without a
+//! wallet also leads there to fund a reward.
 
 #[cfg(not(test))]
 use leptoskit::auth::client::go_to;
@@ -66,7 +66,8 @@ pub(crate) fn captures() -> bool {
 	device() == Device::Phone
 }
 
-/// Whether Verily can open a wallet here. Only the Android app can.
+/// Whether Verily can open a wallet app here. Only the Android app can. A browser
+/// has its own: see `wallet_choice`.
 pub(crate) fn opens_wallet() -> bool {
 	#[cfg(test)]
 	{
@@ -78,7 +79,7 @@ pub(crate) fn opens_wallet() -> bool {
 	}
 }
 
-/// A kind of phone. Only one of them opens a wallet.
+/// A kind of phone. Verily's app opens a wallet app on only one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phone {
 	Android,
@@ -223,9 +224,9 @@ fn live_proof(route: &Route, origin: Option<&str>) -> Element {
 	}
 }
 
-/// The way from a browser to the draft `action_id` on an Android phone: a button
-/// in that phone's own browser, and a code on a computer. An iPhone's app can't
-/// open a wallet either, so its browser leads nowhere.
+/// The way from a browser without a wallet to the draft `action_id` on an Android
+/// phone: a button in that phone's own browser, and a code on a computer. An
+/// iPhone's app can't open a wallet either, so its browser leads nowhere.
 pub(crate) fn way_to_wallet(action_id: &str) -> Option<Element> {
 	if device() != Device::Browser {
 		return None;

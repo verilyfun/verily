@@ -32,13 +32,14 @@ use crate::ops::ListMyPayouts;
 use crate::ops::WalletStatus;
 use crate::state::query_scope;
 use crate::state::remember;
-use crate::theme;
 use crate::theme::Role;
 use crate::wallet::BrowserWallet;
 use crate::wallet::LinkFault;
+use crate::wallet::Purpose;
 use crate::wallet::begin_link;
-use crate::wallet::browser_wallets;
 use crate::wallet::mobile_link_supported;
+use crate::wallet_choice;
+use crate::wallet_choice::WalletChoice;
 
 /// Where rewards go: linked or not, in plain words, with the way to link a
 /// wallet where Verily can reach one.
@@ -46,10 +47,7 @@ use crate::wallet::mobile_link_supported;
 pub(crate) fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
 	let l10n = use_l10n();
 	let linking = Linking::new();
-	let wallets = match device() {
-		Device::Browser => browser_wallets(),
-		Device::Phone | Device::Desktop => Vec::new(),
-	};
+	let wallets = wallet_choice::wallets(Purpose::Link);
 	let can_link = mobile_link_supported() || !wallets.is_empty();
 	let linked = wallet.data().is_some_and(|link| link.linked) || linking.linked_here.get();
 	let title = if linked {
@@ -62,8 +60,7 @@ pub(crate) fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
 		(false, true) => Some(l10n.me_wallet_unlinked_body()),
 		(false, false) => Some(no_wallet(&l10n)),
 	};
-	let several = wallets.len() > 1;
-	let choices = (several && linking.choosing.get()).then(|| linking.choices(&wallets));
+	let choices = linking.choices(&wallets);
 	let button = can_link.then(|| linking.button(linked, &wallets));
 	let fault = linking.fault.get().map(|fault| wallet_fault(&l10n, fault));
 	chrome::RoleCard(
@@ -97,20 +94,23 @@ struct Linking {
 	fault: RwSignal<Option<LinkFault>>,
 	/// The server may not have said so yet.
 	linked_here: RwSignal<bool>,
-	/// Whether the wallets to choose from are open.
-	choosing: RwSignal<bool>,
+	choice: WalletChoice,
 	follow: Follow,
 }
 
 impl Linking {
 	fn new() -> Self {
+		let follow = Follow::of("me.wallet");
 		Self {
 			client: use_query_client(),
 			busy: remember("me.wallet.linking", || false),
 			fault: remember("me.wallet.fault", || None),
 			linked_here: remember("me.wallet.linked_here", || false),
-			choosing: remember("me.wallet.choosing", || false),
-			follow: Follow::of("me.wallet"),
+			choice: WalletChoice {
+				open: remember("me.wallet.choosing", || false),
+				follow,
+			},
+			follow,
 		}
 	}
 
@@ -118,71 +118,28 @@ impl Linking {
 	/// closes the choice between them instead.
 	fn button(&self, linked: bool, wallets: &[BrowserWallet]) -> Element {
 		let l10n = use_l10n();
-		let several = wallets.len() > 1;
 		let button = if self.busy.get() {
 			chrome::Waiting(l10n.me_wallet_linking(), !linked)
 		} else {
-			let only = wallets.first().cloned();
 			let linking = self.clone();
-			let press = move || {
-				if several {
-					linking.choose();
-				} else {
-					linking.start(only.clone());
-				}
-			};
+			let press = self
+				.choice
+				.press(wallets, move |chosen| linking.start(chosen));
 			if linked {
 				chrome::Quiet(l10n.me_wallet_change(), press, false, 407)
 			} else {
 				chrome::Primary(l10n.me_wallet_link(), press, false, 407)
 			}
 		};
-		let button = self.follow.at(At::Button, button);
-		if several {
-			button.aria_expanded(self.choosing.get())
-		} else {
-			button
-		}
+		self.choice.opener(wallets, button)
 	}
 
-	/// A button for each of the `wallets`, with the wallet's own name.
-	fn choices(&self, wallets: &[BrowserWallet]) -> Element {
-		let l10n = use_l10n();
-		let busy = self.busy.get();
-		let buttons = wallets.iter().enumerate().map(|(index, wallet)| {
-			let name = wallet.name.as_deref().unwrap_or(l10n.me_wallet_unnamed());
-			let button = if busy {
-				chrome::Waiting(name, false)
-			} else {
-				let (linking, wallet) = (self.clone(), wallet.clone());
-				let press = move || linking.start(Some(wallet.clone()));
-				chrome::Quiet::builder().label(name).on_press(press).build()
-			};
-			let button = button.key(&wallet.id);
-			// The choice starts here, so this is where it takes the focus.
-			if index == 0 {
-				self.follow.at(At::Form, button)
-			} else {
-				button
-			}
-		});
-		View()
-			.class(theme::STACK)
-			.child(chrome::Label(l10n.me_wallet_choose()))
-			.child(
-				View()
-					.class(theme::ROW)
-					.role(AriaRole::Group)
-					.aria_label(l10n.me_wallet_choose())
-					.children(buttons),
-			)
-	}
-
-	/// Opens the choice at its first wallet, or closes it again.
-	fn choose(&self) {
-		let opens = !self.choosing.get_untracked();
-		self.choosing.set(opens);
-		self.follow.to(if opens { At::Form } else { At::Button });
+	/// The wallets to choose from, while that is open. They stay until one is
+	/// linked.
+	fn choices(&self, wallets: &[BrowserWallet]) -> Option<Element> {
+		let linking = self.clone();
+		let pick = move |chosen| linking.start(Some(chosen));
+		self.choice.buttons(wallets, self.busy.get(), pick)
 	}
 
 	fn start(&self, chosen: Option<BrowserWallet>) {
@@ -209,7 +166,7 @@ impl Linking {
 			self.fault.set(result.err());
 			if linked {
 				self.linked_here.set(true);
-				self.choosing.set(false);
+				self.choice.open.set(false);
 			}
 		});
 		// After a failure the pressed button still has the focus.
@@ -237,10 +194,7 @@ fn no_wallet(l10n: &L10n) -> &'static str {
 fn wallet_fault(l10n: &L10n, fault: LinkFault) -> &'static str {
 	match fault {
 		LinkFault::Unsupported => l10n.me_wallet_unsupported(),
-		LinkFault::Unavailable if device() == Device::Browser => {
-			l10n.me_wallet_failure_in_browser()
-		}
-		LinkFault::Unavailable => l10n.me_wallet_failure_unavailable(),
+		LinkFault::Unavailable => wallet_choice::not_asked(l10n),
 		LinkFault::Cancelled => l10n.me_wallet_failure_cancelled(),
 		LinkFault::TimedOut => l10n.me_wallet_failure_timed_out(),
 		LinkFault::Invalid => l10n.me_wallet_failure_invalid_response(),

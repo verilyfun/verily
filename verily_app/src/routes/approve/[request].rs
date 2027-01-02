@@ -835,7 +835,7 @@ fn closed(
 			.with(chrome::Label(item.title.clone()))
 			.with(chrome::Title(title))
 			.with(chrome::Body(body))
-			.with(elsewhere.then(|| chrome::Body(l10n.funding_needs_android())))
+			.with(elsewhere.then(|| chrome::Body(l10n.funding_needs_wallet())))
 			.with(next),
 	)
 	.aria_live(Live::Polite)
@@ -1602,7 +1602,7 @@ mod tests {
 			(
 				Confirmed,
 				Some(NeedsFunding),
-				"open the draft in Verily on an Android phone",
+				"open the draft in a browser that has a Solana wallet",
 				Some("Open the draft"),
 				"/actions/act/edit",
 			),
@@ -1682,7 +1682,7 @@ mod tests {
 		});
 		assert!(
 			!ui.tree()
-				.contains("open the draft in Verily on an Android phone")
+				.contains("open the draft in a browser that has a Solana wallet")
 		);
 		ui.tap(&button("Fund the reward")).unwrap();
 		assert_eq!(nav.current(), crate::initial_route("/actions/act/edit"));

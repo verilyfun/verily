@@ -73,9 +73,10 @@ save a draft. People can start it from `schedule.opens_at`, or right away withou
 phone, read exactly what you prepared, and confirm or decline.
 7. Call `get_my_request` when they say they're done. Don't poll faster than every 30 seconds.
 8. If the outcome is `needs_funding`, the action is saved but not live. The person funds the \
-reward from their own wallet. You can't do that step, and for now it only works in Verily on an \
-Android phone with a Solana wallet app. Funding doesn't publish it. Once it is funded they \
-publish it there, or you call `propose_publish` and they confirm that on their phone too.";
+reward from their own wallet. You can't do that step. It works in a browser that has a Solana \
+wallet, and in Verily on an Android phone with a Solana wallet app. Funding doesn't publish it. \
+Once it is funded they publish it there, or you call `propose_publish` and they confirm that on \
+their phone too.";
 
 const PROOF: &str = "\
 Pick the smallest set of proofs that would convince a stranger, at most five, each a different \
@@ -119,9 +120,11 @@ person wants the action to go on without pay. A completion that earns nothing co
 example when someone has already won the most they can, so the action can stop before every \
 payout is used.
 
-Tell the person two things before you propose a reward. Funding it needs Verily on an Android \
-phone with a Solana wallet app, and so does ending it early or taking back what is left. And \
-unspent money doesn't come back by itself: they take it back in Verily once the refund delay is over.";
+Tell the person two things before you propose a reward. Funding it needs a Solana wallet, in \
+their browser or as an app on an Android phone that has Verily. Ending it early and taking back \
+what is left need that same wallet in Verily on an Android phone, also when they funded it in a \
+browser. And unspent money doesn't come back by itself: they take it back in Verily once the \
+refund delay is over.";
 
 const CHANGES: &str = "\
 - Read a draft with `get_my_action` first, change what they asked for, and send the whole draft \
@@ -143,10 +146,12 @@ Read it again.
 `withdraw_my_request`.";
 
 const LIMITS: &str = "\
-Tell the person to do these in Verily: fund a reward, end it early or take back what is left, which \
-work on Android only for now, link a wallet to be paid, which also works in a browser that has a \
-Solana wallet, make venue codes, decide appeals, and take part in an action. Proof only counts when it is captured live on a phone, and Verily's reviewers decide \
-proof that needs a second look.";
+Tell the person to do these in Verily: fund a reward, end it early or take back what is left, link a \
+wallet to be paid, make venue codes, decide appeals, and take part in an action. Funding a reward and \
+linking a wallet work in a browser that has a Solana wallet, and on an Android phone with a Solana \
+wallet app. Ending a reward and taking back what is left work only on Android for now, with the \
+wallet that funded it. Proof only counts when it is captured live on a phone, and Verily's reviewers \
+decide proof that needs a second look.";
 
 pub(super) fn guide() -> Guide {
 	Guide::new("verily")

@@ -747,10 +747,18 @@ pub(super) mod tests {
 		/// Somebody else signs in while the page is open, for example in another
 		/// tab, and nothing of what the creator had stays.
 		pub fn switch_account(&mut self) {
+			self.switch_to("00000000-0000-4000-8000-000000000001");
+		}
+
+		/// The creator signs in again on the same page, which is another session.
+		pub fn switch_back(&mut self) {
+			self.switch_to("00000000-0000-4000-8000-000000000002");
+		}
+
+		fn switch_to(&mut self, session: &str) {
 			let kept = self.owner.with(|| remember("editor.kept", || ()));
 			self.owner.with(|| {
-				let other = signed_in("00000000-0000-4000-8000-000000000001");
-				self.shared.synchronize_session(Some(other));
+				self.shared.synchronize_session(Some(signed_in(session)));
 			});
 			self.ui.pump();
 			assert!(
@@ -3241,7 +3249,7 @@ pub(super) mod tests {
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
 		fund(&mut screen)(Err(StepFault::Unsent(LinkFault::Unsupported)));
 		screen.ui.pump();
-		assert_eq!(screen.shows(l10n.funding_needs_android()), 1);
+		assert_eq!(screen.shows(l10n.funding_needs_wallet()), 1);
 		screen.ui.enter_text(&title, "Film the river").unwrap();
 		server_says(&mut screen, DraftFunding::Editable);
 		let typed = screen.ui.find(&title).unwrap().props.value.clone();

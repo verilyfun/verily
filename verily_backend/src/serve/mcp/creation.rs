@@ -231,9 +231,9 @@ impl Tools {
 				"propose_publish",
 				"Propose publishing a draft",
 				"Prepare to put a saved draft live, for the person to confirm on their phone. \
-				 They have to fund a rewarded draft first, which for now needs Verily on an \
-				 Android phone. Only they can publish one whose reward has ended, in Verily. If \
-				 it has closed too, propose a new action instead.",
+				 They have to fund a rewarded draft first, in a browser that has a Solana wallet \
+				 or in Verily on an Android phone. Only they can publish one whose reward has \
+				 ended, in Verily. If it has closed too, propose a new action instead.",
 				Effect::Propose,
 				Self::propose_publish,
 			),
@@ -568,8 +568,8 @@ impl Tools {
 		let after = match after_confirming {
 			AgentRequestOutcome::NeedsFunding => {
 				" Confirming saves it as a draft. To put it live, they fund the reward from \
-				 their own wallet, which for now needs Verily on an Android phone, and then \
-				 publish it. Funding alone doesn't publish it."
+				 their own wallet, in a browser that has one or in Verily on an Android phone, \
+				 and then publish it. Funding alone doesn't publish it."
 			}
 			_ => "",
 		};

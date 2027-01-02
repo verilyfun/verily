@@ -6,9 +6,11 @@
 //! That takes no signature. It starts when the wallet has sent, and whenever
 //! someone opens a draft that still waits for its escrow, on any device.
 //!
-//! Only the Android app can open a wallet. Every other build says so as soon as
-//! a reward is asked for, leads to the phone, and looks whether it's funded.
+//! The Android app opens a wallet app, and a browser asks a wallet that's in it.
+//! Without either, the page says so as soon as a reward is asked for, leads to the
+//! phone, and looks whether it's funded.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use leptoskit::native::Live;
@@ -30,12 +32,15 @@ use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::call;
 
+use super::budget;
 use super::notice::Notice;
 use super::schedule::Schedule;
 use super::status;
 use crate::chrome;
 use crate::escrow;
+use crate::follow::Follow;
 use crate::handoff;
+use crate::handoff::Device;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::DraftFunding;
@@ -48,8 +53,12 @@ use crate::state::query_scope;
 use crate::state::use_visit_query;
 use crate::theme;
 use crate::wallet;
+use crate::wallet::BrowserWallet;
 use crate::wallet::LinkFault;
+use crate::wallet::Purpose;
 use crate::wallet::StepFault;
+use crate::wallet_choice;
+use crate::wallet_choice::WalletChoice;
 
 /// The waits between two checks, in seconds: three minutes in all, which is
 /// long enough for what a wallet sent to become final. If nothing came by then,
@@ -131,6 +140,7 @@ pub(super) struct Funding {
 	/// that card leaves.
 	card: escrow::CardState,
 	status: FocusRequest,
+	choice: WalletChoice,
 	l10n: L10n,
 }
 
@@ -149,6 +159,10 @@ impl Funding {
 			editor,
 			card: escrow::CardState::new(key),
 			status: FocusRequest::new(),
+			choice: WalletChoice {
+				open: remember_keyed(key, || false),
+				follow: Follow::of(&format!("{key}.fund")),
+			},
 			l10n: use_l10n(),
 		}
 	}
@@ -246,11 +260,13 @@ impl Funding {
 	}
 
 	/// Asks the wallet to fund the reward as `revision` of the draft has it, and
-	/// then checks until it's there.
-	fn start(&self, action_id: &str, revision: i64) {
+	/// then checks until it's there. In a browser that's the `chosen` one.
+	fn start(&self, action_id: &str, revision: i64, chosen: Option<BrowserWallet>) {
 		if self.schedule.pending.get_untracked() || self.progress.get_untracked().holds() {
 			return;
 		}
+		self.choice.close();
+		self.lead_to_status();
 		self.schedule.pending.set(true);
 		self.tries.set(self.tries.get_untracked() + 1);
 		self.notice.set(None);
@@ -260,9 +276,13 @@ impl Funding {
 		}
 		let funding = self.clone();
 		let id = action_id.to_owned();
-		wallet::begin_fund_escrow(action_id.to_owned(), revision, move |result| {
-			// Signing out drops the form, and a write to it hands the value back.
-			if funding.schedule.pending.try_set(false).is_some() {
+		// What they typed goes when its creator signs out.
+		let pending = self.schedule.pending;
+		let same_session = move || pending.try_get_untracked().is_some();
+		let action = action_id.to_owned();
+		wallet::begin_fund_escrow(chosen, action, revision, same_session, move |result| {
+			let _ = funding.schedule.pending.try_set(false);
+			if funding.lets_go() {
 				return;
 			}
 			if matches!(&result, Err(StepFault::Refused(error)) if error.message() == "revisionConflict")
@@ -298,13 +318,32 @@ impl Funding {
 		});
 	}
 
+	/// Moves the focus to what becomes of a press. A browser takes it from a button
+	/// that leaves or is disabled, and puts it at the top of the page.
+	fn lead_to_status(&self) {
+		if handoff::device() == Device::Browser {
+			self.status.request();
+		}
+	}
+
 	/// Looks for the escrow again, without a signature.
 	fn check(&self, action_id: &str) {
 		self.follow(action_id.to_owned(), String::new());
 	}
 
-	/// Checks until the server is certain, the waits run out, or the page goes.
-	/// `signature` is only for the server's records.
+	/// Whether the creator has signed out, so that nothing more may be asked or
+	/// said. What they typed is gone then, but the page can still be there for
+	/// whoever signs in next. If that's the creator again, it looks afresh.
+	fn lets_go(&self) -> bool {
+		let gone = self.schedule.pending.try_get_untracked().is_none();
+		if gone {
+			let _ = self.progress.try_set(Progress::Unknown);
+		}
+		gone
+	}
+
+	/// Checks until the server is certain, the waits run out, the page goes, or its
+	/// creator signs out. `signature` is only for the server's records.
 	fn follow(&self, action_id: String, signature: String) {
 		// The page may be gone by now. Its next visit checks for itself.
 		if !matches!(
@@ -320,6 +359,9 @@ impl Funding {
 		Executor::spawn_local(async move {
 			let mut waits = WAITS.into_iter();
 			let last = loop {
+				if funding.lets_go() || funding.progress.try_get_untracked().is_none() {
+					return;
+				}
 				let seen = check_once(&action_id, &signature).await;
 				let landed = match seen {
 					Seen::Landed => true,
@@ -343,9 +385,6 @@ impl Funding {
 				};
 				if try_sleep(Duration::from_secs(wait)).await.is_err() {
 					break Seen::Unread;
-				}
-				if funding.progress.try_get_untracked().is_none() {
-					return;
 				}
 			};
 			funding.settle(last);
@@ -422,8 +461,7 @@ impl Funding {
 	}
 
 	fn settle(&self, seen: Seen) {
-		// Its creator has signed out.
-		if self.schedule.pending.try_get_untracked().is_none() {
+		if self.lets_go() {
 			return;
 		}
 		let l10n = &self.l10n;
@@ -452,13 +490,14 @@ impl Funding {
 	}
 
 	/// The reward's status, and the buttons for what comes next. `draft` is the
-	/// stored one and the version on the page, and `ready` says whether it can
-	/// be funded as it is. `on_late` hears a press that comes when it no longer
-	/// can. A build that can't open a wallet has the way to the phone instead.
+	/// stored one and the version on the page, `amount` is one payout as typed, and
+	/// `ready` says whether it can be funded as it is. `on_late` hears a press that
+	/// comes when it no longer can. Where there's no wallet, the way to the phone is
+	/// there instead.
 	pub fn show(
 		&self,
 		draft: Option<(String, i64)>,
-		rewarded: bool,
+		amount: &str,
 		ready: impl Fn() -> bool + Send + Sync + 'static,
 		on_late: impl Fn() + Send + Sync + 'static,
 	) -> Element {
@@ -487,7 +526,8 @@ impl Funding {
 			.as_ref()
 			.filter(|_| progress == Progress::Mismatch)
 			.and_then(|(action_id, _)| escrow::mismatch_card(self.card, action_id, 226));
-		let unfunded = rewarded && !self.schedule.funding.get().was_funded() && !self.is_off();
+		let unfunded =
+			is_written(amount) && !self.schedule.funding.get().was_funded() && !self.is_off();
 		let draft = draft.filter(|_| unfunded);
 		let look_again = draft
 			.clone()
@@ -497,33 +537,56 @@ impl Funding {
 				chrome::Quiet::builder()
 					.label(l10n.funding_check_again())
 					.disabled(self.schedule.pending.get())
-					.on_press(move || funding.check(&action_id))
+					.on_press(move || {
+						funding.lead_to_status();
+						funding.check(&action_id);
+					})
 					.seed(224)
 					.build()
+					.key("check")
 			});
 		// Without rewards, a try that may still work out is the last one.
 		let fundable = unfunded && !self.refuses_all();
 		let draft = draft.filter(|_| fundable);
-		let fund = if handoff::opens_wallet() {
-			let funding = self.clone();
-			draft.map(|(action_id, revision)| {
-				chrome::Quiet::builder()
+		let wallets = wallet_choice::wallets(Purpose::Pay);
+		let fund = if handoff::opens_wallet() || !wallets.is_empty() {
+			let choice = self.choice;
+			let buttons = draft.map(|(action_id, revision)| {
+				let can_start = !progress.holds() && ready();
+				if !can_start {
+					choice.close();
+				}
+				let pressed = Arc::new(move |press: &dyn Fn()| {
+					// A press can come before the frame that disables its button, and
+					// time alone draws none.
+					if ready() { press() } else { on_late() }
+				});
+				let funding = self.clone();
+				let start = move |chosen| funding.start(&action_id, revision, chosen);
+				let press = choice.press(&wallets, start.clone());
+				let fund = chrome::Quiet::builder()
 					.label(l10n.hub_fund())
-					.disabled(progress.holds() || !ready())
-					.on_press(move || {
-						// A press can come before the frame that disables this, and
-						// time alone draws none.
-						if ready() {
-							funding.start(&action_id, revision);
-						} else {
-							on_late();
-						}
+					.disabled(!can_start)
+					.on_press({
+						let pressed = pressed.clone();
+						move || pressed(&press)
 					})
 					.seed(222)
-					.build()
-			})
+					.build();
+				let pick = move |chosen: BrowserWallet| pressed(&|| start(Some(chosen.clone())));
+				let choices = can_start.then(|| choice.buttons(&wallets, false, pick));
+				let fund = choice.opener(&wallets, fund).key("fund");
+				// Nobody presses this before they've read what their wallet will ask, and
+				// the fields can be far above it.
+				let asks = can_start
+					.then(|| budget::locked(amount, self.schedule.payouts()))
+					.flatten()
+					.map(|total| chrome::Body(l10n.funding_asks(&total)));
+				asks.into_iter().chain([fund]).chain(choices.flatten())
+			});
+			buttons.into_iter().flatten().collect()
 		} else {
-			(fundable && !progress.holds()).then(|| {
+			let way = (fundable && !progress.holds()).then(|| {
 				// The phone opens what is stored, so unsaved changes come first.
 				let way = draft.filter(|_| ready()).and_then(|(action_id, _)| {
 					self.watch(&action_id);
@@ -531,9 +594,10 @@ impl Funding {
 				});
 				View()
 					.class(theme::STACK)
-					.child(chrome::Body(l10n.funding_needs_android()))
+					.child(chrome::Body(l10n.funding_needs_wallet()))
 					.children(way)
-			})
+			});
+			Vec::from_iter(way)
 		};
 		View()
 			.class(theme::STACK)
@@ -547,6 +611,8 @@ impl Funding {
 			.children(card)
 			.children(look_again)
 			.children(fund)
+			// What's above it comes and goes, and the focus is in here.
+			.key("funding")
 	}
 }
 
@@ -558,8 +624,8 @@ pub(super) fn is_written(amount: &str) -> bool {
 /// Why nothing was sent, and what to do about it.
 fn fault_words(fault: &StepFault, l10n: &L10n) -> &'static str {
 	match fault {
-		StepFault::Unsent(LinkFault::Unsupported) => l10n.funding_needs_android(),
-		StepFault::Unsent(LinkFault::Unavailable) => l10n.me_wallet_failure_unavailable(),
+		StepFault::Unsent(LinkFault::Unsupported) => l10n.funding_needs_wallet(),
+		StepFault::Unsent(LinkFault::Unavailable) => wallet_choice::not_asked(l10n),
 		StepFault::Unsent(LinkFault::Cancelled) => l10n.funding_wallet_cancelled(),
 		StepFault::Unsent(LinkFault::TimedOut) => l10n.funding_wallet_timed_out(),
 		StepFault::Unsent(LinkFault::Invalid) => l10n.funding_wallet_invalid(),
@@ -637,17 +703,19 @@ pub(super) mod tests {
 		CHANGED, NEWER, PUBLISH, SAVE, Screen, action, asked_again, assert_held, fund, payable,
 		rewarded, sent as last_sent, server_answers, server_says, times_sent,
 	};
-	use crate::handoff::{Device, Phone, on, on_phone};
+	use crate::follow::tests::Led;
+	use crate::handoff::{Phone, on, on_phone};
 	use crate::model::DraftInput;
 	use crate::model::DraftSaved;
 	use crate::model::DraftStatus;
 	use crate::model::{ProofKind, ProofRule};
 	use crate::model::{RewardAmount, RewardEscrowMismatch, RewardEscrowStage, RewardEscrowView};
 	use crate::ops::{GetRewardEscrow, ListMyApps, PublishAction, SaveAction};
-	use crate::partner_test::{button, serve_from, unreachable, went_to};
+	use crate::partner_test::{ButtonState, button, serve_from, unreachable, went_to};
 	use crate::phone_links;
 	use crate::test_runtime::{advance, set_clock};
 	use crate::wallet::FUNDING;
+	use crate::wallet::browser::test_page::{self, TestWallet, arrive, leave, was_asked};
 	use crate::{CopyAction, EditAction, Navigation, Route, Shared};
 
 	/// A server that answers each check with the next code, or with the pool as
@@ -860,6 +928,31 @@ pub(super) mod tests {
 		assert!(asked().is_empty(), "nobody is left to ask for");
 	}
 
+	/// The page can stay open while it checks, and its creator can come back to it.
+	#[test]
+	fn a_check_ends_with_its_creator_and_starts_afresh_when_they_are_back() {
+		let l10n = L10n::new(&[]);
+		for takes in [Duration::ZERO, Duration::from_secs(1)] {
+			server(&["escrowNotFound"]);
+			SERVER.with_borrow_mut(|server| server.as_mut().unwrap().takes = takes);
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			fund(&mut screen)(sent());
+			screen.settle();
+			assert_eq!(asked(), [0]);
+			screen.switch_account();
+			wait(&mut screen, 3_600);
+			assert_eq!(asked(), [0], "nobody is left to ask for");
+
+			server(&["funded"]);
+			screen.switch_back();
+			screen.answer(rewarded(DraftFunding::AwaitingFunding));
+			screen.settle();
+			assert_eq!(asked(), [0]);
+			assert_eq!(screen.shows(l10n.hub_reward_funded()), 1);
+			assert!(FUNDING.take().is_none(), "no second signature");
+		}
+	}
+
 	#[test]
 	fn a_draft_is_not_published_before_its_escrow_is_seen() {
 		let l10n = L10n::new(&[]);
@@ -1047,7 +1140,7 @@ pub(super) mod tests {
 								let funding = Funding::new("river", schedule, editor);
 								funding.resume("river");
 								*last.lock().unwrap() = Some(funding.clone());
-								funding.show(Some(("river".into(), 1)), true, || true, || {})
+								funding.show(Some(("river".into(), 1)), "12.5", || true, || {})
 							})
 						})
 					},
@@ -1416,7 +1509,7 @@ pub(super) mod tests {
 				unsent(LinkFault::Unavailable),
 				l10n.me_wallet_failure_unavailable(),
 			),
-			(unsent(LinkFault::Unsupported), l10n.funding_needs_android()),
+			(unsent(LinkFault::Unsupported), l10n.funding_needs_wallet()),
 			(unsent(LinkFault::Invalid), l10n.funding_wallet_invalid()),
 			(unsent(LinkFault::Failed), l10n.funding_wallet_failed()),
 			(refused("revisionConflict"), NOTHING_SENT),
@@ -1822,7 +1915,7 @@ pub(super) mod tests {
 		wait(&mut ui, 0);
 		assert_eq!(shows(&ui, l10n.escrow_checking()), 1);
 		// While something may be on its way, nobody is sent to fund it.
-		assert_eq!(shows(&ui, l10n.funding_needs_android()), 0);
+		assert_eq!(shows(&ui, l10n.funding_needs_wallet()), 0);
 		wait(&mut ui, 2);
 		assert_eq!(shows(&ui, l10n.funding_almost_there()), 1);
 		wait(&mut ui, 3);
@@ -1830,8 +1923,8 @@ pub(super) mod tests {
 		wait(&mut ui, 60);
 		assert_eq!(asked(), [0, 2_000, 5_000]);
 
-		// A browser has no wallet to open, so there's nothing to press.
-		assert_eq!(shows(&ui, l10n.funding_needs_android()), 1);
+		// This browser has no wallet, so there's nothing to press.
+		assert_eq!(shows(&ui, l10n.funding_needs_wallet()), 1);
 		assert!(ui.find(&button(l10n.hub_fund())).is_err());
 		assert!(FUNDING.take().is_none());
 	}
@@ -1840,8 +1933,7 @@ pub(super) mod tests {
 	const OFF_WITH_A_REWARD: &str = "Rewards aren't available on this server yet. To publish this \
 	                                 action without one, clear the amount and save.";
 	const TEST_MONEY: &str = "Rewards here use Solana's test network, so this USDC has no value.";
-	const NEEDS_ANDROID: &str = "To fund this reward, open the draft in Verily on an Android phone \
-	                             that has a Solana wallet app.";
+	const NEEDS_WALLET: &str = "To fund this reward, open the draft in a browser that has a Solana wallet, or in Verily on an Android phone that has a Solana wallet app.";
 	const OPEN_APP: &str = "Open the Verily app";
 	const CODE: &str = "Code that opens this draft on your phone";
 
@@ -1880,7 +1972,7 @@ pub(super) mod tests {
 		learn(&mut screen, RewardSupport::Off);
 		assert_eq!(parts(&screen), [0, 0]);
 		assert_eq!(screen.shows(OFF), 1);
-		for text in [l10n.editor_reward_help(), TEST_MONEY, NEEDS_ANDROID] {
+		for text in [l10n.editor_reward_help(), TEST_MONEY, NEEDS_WALLET] {
 			assert_eq!(screen.shows(text), 0, "{text}");
 		}
 	}
@@ -1997,7 +2089,7 @@ pub(super) mod tests {
 			learn(&mut screen, RewardSupport::Off);
 			assert_eq!(offers(&mut screen), (false, true));
 			assert_eq!(shows(&screen), [0, 0], "{device:?}");
-			assert_eq!(screen.shows(NEEDS_ANDROID), 0, "{device:?}");
+			assert_eq!(screen.shows(NEEDS_WALLET), 0, "{device:?}");
 			let before = asked().len();
 			screen.press(l10n.funding_check_again());
 			screen.settle();
@@ -2021,13 +2113,14 @@ pub(super) mod tests {
 			learn(&mut saved, support);
 			assert_eq!(saved.shows(TEST_MONEY), times);
 			assert_eq!(parts(&saved), [1, 1]);
-			assert_eq!([saved.shows(OFF), saved.shows(NEEDS_ANDROID)], [0, 0]);
+			assert_eq!([saved.shows(OFF), saved.shows(NEEDS_WALLET)], [0, 0]);
 			if times == 1 {
-				// Nobody has to scroll from one to the other.
+				// Nobody has to scroll from one to the other. Only what the wallet will ask
+				// is between them.
 				let says = saved.ui.find(&Finder::text(TEST_MONEY)).unwrap().frame;
 				let fund = saved.ui.find(&button(l10n.hub_fund())).unwrap().frame;
 				let between = fund.y - (says.y + says.height);
-				assert!((0.0..100.0).contains(&between), "{between}");
+				assert!((0.0..160.0).contains(&between), "{between}");
 			}
 
 			// This one may have been funded before the server moved to the test
@@ -2056,7 +2149,7 @@ pub(super) mod tests {
 				use_query_client().get_query_state(&query_scope::<GetRewardSupport>(), &request)
 			});
 			assert_eq!(asked.expect("a request").error.is_some(), failed);
-			for text in [OFF, OFF_WITH_A_REWARD, TEST_MONEY, NEEDS_ANDROID] {
+			for text in [OFF, OFF_WITH_A_REWARD, TEST_MONEY, NEEDS_WALLET] {
 				assert_eq!(screen.shows(text), 0, "{text}");
 			}
 			assert_eq!(parts(&screen), [1, 1]);
@@ -2074,7 +2167,7 @@ pub(super) mod tests {
 			if let Some(support) = support {
 				learn(&mut screen, support);
 			}
-			let before = screen.shows(NEEDS_ANDROID);
+			let before = screen.shows(NEEDS_WALLET);
 			if support != Some(RewardSupport::Off) {
 				screen.ui.enter_text(&amount, "2").unwrap();
 				screen.ui.pump();
@@ -2083,7 +2176,7 @@ pub(super) mod tests {
 				assert_eq!(screen.buttons(&[OPEN_APP]), [0]);
 				assert_eq!(screen.ui.find_all(&Finder::label(CODE)).len(), 0);
 			}
-			[before, screen.shows(NEEDS_ANDROID)]
+			[before, screen.shows(NEEDS_WALLET)]
 		};
 		let known = [
 			None,
@@ -2113,7 +2206,7 @@ pub(super) mod tests {
 		let ways = |screen: &mut Screen, width| {
 			screen.ui.resize(width, 6000.0).unwrap();
 			screen.ui.pump();
-			assert_eq!(screen.shows(NEEDS_ANDROID), 1);
+			assert_eq!(screen.shows(NEEDS_WALLET), 1);
 			assert_eq!(parts(screen), [1, 0]);
 			let code = screen.ui.find_all(&Finder::label(CODE)).len();
 			[screen.buttons(&[OPEN_APP])[0], code]
@@ -2172,7 +2265,7 @@ pub(super) mod tests {
 		let shows = |screen: &Screen| {
 			[
 				screen.shows(l10n.editor_save_before_funding()),
-				screen.shows(NEEDS_ANDROID),
+				screen.shows(NEEDS_WALLET),
 				screen.buttons(&[OPEN_APP])[0],
 			]
 		};
@@ -2235,7 +2328,7 @@ pub(super) mod tests {
 			}
 			let shows = |text| ui.find_all(&Finder::text(text)).len();
 			assert_eq!(shows(l10n.hub_reward_funded()), 1, "{answers:?}");
-			assert_eq!([shows(NEEDS_ANDROID), shows(OPEN_APP)], [0, 0]);
+			assert_eq!([shows(NEEDS_WALLET), shows(OPEN_APP)], [0, 0]);
 			// Drawing the page asked once more. Then there's nothing left to look for.
 			advance(Duration::from_secs(1));
 			let before = asked.load(Ordering::SeqCst);
@@ -2418,5 +2511,589 @@ pub(super) mod tests {
 			let on = fund.iter().any(|fund| fund.props.enabled != Some(false));
 			assert_eq!(on, same, "{typed:?}");
 		}
+	}
+
+	const FUND: &str = "Fund reward";
+	const LINKING: &str = "Waiting for your wallet…";
+
+	/// The states of the buttons with these `names`.
+	fn states(ui: &WidgetTester, names: &[&str]) -> Vec<ButtonState> {
+		let found = names.iter().flat_map(|name| ui.find_all(&button(name)));
+		found.map(|button| ButtonState::of(&button)).collect()
+	}
+
+	/// The draft in a browser that draws it again after every write, and how often
+	/// it was read.
+	fn draft_in_a_browser() -> (WidgetTester, Arc<AtomicUsize>) {
+		let (drafts, reads) = drafts(&[DraftFunding::AwaitingFunding, DraftFunding::Locked]);
+		let draft = rewarded(DraftFunding::Editable);
+		(browser_of(open_draft(), &drafts, draft, |_| {}).0, reads)
+	}
+
+	/// The focus is led all the way, or a browser would put it at the top.
+	#[test]
+	fn a_browser_with_one_wallet_funds_with_one_press() {
+		let _browser = on(Device::Browser);
+		let l10n = L10n::new(&[]);
+		arrive(TestWallet::named("Phantom"));
+		server(&["escrowNotFinal", "funded"]);
+		let (mut ui, reads) = draft_in_a_browser();
+		let shows = |ui: &WidgetTester, text| ui.find_all(&Finder::text(text)).len();
+		assert_eq!(states(&ui, &[FUND, "Phantom"]), [ButtonState::Ready]);
+		assert_eq!(shows(&ui, NEEDS_WALLET), 0);
+		assert!(ui.find_all(&Finder::label(CODE)).is_empty());
+		let mut led = Led::default();
+		ui.tap(&button(FUND)).unwrap();
+		ui.pump();
+		assert_eq!(led.to(&ui), LINKING);
+
+		// It says nothing about the money before the server does.
+		advance(Duration::from_secs(3));
+		ui.pump();
+		let account = test_page::key(9).address();
+		assert_eq!(
+			test_page::asked(),
+			[
+				"connect Phantom".to_owned(),
+				format!("prepare funding river 1 {account}"),
+				format!("send the transaction as {account} on solana:devnet"),
+			]
+		);
+		assert_eq!(asked(), [3_000]);
+		SERVER.with_borrow(|server| {
+			assert_eq!(server.as_ref().unwrap().asked[0].1, test_page::signed_by(9));
+		});
+		assert_eq!(shows(&ui, l10n.funding_almost_there()), 1);
+		assert_eq!(states(&ui, &[FUND]), [ButtonState::Disabled]);
+		advance(Duration::from_secs(2));
+		ui.pump();
+		assert_eq!(shows(&ui, l10n.hub_reward_funded()), 1);
+		assert!(states(&ui, &[FUND]).is_empty());
+		assert!(led.stays(&ui));
+
+		// Nobody is led to a phone, so nothing looks what one did.
+		let before = reads.load(Ordering::SeqCst);
+		advance(Duration::from_secs(3_600));
+		assert_eq!(reads.load(Ordering::SeqCst), before);
+		assert!(FUNDING.take().is_none());
+	}
+
+	#[test]
+	fn with_several_wallets_the_press_opens_a_button_for_each() {
+		let _browser = on(Device::Browser);
+		for name in ["Phantom", "Solflare"] {
+			arrive(TestWallet::named(name));
+		}
+		server(&["funded"]);
+		let (mut ui, _) = draft_in_a_browser();
+		let names = ["Phantom", "Solflare"];
+		let expanded = |ui: &WidgetTester| ui.find(&button(FUND)).unwrap().props.aria().expanded;
+		assert_eq!((states(&ui, &names), expanded(&ui)), (vec![], Some(false)));
+		let mut led = Led::default();
+		ui.tap(&button(FUND)).unwrap();
+		ui.pump();
+		assert_eq!(led.to(&ui), "Phantom");
+		assert_eq!(states(&ui, &names), [ButtonState::Ready; 2]);
+		assert_eq!(expanded(&ui), Some(true));
+		// The same button closes them again.
+		ui.tap(&button(FUND)).unwrap();
+		ui.pump();
+		assert_eq!(
+			(states(&ui, &names), led.to(&ui)),
+			(vec![], FUND.to_owned())
+		);
+		assert!(test_page::asked().is_empty());
+
+		// While the reward can't be funded there's nothing to choose, and the choice
+		// doesn't come back by itself.
+		ui.tap(&button(FUND)).unwrap();
+		ui.pump();
+		assert_eq!(states(&ui, &names), [ButtonState::Ready; 2]);
+		let amount = L10n::new(&[]).editor_reward_amount_label();
+		let amount = Finder::aria_role(leptoskit::native::Role::TextBox, amount);
+		let typed = ui.find(&amount).unwrap().props.value.clone().unwrap();
+		for (typed, fund) in [("3", ButtonState::Disabled), (&*typed, ButtonState::Ready)] {
+			ui.enter_text(&amount, typed).unwrap();
+			ui.pump();
+			assert_eq!(states(&ui, &[FUND]), [fund]);
+			assert_eq!((states(&ui, &names), expanded(&ui)), (vec![], Some(false)));
+		}
+
+		ui.tap(&button(FUND)).unwrap();
+		ui.pump();
+		assert_eq!(led.to(&ui), "Phantom");
+		ui.tap(&button("Solflare")).unwrap();
+		ui.pump();
+		assert_eq!(led.to(&ui), LINKING);
+		assert_eq!(states(&ui, &names), []);
+		advance(Duration::from_secs(10));
+		ui.pump();
+		assert_eq!(test_page::asked()[0], "connect Solflare");
+		let funded = Finder::text(L10n::new(&[]).hub_reward_funded());
+		assert!(ui.find(&funded).is_ok());
+		assert!(led.stays(&ui));
+	}
+
+	/// Only what is certain is said at once. The chain says the rest.
+	#[test]
+	fn a_wallet_in_the_browser_that_sent_nothing_says_why_and_the_rest_is_read() {
+		use test_page::account;
+
+		let _browser = on(Device::Browser);
+		let l10n = L10n::new(&[]);
+		let wallet = || TestWallet::named("Phantom");
+		let sharing = |accounts: Vec<_>| TestWallet {
+			accounts: [accounts.clone(), accounts],
+			..wallet()
+		};
+		let connects = |fault| TestWallet {
+			connects: Err(fault),
+			..wallet()
+		};
+		let sends = |sends| TestWallet { sends, ..wallet() };
+		let mut for_text = account(9);
+		for_text.features.pop();
+		for (wallet, says) in [
+			(
+				connects(LinkFault::Cancelled),
+				Some(l10n.funding_wallet_cancelled()),
+			),
+			(
+				connects(LinkFault::Failed),
+				Some(l10n.funding_wallet_failed()),
+			),
+			(sharing(vec![]), Some(l10n.funding_wallet_invalid())),
+			(
+				sharing(vec![for_text]),
+				Some("That wallet didn't work here. Try another wallet or account."),
+			),
+			(
+				TestWallet {
+					takes: Duration::from_secs(600),
+					..wallet()
+				},
+				Some(l10n.funding_wallet_timed_out()),
+			),
+			(
+				TestWallet {
+					accounts: [vec![account(9)], vec![account(4)]],
+					..wallet()
+				},
+				Some(l10n.funding_wallet_failed()),
+			),
+			(
+				sends(Err((Some(4001.0), ""))),
+				Some(l10n.funding_wallet_cancelled()),
+			),
+			(sends(Err((None, "Internal error"))), None),
+			(sends(Ok(|_, _| None)), None),
+			(sends(Ok(|_, _| Some(vec![7; 64]))), None),
+			(
+				TestWallet {
+					sends_in: Duration::from_secs(600),
+					..wallet()
+				},
+				None,
+			),
+		] {
+			server(&["escrowNotFound"]);
+			arrive(wallet);
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			screen.press(FUND);
+			assert_eq!(screen.shows(LINKING), 1);
+			wait(&mut screen, 125);
+			assert_eq!(
+				screen.shows(says.unwrap_or(l10n.escrow_checking())),
+				1,
+				"{says:?}"
+			);
+			assert_eq!(screen.shows(l10n.hub_reward_funded()), 0);
+			SERVER.with_borrow(|server| {
+				let asked = &server.as_ref().unwrap().asked;
+				assert_eq!(asked.is_empty(), says.is_some(), "{says:?}");
+				// It can't name what no wallet told it.
+				assert!(asked.iter().all(|(_, signature)| signature.is_empty()));
+			});
+			// A second signature waits until the chain was read for long enough.
+			assert_eq!(offers(&mut screen), (says.is_some(), false), "{says:?}");
+			leave("Phantom");
+			// Whatever this page still looks for is over before the next one.
+			wait(&mut screen, 3_600);
+		}
+	}
+
+	#[test]
+	fn two_presses_before_the_page_redraws_ask_one_wallet_once() {
+		let _browser = on(Device::Browser);
+		let connects = || {
+			let asked = test_page::asked().into_iter();
+			asked.filter(|it| it.starts_with("connect ")).count()
+		};
+		arrive(TestWallet::named("Phantom"));
+		server(&["funded"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		screen.press_twice(FUND);
+		wait(&mut screen, 0);
+		// The second one doesn't end the wait for the first one's answer.
+		assert_eq!(screen.shows(LINKING), 1);
+		assert_eq!(states(&screen.ui, &[FUND]), [ButtonState::Disabled]);
+		wait(&mut screen, 10);
+		assert_eq!(connects(), 1);
+
+		arrive(TestWallet::named("Solflare"));
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		screen.press(FUND);
+		screen.press_at_once(&["Solflare", "Phantom"]);
+		wait(&mut screen, 10);
+		assert_eq!(connects(), 1);
+
+		// While the page looks for an escrow, one could still be on its way.
+		leave("Solflare");
+		server(&["escrowNotFound"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::AwaitingFunding));
+		wait(&mut screen, 200);
+		assert_eq!(offers(&mut screen), (true, true));
+		screen.press_at_once(&[L10n::new(&[]).funding_check_again(), FUND]);
+		wait(&mut screen, 10);
+		assert_eq!(connects(), 0);
+	}
+
+	/// Time alone draws nothing, so the buttons are still there.
+	#[test]
+	fn a_press_that_comes_too_late_leads_to_the_date() {
+		let _browser = on(Device::Browser);
+		let l10n = L10n::new(&[]);
+		for names in [&["Phantom"][..], &["Phantom", "Solflare"][..]] {
+			for name in names {
+				arrive(TestWallet::named(name));
+			}
+			for opened in [false, true] {
+				let mut screen = Screen::editing(payable());
+				screen.settle();
+				let mut pressed = FUND;
+				if opened && names.len() > 1 {
+					screen.press(FUND);
+					pressed = "Solflare";
+				}
+				let mut led = Led::default();
+				if pressed != FUND {
+					assert_eq!(led.to(&screen.ui), "Phantom");
+				}
+				set_clock(1_900_000_000_000);
+				screen.ui.tap(&button(pressed)).unwrap();
+				screen.ui.pump();
+				led.to(&screen.ui);
+				assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 1);
+				assert_eq!(states(&screen.ui, &["Phantom", "Solflare"]), []);
+				assert_eq!(states(&screen.ui, &[FUND]), [ButtonState::Disabled]);
+				wait(&mut screen, 10);
+				assert!(test_page::asked().is_empty());
+			}
+		}
+	}
+
+	#[test]
+	fn a_wallet_that_comes_later_takes_the_place_of_the_way_to_the_phone() {
+		let _browser = on(Device::Browser);
+		serve_from("https://app.example.com");
+		server(&["funded"]);
+		let ways = |ui: &WidgetTester| {
+			[
+				ui.find_all(&Finder::text(NEEDS_WALLET)).len(),
+				ui.find_all(&Finder::label(CODE)).len(),
+				ui.find_all(&button(FUND)).len(),
+			]
+		};
+		// This one can only link.
+		let mut links = TestWallet::named("Only links");
+		links.says.as_mut().unwrap().sends = None;
+		arrive(links);
+		let (mut ui, _) = draft_in_a_browser();
+		assert_eq!(ways(&ui), [1, 1, 0]);
+		arrive(TestWallet::named("Phantom"));
+		ui.pump();
+		assert_eq!(ways(&ui), [0, 0, 1]);
+		leave("Phantom");
+		ui.pump();
+		assert_eq!(ways(&ui), [1, 1, 0]);
+		arrive(TestWallet::named("Phantom"));
+		ui.pump();
+		ui.tap(&button(FUND)).unwrap();
+		advance(Duration::from_secs(3));
+		assert!(was_asked("send the transaction"));
+	}
+
+	/// The wallet's window can stay open for minutes, and somebody else can sign in
+	/// on this page meanwhile.
+	#[test]
+	fn a_wallet_and_the_server_are_asked_nothing_more_after_signing_out() {
+		let _browser = on(Device::Browser);
+		for (after, last) in [
+			(Duration::from_secs(10), "connect "),
+			(Duration::from_millis(20_500), "prepare "),
+			(Duration::from_secs(30), "send "),
+		] {
+			for stays in [false, true] {
+				arrive(TestWallet {
+					takes: Duration::from_secs(20),
+					sends_in: Duration::from_secs(20),
+					..TestWallet::named("Phantom")
+				});
+				server(&["funded"]);
+				let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+				screen.press(FUND);
+				advance(after);
+				screen.ui.pump();
+				assert_eq!(screen.shows(LINKING), 1);
+				if stays {
+					screen.switch_account();
+				} else {
+					screen.sign_out();
+				}
+				wait(&mut screen, 3_600);
+				let questions = test_page::asked();
+				let asked_last = questions.last().unwrap();
+				assert!(asked_last.starts_with(last), "{last}: {questions:?}");
+				assert!(asked().is_empty(), "nobody is left to ask for");
+				assert_eq!(screen.shows(LINKING), 0);
+				leave("Phantom");
+			}
+		}
+	}
+
+	/// A button that comes above it must not take its place under somebody's
+	/// keyboard.
+	#[test]
+	fn the_button_that_funds_stays_the_same_whatever_comes_above_it() {
+		let _browser = on(Device::Browser);
+		let l10n = L10n::new(&[]);
+		arrive(TestWallet {
+			sends: Err((Some(4001.0), "")),
+			..TestWallet::named("Phantom")
+		});
+		server(&["escrowNotFound"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		let element = |screen: &Screen| {
+			let frame = screen.ui.find(&button(FUND)).unwrap().frame;
+			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+			screen.ui.surface().hit_test(x, y).unwrap()
+		};
+		let before = element(&screen);
+		screen.press(FUND);
+		server_says(&mut screen, DraftFunding::AwaitingFunding);
+		wait(&mut screen, 3);
+		assert_eq!(offers(&mut screen), (true, false));
+		// By now the page says above it that funding has started.
+		assert_eq!(screen.shows(l10n.editor_reward_waiting()), 1);
+		assert_eq!(element(&screen), before);
+		wait(&mut screen, LAPSED_AFTER.as_secs());
+		assert_eq!(offers(&mut screen), (true, true));
+		assert_eq!(element(&screen), before);
+
+		// That check takes its button away, and the focus goes on to its answer.
+		let mut led = Led::default();
+		led.to(&screen.ui);
+		screen.press(l10n.funding_check_again());
+		assert_eq!(led.to(&screen.ui), l10n.escrow_checking());
+	}
+
+	const ASKS: &str =
+		"Your wallet will ask you to lock 12.5 USDC in escrow on Solana's test network.";
+
+	/// Somebody reads it right before their wallet opens.
+	#[test]
+	fn what_a_wallet_will_ask_is_right_above_every_button_that_funds() {
+		let names = ["Phantom", "Solflare"];
+		let known = [
+			None,
+			Some(RewardSupport::TestMoney),
+			Some(RewardSupport::RealMoney),
+		];
+		let says = |screen: &Screen, pressed: &str| {
+			let button = screen.ui.find(&button(pressed)).unwrap();
+			assert_eq!(ButtonState::of(&button), ButtonState::Ready, "{pressed}");
+			let asks = screen.ui.find_all(&Finder::text(ASKS));
+			assert_eq!(asks.len(), 1, "{pressed}");
+			let gap = button.frame.y - (asks[0].frame.y + asks[0].frame.height);
+			assert!((0.0..160.0).contains(&gap), "{pressed}: {gap}");
+		};
+		for support in known {
+			for funding in [DraftFunding::Editable, DraftFunding::AwaitingFunding] {
+				let open = || {
+					server(&["escrowNotFound"]);
+					let mut screen = Screen::editing(rewarded(funding));
+					if let Some(support) = support {
+						learn(&mut screen, support);
+					}
+					// A draft that waits for its escrow is looked at first.
+					wait(&mut screen, 200);
+					screen
+				};
+				says(&open(), FUND);
+
+				let _browser = on(Device::Browser);
+				arrive(TestWallet::named(names[0]));
+				says(&open(), FUND);
+				arrive(TestWallet::named(names[1]));
+				let mut screen = open();
+				screen.press(FUND);
+				for pressed in [FUND, names[0], names[1]] {
+					says(&screen, pressed);
+				}
+				assert!(test_page::asked().is_empty());
+				for name in names {
+					leave(name);
+				}
+				// Nobody is asked here, so it only says where to go.
+				let screen = open();
+				assert_eq!([screen.shows(ASKS), screen.shows(NEEDS_WALLET)], [0, 1]);
+			}
+		}
+	}
+
+	/// What is stored is what gets funded, so another amount has to be saved first.
+	#[test]
+	fn what_a_wallet_will_ask_is_said_only_while_it_can_be_asked() {
+		let _browser = on(Device::Browser);
+		arrive(TestWallet::named("Phantom"));
+		server(&["escrowNotFound"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		let says = |screen: &Screen| {
+			let says = screen.ui.tree().contains("Your wallet will ask");
+			(says, states(&screen.ui, &[FUND]))
+		};
+		assert_eq!(says(&screen), (true, vec![ButtonState::Ready]));
+		let amount = field("Per completion (USDC)");
+		screen.ui.enter_text(&amount, "9").unwrap();
+		screen.ui.pump();
+		assert_eq!(says(&screen), (false, vec![ButtonState::Disabled]));
+		screen.ui.enter_text(&amount, "1.25").unwrap();
+		screen.ui.pump();
+		assert_eq!(says(&screen), (true, vec![ButtonState::Ready]));
+		screen.press(FUND);
+		assert_eq!(says(&screen), (false, vec![ButtonState::Disabled]));
+	}
+
+	#[test]
+	fn only_a_press_asks_a_wallet_and_each_press_asks_it_anew() {
+		let _browser = on(Device::Browser);
+		let l10n = L10n::new(&[]);
+		// Nothing is asked by opening the page, by a wallet that comes late or goes,
+		// by looking for the escrow, or by time.
+		for funding in [DraftFunding::Editable, DraftFunding::AwaitingFunding] {
+			server(&["escrowNotFound"]);
+			let mut screen = Screen::editing(rewarded(funding));
+			arrive(TestWallet::named("Phantom"));
+			wait(&mut screen, 400);
+			if funding == DraftFunding::AwaitingFunding {
+				screen.press(l10n.funding_check_again());
+				wait(&mut screen, 400);
+			}
+			// The choice is open when all but one of them leave.
+			arrive(TestWallet::named("Solflare"));
+			screen.ui.pump();
+			screen.press(FUND);
+			assert_eq!(states(&screen.ui, &["Phantom", "Solflare"]).len(), 2);
+			leave("Solflare");
+			wait(&mut screen, 400);
+			assert!(test_page::asked().is_empty(), "{funding:?}");
+			leave("Phantom");
+		}
+
+		arrive(TestWallet {
+			sends: Err((Some(4001.0), "")),
+			..TestWallet::named("Phantom")
+		});
+		server(&["escrowNotFound"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		for _ in 0..2 {
+			screen.press(FUND);
+			wait(&mut screen, 3_600);
+			let questions = test_page::asked();
+			assert_eq!(questions.len(), 3, "{questions:?}");
+			assert_eq!(questions[0], "connect Phantom");
+		}
+	}
+
+	/// The same choice can't come back by itself after the wallet has answered.
+	#[test]
+	fn the_choice_is_closed_again_after_a_wallet_declined() {
+		let _browser = on(Device::Browser);
+		for name in ["Phantom", "Solflare"] {
+			arrive(TestWallet {
+				sends: Err((Some(4001.0), "")),
+				..TestWallet::named(name)
+			});
+		}
+		server(&["escrowNotFound"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		screen.press(FUND);
+		screen.press("Solflare");
+		wait(&mut screen, 5);
+		assert_eq!(screen.shows(L10n::new(&[]).funding_wallet_cancelled()), 1);
+		assert!(offers(&mut screen).0);
+		assert_eq!(states(&screen.ui, &["Phantom", "Solflare"]), []);
+	}
+
+	/// A wallet that comes or goes must not move another one under a finger.
+	#[test]
+	fn a_wallet_keeps_its_button_when_another_one_leaves() {
+		let _browser = on(Device::Browser);
+		for name in ["Phantom", "Solflare", "Backpack"] {
+			arrive(TestWallet::named(name));
+		}
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		screen.press(FUND);
+		let element = |screen: &Screen| {
+			let frame = screen.ui.find(&button("Solflare")).unwrap().frame;
+			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+			screen.ui.surface().hit_test(x, y).unwrap()
+		};
+		let before = element(&screen);
+		leave("Phantom");
+		screen.ui.pump();
+		assert_eq!(element(&screen), before);
+	}
+
+	/// A reload forgets what the page knew, and a visit to another page doesn't.
+	/// Every thread has a page of its own, with nothing from before.
+	#[test]
+	fn a_page_that_was_closed_after_the_wallet_sent_checks_without_a_signature() {
+		let first = std::thread::spawn(|| {
+			let _browser = on(Device::Browser);
+			arrive(TestWallet::named("Phantom"));
+			server(&["escrowNotFound"]);
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			screen.press(FUND);
+			wait(&mut screen, 3);
+			assert!(was_asked("send the transaction"));
+			assert_eq!(
+				screen.shows(L10n::new(&[]).escrow_checking()),
+				1,
+				"nobody knows yet"
+			);
+		});
+		first.join().unwrap();
+		// The server has had the draft wait since it prepared the transaction.
+		let next = std::thread::spawn(|| {
+			let _browser = on(Device::Browser);
+			arrive(TestWallet::named("Phantom"));
+			server(&["escrowNotFinal", "funded"]);
+			let (drafts, _) = drafts(&[DraftFunding::AwaitingFunding, DraftFunding::Locked]);
+			let waiting = rewarded(DraftFunding::AwaitingFunding);
+			let (mut ui, _) = browser_of(open_draft(), &drafts, waiting, |_| {});
+			assert_eq!(states(&ui, &[FUND]), [ButtonState::Disabled]);
+			advance(Duration::from_secs(10));
+			ui.pump();
+			let funded = Finder::text(L10n::new(&[]).hub_reward_funded());
+			assert!(ui.find(&funded).is_ok());
+			SERVER.with_borrow(|server| {
+				let asked = &server.as_ref().unwrap().asked;
+				assert_eq!(asked.len(), 2);
+				assert!(asked.iter().all(|(_, signature)| signature.is_empty()));
+			});
+			assert!(test_page::asked().is_empty());
+		});
+		next.join().unwrap();
 	}
 }
