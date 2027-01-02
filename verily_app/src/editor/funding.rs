@@ -265,7 +265,7 @@ impl Funding {
 		if self.schedule.pending.get_untracked() || self.progress.get_untracked().holds() {
 			return;
 		}
-		self.choice.open.set(false);
+		self.choice.close();
 		self.lead_to_status();
 		self.schedule.pending.set(true);
 		self.tries.set(self.tries.get_untracked() + 1);
@@ -281,8 +281,8 @@ impl Funding {
 		let same_session = move || pending.try_get_untracked().is_some();
 		let action = action_id.to_owned();
 		wallet::begin_fund_escrow(chosen, action, revision, same_session, move |result| {
-			// Signing out drops the form, and a write to it hands the value back.
-			if funding.schedule.pending.try_set(false).is_some() {
+			let _ = funding.schedule.pending.try_set(false);
+			if funding.lets_go() {
 				return;
 			}
 			if matches!(&result, Err(StepFault::Refused(error)) if error.message() == "revisionConflict")
@@ -331,8 +331,19 @@ impl Funding {
 		self.follow(action_id.to_owned(), String::new());
 	}
 
-	/// Checks until the server is certain, the waits run out, or the page goes.
-	/// `signature` is only for the server's records.
+	/// Whether the creator has signed out, so that nothing more may be asked or
+	/// said. What they typed is gone then, but the page can still be there for
+	/// whoever signs in next. If that's the creator again, it looks afresh.
+	fn lets_go(&self) -> bool {
+		let gone = self.schedule.pending.try_get_untracked().is_none();
+		if gone {
+			let _ = self.progress.try_set(Progress::Unknown);
+		}
+		gone
+	}
+
+	/// Checks until the server is certain, the waits run out, the page goes, or its
+	/// creator signs out. `signature` is only for the server's records.
 	fn follow(&self, action_id: String, signature: String) {
 		// The page may be gone by now. Its next visit checks for itself.
 		if !matches!(
@@ -348,6 +359,9 @@ impl Funding {
 		Executor::spawn_local(async move {
 			let mut waits = WAITS.into_iter();
 			let last = loop {
+				if funding.lets_go() || funding.progress.try_get_untracked().is_none() {
+					return;
+				}
 				let seen = check_once(&action_id, &signature).await;
 				let landed = match seen {
 					Seen::Landed => true,
@@ -371,9 +385,6 @@ impl Funding {
 				};
 				if try_sleep(Duration::from_secs(wait)).await.is_err() {
 					break Seen::Unread;
-				}
-				if funding.progress.try_get_untracked().is_none() {
-					return;
 				}
 			};
 			funding.settle(last);
@@ -450,8 +461,7 @@ impl Funding {
 	}
 
 	fn settle(&self, seen: Seen) {
-		// Its creator has signed out.
-		if self.schedule.pending.try_get_untracked().is_none() {
+		if self.lets_go() {
 			return;
 		}
 		let l10n = &self.l10n;
@@ -481,8 +491,9 @@ impl Funding {
 
 	/// The reward's status, and the buttons for what comes next. `draft` is the
 	/// stored one and the version on the page, `amount` is one payout as typed, and
-	/// `ready` says whether it can be funded as it is. `on_late` hears a press that comes when it no longer
-	/// can. Where there's no wallet, the way to the phone is there instead.
+	/// `ready` says whether it can be funded as it is. `on_late` hears a press that
+	/// comes when it no longer can. Where there's no wallet, the way to the phone is
+	/// there instead.
 	pub fn show(
 		&self,
 		draft: Option<(String, i64)>,
@@ -542,6 +553,9 @@ impl Funding {
 			let choice = self.choice;
 			let buttons = draft.map(|(action_id, revision)| {
 				let can_start = !progress.holds() && ready();
+				if !can_start {
+					choice.close();
+				}
 				let pressed = Arc::new(move |press: &dyn Fn()| {
 					// A press can come before the frame that disables its button, and
 					// time alone draws none.
@@ -912,6 +926,31 @@ pub(super) mod tests {
 		screen.switch_account();
 		wait(&mut screen, 3_600);
 		assert!(asked().is_empty(), "nobody is left to ask for");
+	}
+
+	/// The page can stay open while it checks, and its creator can come back to it.
+	#[test]
+	fn a_check_ends_with_its_creator_and_starts_afresh_when_they_are_back() {
+		let l10n = L10n::new(&[]);
+		for takes in [Duration::ZERO, Duration::from_secs(1)] {
+			server(&["escrowNotFound"]);
+			SERVER.with_borrow_mut(|server| server.as_mut().unwrap().takes = takes);
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			fund(&mut screen)(sent());
+			screen.settle();
+			assert_eq!(asked(), [0]);
+			screen.switch_account();
+			wait(&mut screen, 3_600);
+			assert_eq!(asked(), [0], "nobody is left to ask for");
+
+			server(&["funded"]);
+			screen.switch_back();
+			screen.answer(rewarded(DraftFunding::AwaitingFunding));
+			screen.settle();
+			assert_eq!(asked(), [0]);
+			assert_eq!(screen.shows(l10n.hub_reward_funded()), 1);
+			assert!(FUNDING.take().is_none(), "no second signature");
+		}
 	}
 
 	#[test]
@@ -2564,6 +2603,21 @@ pub(super) mod tests {
 			(vec![], FUND.to_owned())
 		);
 		assert!(test_page::asked().is_empty());
+
+		// While the reward can't be funded there's nothing to choose, and the choice
+		// doesn't come back by itself.
+		ui.tap(&button(FUND)).unwrap();
+		ui.pump();
+		assert_eq!(states(&ui, &names), [ButtonState::Ready; 2]);
+		let amount = L10n::new(&[]).editor_reward_amount_label();
+		let amount = Finder::aria_role(leptoskit::native::Role::TextBox, amount);
+		let typed = ui.find(&amount).unwrap().props.value.clone().unwrap();
+		for (typed, fund) in [("3", ButtonState::Disabled), (&*typed, ButtonState::Ready)] {
+			ui.enter_text(&amount, typed).unwrap();
+			ui.pump();
+			assert_eq!(states(&ui, &[FUND]), [fund]);
+			assert_eq!((states(&ui, &names), expanded(&ui)), (vec![], Some(false)));
+		}
 
 		ui.tap(&button(FUND)).unwrap();
 		ui.pump();

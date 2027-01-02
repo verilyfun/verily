@@ -1537,7 +1537,7 @@
   "@fundingDraftChanged": {
     "description": "Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing."
   },
-  "fundingOtherWallet": "You started funding this reward with another wallet, so nothing was sent from this one.",
+  "fundingOtherWallet": "You started funding this reward with another wallet, so nothing was sent from this one. If nothing came of that, you can use this one in about five minutes.",
   "@fundingOtherWallet": {
     "description": "Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one. What the check for the first one's escrow finds is shown below."
   },

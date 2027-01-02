@@ -332,10 +332,11 @@ Do these in order. Each step needs the one before it.
 
    <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-02/fund-reward.png" alt="The end of the Reward section in a browser that has a wallet, once the draft is saved: below the days until you can take back unused funds and the two notes, it says Your wallet will ask you to lock 50 USDC in escrow on Solana's test network, right above the button Fund reward." width="390">
 
-   If your browser has no wallet, the **Reward** section shows a code instead.
-   Scan it with an Android phone that has Verily and a wallet app. If the phone's
-   browser opens, select **Open the Verily app** there. Once it's funded, the page
-   on your computer says so too.
+   If your browser has no wallet, a computer shows a code instead. Scan it with an
+   Android phone that has Verily and a wallet app. If the phone's browser opens,
+   select **Open the Verily app** there. Once it's funded, the page on your computer
+   says so too. An Android phone's own browser shows that button right away. On an
+   iPhone, open the draft in the browser inside a wallet app.
 4. **Select Publish.** Funding doesn't do this for you. If you changed anything,
    this saves it first. Then Verily asks, because everyone will be able to see
    the action and its details can't change after that. Check the title, and check

@@ -747,10 +747,18 @@ pub(super) mod tests {
 		/// Somebody else signs in while the page is open, for example in another
 		/// tab, and nothing of what the creator had stays.
 		pub fn switch_account(&mut self) {
+			self.switch_to("00000000-0000-4000-8000-000000000001");
+		}
+
+		/// The creator signs in again on the same page, which is another session.
+		pub fn switch_back(&mut self) {
+			self.switch_to("00000000-0000-4000-8000-000000000002");
+		}
+
+		fn switch_to(&mut self, session: &str) {
 			let kept = self.owner.with(|| remember("editor.kept", || ()));
 			self.owner.with(|| {
-				let other = signed_in("00000000-0000-4000-8000-000000000001");
-				self.shared.synchronize_session(Some(other));
+				self.shared.synchronize_session(Some(signed_in(session)));
 			});
 			self.ui.pump();
 			assert!(

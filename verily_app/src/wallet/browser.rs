@@ -371,26 +371,26 @@ async fn in_time<T>(answer: impl Future<Output = Result<T, LinkFault>>) -> Resul
 /// somebody declined: most wallets give [`DECLINED`], and others only say so in
 /// words.
 fn fault(code: Option<f64>, said: &str) -> LinkFault {
-	judged(
-		code,
-		said,
-		&["reject", "declin", "denied", "deny", "cancel"],
-	)
+	let said = said.to_lowercase();
+	let words = ["reject", "declin", "denied", "deny", "cancel"];
+	judged(code, words.iter().any(|word| said.contains(word)))
 }
 
 /// The same for a wallet that had a transaction to send. A network can reject
-/// that too, and by then it was sent. So only words that name the person count.
+/// that too, and somebody can cancel the wait for it. By then it was sent, so
+/// words only count if all they say is that the person said no.
 fn send_fault(code: Option<f64>, said: &str) -> LinkFault {
-	judged(
-		code,
-		said,
-		&["user reject", "user declin", "user denied", "user cancel"],
-	)
+	let said = said.trim().trim_end_matches('.').to_lowercase();
+	let declined = ["rejected", "declined", "denied"].iter().any(|verb| {
+		said.strip_prefix("user ")
+			.and_then(|rest| rest.strip_prefix(verb))
+			.is_some_and(|what| matches!(what, "" | " the request" | " the transaction"))
+	});
+	judged(code, declined)
 }
 
-fn judged(code: Option<f64>, said: &str, declining: &[&str]) -> LinkFault {
-	let said = said.to_lowercase();
-	if code == Some(DECLINED) || declining.iter().any(|words| said.contains(words)) {
+fn judged(code: Option<f64>, declined: bool) -> LinkFault {
+	if code == Some(DECLINED) || declined {
 		LinkFault::Cancelled
 	} else {
 		LinkFault::Failed
@@ -1137,13 +1137,24 @@ mod tests {
 	}
 
 	#[test]
-	fn only_words_that_name_the_person_say_no_to_a_transaction() {
+	fn only_words_that_say_nothing_else_say_no_to_a_transaction() {
 		for (code, said, fault) in [
 			(Some(4001.0), "", LinkFault::Cancelled),
 			(None, "User rejected the request.", LinkFault::Cancelled),
-			(Some(-32603.0), "The user canceled", LinkFault::Cancelled),
-			(None, "user declined", LinkFault::Cancelled),
-			(None, "User denied transaction", LinkFault::Cancelled),
+			(Some(-32603.0), "user declined", LinkFault::Cancelled),
+			(None, "User denied the transaction", LinkFault::Cancelled),
+			// It was sent before the person had enough of waiting.
+			(
+				None,
+				"User cancelled waiting for confirmation",
+				LinkFault::Failed,
+			),
+			(
+				None,
+				"User rejected the request to wait for confirmation",
+				LinkFault::Failed,
+			),
+			(None, "The user canceled", LinkFault::Failed),
 			(None, "Transaction rejected", LinkFault::Failed),
 			(
 				None,

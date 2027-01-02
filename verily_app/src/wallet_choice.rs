@@ -48,6 +48,14 @@ pub(crate) struct WalletChoice {
 }
 
 impl WalletChoice {
+	/// Takes the wallets away, because none can be asked now. Only a press brings
+	/// them back.
+	pub(crate) fn close(self) {
+		if self.open.get_untracked() {
+			self.open.set(false);
+		}
+	}
+
 	/// The `button` that needs a wallet. It says whether the choice is open, if
 	/// there is one.
 	pub(crate) fn opener(self, wallets: &[BrowserWallet], button: Element) -> Element {
