@@ -8,27 +8,20 @@ use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
-use leptoskit::prelude::Get;
 use leptoskit::prelude::Pressable;
-use leptoskit::prelude::RwSignal;
-use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
-use leptoskit::query::QueryHandle;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
-use verily_ink::sketches;
 
 use crate::attempt;
 use crate::chrome;
 use crate::emails;
-use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AttemptRow;
 use crate::model::EmailSetting;
 use crate::model::PayoutRow;
-use crate::model::WalletLink;
 use crate::ops::CanReview;
 use crate::ops::GetResultEmails;
 use crate::ops::ListMyAttempts;
@@ -39,14 +32,10 @@ use crate::routes::Action;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::appeals::waiting_card;
-use crate::state::remember;
 use crate::state::use_rpc_query;
 use crate::state::use_visit_query;
 use crate::theme;
-use crate::theme::Role;
-use crate::wallet::LinkFault;
-use crate::wallet::begin_link;
-use crate::wallet::mobile_link_supported;
+use crate::wallet_card::WalletCard;
 
 /// Attempts, payouts, the wallet card, and the links out.
 #[component]
@@ -195,110 +184,6 @@ fn emails(save: MutationScope<SetResultEmails, EmailSetting, FnError>) -> Option
 		l10n.me_emails_on(),
 		l10n.me_emails_off(),
 	)
-}
-
-/// Where rewards go: linked or not, in plain words, with the way to link one
-/// on a phone that can talk to a wallet.
-#[component]
-fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
-	let l10n = use_l10n();
-	let linking = remember("me.wallet.linking", || false);
-	let fault = remember("me.wallet.fault", || None::<LinkFault>);
-	let linked_here = remember("me.wallet.linked_here", || false);
-	let linked = wallet.data().is_some_and(|link| link.linked) || linked_here.get();
-	let busy = linking.get();
-	let can_link = mobile_link_supported();
-	let fault_line = fault.get().map(|fault| wallet_fault(&l10n, fault));
-	let title = if linked {
-		l10n.me_wallet_linked()
-	} else {
-		l10n.me_wallet_unlinked_title()
-	};
-	let label = if busy {
-		l10n.me_wallet_linking()
-	} else if linked {
-		l10n.me_wallet_change()
-	} else {
-		l10n.me_wallet_link()
-	};
-	let button = if can_link && linked {
-		Some(
-			chrome::Quiet::builder()
-				.label(label)
-				.disabled(busy)
-				.on_press(move || press_wallet_link(linking, fault, linked_here, wallet))
-				.seed(407)
-				.build(),
-		)
-	} else if can_link {
-		Some(
-			chrome::Primary::builder()
-				.label(label)
-				.disabled(busy)
-				.on_press(move || press_wallet_link(linking, fault, linked_here, wallet))
-				.seed(407)
-				.build(),
-		)
-	} else if linked {
-		None
-	} else {
-		Some(chrome::Body(l10n.me_wallet_unsupported()))
-	};
-	chrome::RoleCard(
-		Role::Reward,
-		405,
-		Fragment::new()
-			.with(
-				View()
-					.class("flex flex-row items-center gap-3")
-					.child(sketches::coin(32.0, 407))
-					.child(
-						View()
-							.class("flex flex-col flex-1 gap-1")
-							.child(chrome::Title(l10n.me_wallet_title()))
-							.child(chrome::Label(title)),
-					),
-			)
-			.with((!linked && can_link).then(|| chrome::Body(l10n.me_wallet_unlinked_body())))
-			.with(button)
-			.with(fault_line.map(chrome::Body)),
-	)
-}
-
-fn press_wallet_link(
-	linking: RwSignal<bool>,
-	fault: RwSignal<Option<LinkFault>>,
-	linked_here: RwSignal<bool>,
-	wallet: QueryHandle<WalletLink, FnError>,
-) {
-	if linking.get() {
-		return;
-	}
-	linking.set(true);
-	fault.set(None);
-	begin_link(move |result| {
-		linking.set(false);
-		match result {
-			Ok(()) => {
-				fault.set(None);
-				linked_here.set(true);
-				wallet.invalidate();
-			}
-			Err(error) => fault.set(Some(error)),
-		}
-	});
-}
-
-fn wallet_fault(l10n: &L10n, fault: LinkFault) -> &'static str {
-	match fault {
-		LinkFault::Unsupported => l10n.me_wallet_unsupported(),
-		LinkFault::Unavailable => l10n.me_wallet_failure_unavailable(),
-		LinkFault::Cancelled => l10n.me_wallet_failure_cancelled(),
-		LinkFault::TimedOut => l10n.me_wallet_failure_timed_out(),
-		LinkFault::Invalid => l10n.me_wallet_failure_invalid_response(),
-		LinkFault::WrongAccount => l10n.me_wallet_failure_wrong_account(),
-		LinkFault::Failed => l10n.me_wallet_failure_failed(),
-	}
 }
 
 /// One attempt, whose title opens the action. A verified one gets the stamp, and

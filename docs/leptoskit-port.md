@@ -72,6 +72,10 @@ The Pina escrow program stays in a separate workspace under `programs/`.
 - Test Android Mobile Wallet Adapter on a Seeker with a real wallet. Check
   cancellation, linking, devnet funding, chain confirmation before publication
   and payout retries without double payment.
+- Link a real wallet in a computer's browser and in a wallet app's own browser on
+  an iPhone. Check that the page finds it, and decline once.
+- On Android, leave Verily's request open in the wallet, sign out and sign in as
+  somebody else. Approve it then, and check that they're still asked for a wallet.
 - Open partner `/link` and `/r/:request` links on cold and running phones.
   Verify domain association, consent, denial and return to a registered callback.
 - Confirm an [agent's request](mcp.md) on an iPhone and an Android phone: scan

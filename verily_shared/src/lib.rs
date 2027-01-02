@@ -14,6 +14,7 @@ pub mod id;
 pub mod motion;
 pub mod records;
 pub mod return_address;
+pub mod text;
 pub mod zone;
 
 pub use account::{Account, AccountClosure, AccountClosureStatus};

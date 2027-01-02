@@ -50,7 +50,7 @@ const BUILT_FOR: Device = if PHONE {
 	Device::Browser
 };
 
-fn device() -> Device {
+pub(crate) fn device() -> Device {
 	#[cfg(test)]
 	{
 		tests::DEVICE.get()

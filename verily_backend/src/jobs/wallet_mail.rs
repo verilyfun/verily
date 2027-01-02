@@ -204,8 +204,8 @@ fn email(to: String, ends: Timestamp, origin: &str) -> Mail {
 	let text = format!(
 		"You earned a reward with Verily, and it's waiting for a wallet.\n\n\
 		 Link one before {ends}. After that, the reward can't be paid any more.\n\n\
-		 To link one, open Verily on an Android phone with a Solana wallet app, and go to \
-		 Me.\n\n\
+		 To link one, open {origin}/me in a browser that has a Solana wallet. Or open Verily \
+		 on an Android phone with a Solana wallet app, and go to Me.\n\n\
 		 Verily never asks for your wallet's secret words.\n\n\
 		 You can turn these emails off here: {origin}/me\n"
 	);

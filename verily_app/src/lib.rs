@@ -49,6 +49,7 @@ mod street_map;
 #[cfg(test)]
 mod test_runtime;
 mod wallet;
+mod wallet_card;
 mod written;
 mod zone;
 
@@ -722,6 +723,78 @@ mod session_tests {
 					.find(&Finder::aria_role(Role::TextBox, "Email"))
 					.unwrap();
 			});
+		}
+	}
+
+	/// The server links a wallet to whoever is signed in. So Alice's would get what
+	/// Bob earns, if her wallet answers once he's there.
+	#[test]
+	fn a_link_ends_with_the_session_it_was_asked_in() {
+		use std::time::Duration;
+
+		use crate::partner_test::button;
+		use crate::test_runtime::advance;
+		use crate::wallet::browser::test_page::TestWallet;
+		use crate::wallet::browser::test_page::arrive;
+		use crate::wallet::browser::test_page::asked;
+
+		// Her wallet takes 20 seconds for each answer, and the server takes one.
+		for (after, last) in [
+			(Duration::from_secs(10), "connect"),
+			(Duration::from_millis(20_500), "challenge"),
+			(Duration::from_secs(30), "sign"),
+		] {
+			for next in [
+				None,
+				Some(signed_in("00000000-0000-4000-8000-00000000000b")),
+			] {
+				crate::test_runtime::set_clock(1_800_000_000_000);
+				let _browser = handoff::on(handoff::Device::Browser);
+				let shared = Shared::new();
+				let sessions = shared.clone();
+				let now = move |person: Option<PublicSession>| {
+					let client = sessions.cache.lock().unwrap().query.clone();
+					client.set_query_data(&session(), (), person);
+				};
+				now(Some(signed_in("00000000-0000-4000-8000-00000000000a")));
+				let navigation = Navigation::new(Route::Me);
+				let owner = Owner::new();
+				let draw = move || {
+					owner.cleanup();
+					owner.with(|| screen(&shared, &navigation))
+				};
+				let mut ui = WidgetTester::new(draw, 390.0, 3000.0).unwrap();
+				arrive(TestWallet {
+					takes: Duration::from_secs(20),
+					..TestWallet::named("Phantom")
+				});
+				ui.pump();
+				ui.tap(&button("Link a wallet")).unwrap();
+				advance(after);
+				ui.pump();
+				ui.find(&button("Waiting for your wallet…")).unwrap();
+
+				now(None);
+				ui.pump();
+				ui.find(&Finder::aria_role(Role::TextBox, "Email")).unwrap();
+				let bob = next.is_some();
+				if bob {
+					now(next);
+					ui.pump();
+					ui.find(&button("Link a wallet")).unwrap();
+				}
+				advance(Duration::from_mins(5));
+				ui.pump();
+				let asked = asked();
+				assert!(asked.last().unwrap().starts_with(last), "{last}: {asked:?}");
+				if bob {
+					// Nothing of hers is left in his card.
+					ui.find(&button("Link a wallet")).unwrap();
+					ui.find(&Finder::text("Link a wallet to get paid")).unwrap();
+					assert!(!ui.tree().contains("We couldn't link your wallet"));
+				}
+				crate::wallet::browser::test_page::leave("Phantom");
+			}
 		}
 	}
 

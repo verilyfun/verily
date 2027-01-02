@@ -143,9 +143,9 @@ Read it again.
 `withdraw_my_request`.";
 
 const LIMITS: &str = "\
-Tell the person to do these in Verily: fund a reward, end it early, take back what is left or \
-link a wallet, which work on Android only for now, make venue codes, decide appeals, and take part \
-in an action. Proof only counts when it is captured live on a phone, and Verily's reviewers decide \
+Tell the person to do these in Verily: fund a reward, end it early or take back what is left, which \
+work on Android only for now, link a wallet to be paid, which also works in a browser that has a \
+Solana wallet, make venue codes, decide appeals, and take part in an action. Proof only counts when it is captured live on a phone, and Verily's reviewers decide \
 proof that needs a second look.";
 
 pub(super) fn guide() -> Guide {

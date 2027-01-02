@@ -4088,12 +4088,13 @@ async fn a_later_result_is_emailed_once_and_says_nothing_about_it() {
 			);
 			assert_eq!(
 				mail.text,
-				"There's a result for something you did with Verily, or an App that you asked \
-				 didn't answer.\n\n\
+				"There's a result for something you did with Verily, or a check with an App ended \
+				 without one.\n\n\
 				 See how it stands: https://verily.test/me\n\n\
 				 If it wasn't accepted, you may be able to appeal, for 7 days after the \
 				 decision. If you earned a reward and haven't linked a wallet yet, link one to \
-				 get it. You need Verily on an Android phone for that.\n\n\
+				 get it: on that page in a browser that has a Solana wallet, or in Verily on an \
+				 Android phone.\n\n\
 				 Verily sends this at most once a day. You can turn it off on that page.\n"
 			);
 			assert_eq!(mail.html, None);
@@ -4605,8 +4606,8 @@ async fn a_reward_that_waits_for_a_wallet_brings_two_reminders_that_say_nothing_
 		"You earned a reward with Verily, and it's waiting for a wallet.\n\n\
 		 Link one before 7 February 2027, 23:59 UTC. After that, the reward can't be paid any \
 		 more.\n\n\
-		 To link one, open Verily on an Android phone with a Solana wallet app, and go to \
-		 Me.\n\n\
+		 To link one, open https://verily.test/me in a browser that has a Solana wallet. Or open \
+		 Verily on an Android phone with a Solana wallet app, and go to Me.\n\n\
 		 Verily never asks for your wallet's secret words.\n\n\
 		 You can turn these emails off here: https://verily.test/me\n"
 	);

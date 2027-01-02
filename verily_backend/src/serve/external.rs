@@ -21,12 +21,12 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::AppVerificationMode;
 use verily_shared::EvidenceDecisionStatus;
+use verily_shared::text::unsafe_display_char;
 use verily_verification::binding::sha256_hex;
 
 use super::Backend;
 use super::apps::check_accounts;
 use super::apps::in_use;
-use super::apps::unsafe_display_char;
 use super::attempts::owned_attempt;
 use super::attempts::status_of;
 use super::catalogue::availability;
