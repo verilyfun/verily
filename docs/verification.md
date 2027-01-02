@@ -819,10 +819,9 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
 - **A later result** is emailed to whoever sent the proof
   (`verily_backend/src/jobs/result_mail.rs`).
   - An email is due when an attempt is verified, rejected or finds the action
-    full, 10 minutes or more after it was first sent (`STILL_LOOKING`). Sooner,
-    they still have the page open. If their phone never said that it was done, the
-    time counts from their last proof. Every answer to an appeal makes one due too,
-    also when the attempt then waits for a reviewer.
+    full, 10 minutes or more after the last proof arrived (`STILL_LOOKING`).
+    Sooner, they still have the page open. Every answer to an appeal makes one due
+    too, also when the attempt then waits for a reviewer.
   - It goes out 10 minutes after the result, or 24 hours after the one before.
     The results that come until then are in the same email. One that comes after
     that, while it's sent or tried again, makes a new one due. An email says that

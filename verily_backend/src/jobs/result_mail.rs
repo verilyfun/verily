@@ -26,8 +26,8 @@ use crate::serve::emails;
 use crate::serve::emails::APART;
 use crate::serve::emails::GATHER;
 
-/// Whoever sent proof still has the page open for this long, so a result that
-/// comes sooner sends no email.
+/// Whoever sent proof still has the page open for this long after the last of it
+/// arrived, so a result that comes sooner sends no email.
 pub(crate) const STILL_LOOKING: Duration = Duration::minutes(10);
 /// An email that was due longer ago than this gets no job any more.
 const LATEST: Duration = Duration::hours(24);

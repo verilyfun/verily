@@ -1849,7 +1849,6 @@ async fn settle_in_transaction(
 		AttemptStatus::Verified
 	};
 	status_name(status).clone_into(&mut attempt.status);
-	let sent_at = attempt.submitted_at;
 	attempt.submitted_at.get_or_insert(now);
 	if let Some(appeal) = appeal {
 		appeal.save_outcome(connection, attempt).await?;
@@ -1864,18 +1863,13 @@ async fn settle_in_transaction(
 	if matches!(
 		status,
 		AttemptStatus::Verified | AttemptStatus::Rejected | AttemptStatus::CapacityReached
-	) {
-		// If their phone never got to say that it was done, this is the first time, and
-		// it can be long after the last proof.
-		let sent_at = match sent_at {
-			Some(at) => Some(at),
-			None => proof_received_at(connection, &proofs).await?,
-		};
-		if sent_at.is_some_and(|at| now - at >= STILL_LOOKING) {
-			result_mail::due(connection, attempt.participant_id)
-				.await
-				.map_err(db)?;
-		}
+	) && proof_received_at(connection, &proofs)
+		.await?
+		.is_some_and(|at| now - at >= STILL_LOOKING)
+	{
+		result_mail::due(connection, attempt.participant_id)
+			.await
+			.map_err(db)?;
 	}
 	Ok(status)
 }

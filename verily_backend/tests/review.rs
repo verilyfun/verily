@@ -3997,7 +3997,17 @@ async fn set_result_mail(
 		.unwrap();
 }
 
-/// The proof of `who` for the book market, first sent this long ago, gets the
+/// Moves the time at which the server got the proof of `attempt`.
+async fn proof_arrived(world: &World, attempt: &str, at: Timestamp) {
+	let moved = Statement::new(
+		"UPDATE evidence SET submitted_at = $1 WHERE attempt_id = $2",
+		vec![Value::Timestamp(at), Value::Uuid(attempt.parse().unwrap())],
+	);
+	let sys = world.db.system("move time in a test");
+	assert!(sys.execute(moved).await.unwrap() > 0);
+}
+
+/// The proof of `who` for the book market, which arrived this long ago, gets the
 /// decision of `reviewer`. Another `full` action takes no more by then.
 async fn book_market_result(
 	world: &World,
@@ -4007,13 +4017,12 @@ async fn book_market_result(
 	full: bool,
 ) -> AttemptStatus {
 	let attempt = pending_attempt(world, who, "book market").await;
-	let sys = world.db.system("move time in a test");
-	let mut attempt = Attempt::get(&sys, Id::from_uuid(attempt.parse().unwrap()))
-		.await
-		.unwrap();
-	attempt.submitted_at = Some(leptoskit_db::now() - ago);
-	attempt.save(&sys).await.unwrap();
+	proof_arrived(world, &attempt, leptoskit_db::now() - ago).await;
 	if full {
+		let sys = world.db.system("fill an action in a test");
+		let attempt = Attempt::get(&sys, Id::from_uuid(attempt.parse().unwrap()))
+			.await
+			.unwrap();
 		let mut action = ActionRow::get(&sys, attempt.action_id).await.unwrap();
 		action.max_verified_completions = Some(1);
 		action.verified_completions = 1;
@@ -4250,39 +4259,37 @@ async fn an_email_about_a_result_that_was_refused_stays_due() {
 }
 
 #[tokio::test]
-async fn a_result_counts_from_the_last_proof_if_nobody_said_that_it_was_done() {
-	let wait = chrono::Duration::minutes(10);
-	for (ago, emailed) in [(wait, true), (wait - chrono::Duration::seconds(30), false)] {
-		let world = world().await;
-		world.seed().await;
-		let ada = world.person("ada@example.com").await;
-		let rex = world.person("rex@example.com").await;
-		world.grant_reviewer(&rex).await;
-		let attempt = pending_attempt(&world, &ada, "book market").await;
-		let sys = world.db.system("move time in a test");
-		let mut attempt = Attempt::get(&sys, Id::from_uuid(attempt.parse().unwrap()))
-			.await
-			.unwrap();
-		attempt.submitted_at = None;
-		attempt.save(&sys).await.unwrap();
-		let now = leptoskit_db::now();
-		let stored = Statement::new(
-			"UPDATE evidence SET submitted_at = $1 WHERE attempt_id = $2",
-			vec![Value::Timestamp(now - ago), Value::Uuid(attempt.id.uuid())],
-		);
-		assert!(sys.execute(stored).await.unwrap() > 0);
-		let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
-		let decision = review(&queue[0].id, true, "The word is easy to hear.");
-		world.call(&rex.identity, decision).await.unwrap();
-		assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
-		assert_eq!(
-			result_mail(&world, &ada).await.0.is_some(),
-			emailed,
-			"{ago}"
-		);
-		attempt = Attempt::get(&sys, attempt.id).await.unwrap();
-		assert!(attempt.submitted_at >= Some(now));
-	}
+async fn a_result_counts_from_the_last_proof_when_the_attempt_was_finished_later() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let attempt = pending_attempt(&world, &ada, "book market").await;
+	let now = leptoskit_db::now();
+	proof_arrived(&world, &attempt, now - chrono::Duration::hours(3)).await;
+	let sys = world.db.system("take back the last request in a test");
+	let id = Id::from_uuid(attempt.parse().unwrap());
+	let mut row = Attempt::get(&sys, id).await.unwrap();
+	"collecting_evidence".clone_into(&mut row.status);
+	row.submitted_at = None;
+	row.save(&sys).await.unwrap();
+
+	// That it's done reaches the server only now, and then it waits for a reviewer.
+	let done = CompleteAttempt {
+		attempt_id: attempt,
+	};
+	let outcome = world.call(&ada.identity, done).await.unwrap();
+	assert_eq!(outcome.status, AttemptStatus::PendingReview);
+	row = Attempt::get(&sys, id).await.unwrap();
+	assert!(row.submitted_at >= Some(now));
+	assert_eq!(result_mail(&world, &ada).await, (None, None));
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	let decision = review(&queue[0].id, true, "The word is easy to hear.");
+	world.call(&rex.identity, decision).await.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	assert!(result_mail(&world, &ada).await.0 > Some(now));
 }
 
 #[tokio::test]
