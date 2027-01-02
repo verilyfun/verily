@@ -29,6 +29,13 @@ if [[ ! "$image_user" =~ ^[1-9][0-9]*(:[0-9]+)?$ ]]; then
 	echo "The production image must name its user by number, not '$image_user'." >&2
 	exit 1
 fi
+# Compose sets the storage mode too, which would hide that the image lost its
+# own. The cloud sets none, and the server refuses to start without one.
+image_env="$(docker image inspect --format '{{join .Config.Env "\n"}}' verily-kit:local)"
+if ! grep -qx 'VERILY_EVIDENCE_STORAGE_MODE=b2' <<<"$image_env"; then
+	echo "The production image must store proof in Backblaze B2 by default." >&2
+	exit 1
+fi
 
 free_port() {
 	local port="$1"
