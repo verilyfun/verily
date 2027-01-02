@@ -14,6 +14,7 @@ use leptoskit::prelude::View;
 use leptoskit::query::QueryClient;
 use leptoskit::query::QueryData;
 use leptoskit::query::QueryFilter;
+use leptoskit::query::QueryHandle;
 use leptoskit::query::QueryKey;
 use leptoskit::query::QueryScope;
 use leptoskit::query::RefetchOptions;
@@ -24,6 +25,7 @@ use leptoskit::rpc::FnError;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::ProofKind;
+use crate::state::is_final;
 use crate::state::remember;
 use crate::theme;
 
@@ -147,10 +149,17 @@ pub(crate) struct Recording {
 	pub inspection: RwSignal<Inspection>,
 }
 
+/// The answer with the links, unless the server wouldn't give it to them any more.
+/// An error that can pass takes nothing away.
+pub(crate) fn given<A: QueryData>(query: QueryHandle<A, FnError>) -> Option<A> {
+	let refused = query.error().as_ref().is_some_and(is_final);
+	query.data().filter(|_| !refused)
+}
+
 /// The recording `id` of the newest answer. The one that's there is new enough
 /// while it's young, and while a look at something in it counts, because reading it
 /// again forgets that look. Otherwise it's read now. If that fails, the old one
-/// stays.
+/// stays, unless the server refuses.
 pub(crate) async fn newest<K, A>(
 	client: &QueryClient,
 	scope: &QueryScope<K, A, FnError>,
@@ -186,7 +195,11 @@ where
 			.refetch_queries_with(QueryFilter::key(scope, key), join)
 			.await;
 	}
-	recordings(known()?.data?)
+	let known = known()?;
+	if known.error.as_ref().is_some_and(is_final) {
+		return None;
+	}
+	recordings(known.data?)
 		.into_iter()
 		.find(|recording| recording.id == id)
 }
@@ -232,10 +245,12 @@ pub(crate) fn heard(inspection: RwSignal<Inspection>, event: &str, until: u64) {
 		return;
 	};
 	let now = now_ms();
+	// The player's timer doesn't go by this clock.
+	let late = event == "ended" || now == 0 || now >= until;
 	let after = match event {
 		// It was too late to show anything.
-		_ if (now == 0 || now >= until) && before.player == Player::Loading => Inspection::GONE,
-		_ if now == 0 || now >= until => Inspection::default(),
+		_ if late && before.player == Player::Loading => Inspection::GONE,
+		_ if late => Inspection::default(),
 		"viewed" => Inspection::seen(until).with(Player::Playing),
 		"play" => before.with(Player::AwaitingPlay),
 		"closed" => before.with(Player::Closed),
@@ -374,7 +389,13 @@ fn open_media(recording: Recording, kind: ProofKind, _: &str, mounted: RwSignal<
 		{
 			return;
 		}
-		let result = crate::host::inspect_review_media(&url, kind, until).await;
+		let worked = now_ms() < until;
+		let result = match crate::host::inspect_review_media(&url, kind, until).await {
+			// A viewer that's open when the link ends closes, and calls that a
+			// failure. Its timer doesn't go by this clock.
+			Err(_) if worked && now_ms() + 1_000 >= until => Ok(false),
+			result => result,
+		};
 		drop(url);
 		finish_inspection(inspection, mounted, result, until, now_ms());
 		if inspection
@@ -436,7 +457,7 @@ export function inspectProof(id, source, tag, label, lifetime, notify) {
         if (!host.isConnected || host.id !== id) stop("closed");
     });
     observer.observe(document.body, {childList: true, subtree: true, attributeFilter: ["id"]});
-    const timer = setTimeout(() => stop("failed"), lifetime);
+    const timer = setTimeout(() => stop("ended"), lifetime);
     closePrevious = stop;
     media.style.cssText = "display:block;width:100%;max-height:65vh;object-fit:contain";
     media.setAttribute("aria-label", label);
@@ -507,7 +528,9 @@ pub(crate) mod tests {
 	use leptoskit::reactive::Owner;
 
 	use super::*;
+	use crate::host::viewer::close_before_the_end;
 	use crate::host::viewer::opened;
+	use crate::partner_test::ButtonState;
 	use crate::partner_test::Visit;
 	use crate::test_runtime::advance;
 	use crate::test_runtime::set_clock;
@@ -526,6 +549,8 @@ pub(crate) mod tests {
 		NoLinks,
 		/// Somebody else decided about the first one.
 		OnlySecond,
+		/// They may not see any of it now.
+		Refused,
 		Offline,
 	}
 
@@ -567,6 +592,7 @@ pub(crate) mod tests {
 					}
 				}
 				Server::OnlySecond => drop(links.remove(0)),
+				Server::Refused => return Err(FnError::Server("notFound".into())),
 				Server::Offline => return Err(FnError::Network("offline".into())),
 			}
 			Ok(answer(links))
@@ -746,6 +772,84 @@ pub(crate) mod tests {
 	}
 
 	#[test]
+	fn what_the_server_refuses_by_now_is_taken_away() {
+		for (open, known) in PAGES {
+			// By the press, or by a draw once the links ended.
+			for seconds in [60, 300] {
+				let mut page = open_and_wait(open, seconds);
+				SERVER.set(Server::Refused);
+				if seconds == 60 {
+					press(&mut page, 0);
+				} else {
+					page.ui.pump();
+				}
+				wait(&mut page, 1);
+				assert_eq!(READS.get(), 1, "{seconds} s");
+				assert_eq!(opened(), [""; 0], "{seconds} s");
+				let failed = ["We couldn't load the proof", "We couldn't load the queue"]
+					.map(|title| page.shows(title));
+				assert_eq!(failed.iter().sum::<usize>(), 1, "{}", page.ui.tree());
+				let gone = [REVIEW, LOADING, UNAVAILABLE].map(|words| page.shows(words));
+				assert_eq!(gone, [0; 3], "{seconds} s: {}", page.ui.tree());
+
+				SERVER.set(Server::Links);
+				page.press("Try again", 0);
+				wait(&mut page, 1);
+				assert_eq!(page.state(REVIEW).len(), 2, "{}", page.ui.tree());
+				assert_eq!(looks(&page, known), [false, false], "{seconds} s");
+			}
+		}
+	}
+
+	#[test]
+	fn an_appeal_whose_proof_is_refused_by_now_cannot_be_decided() {
+		const LOOK: &str = "You can decide once you've looked at the proof and said why, in a \
+		                    sentence. They'll read your answer.";
+		let (open, _) = PAGES[0];
+		let mut page = open_and_wait(open, 0);
+		page.write("Your answer", 0, "I looked again.");
+		assert_eq!(page.shows(LOOK), 1, "{}", page.ui.tree());
+		for row in [0, 1] {
+			press(&mut page, row);
+			page.ui.pump();
+		}
+		assert_eq!(page.state("Reject"), [ButtonState::Ready]);
+
+		// Both looks still count, but this draw reads the proof again.
+		advance(Duration::from_secs(295));
+		SERVER.set(Server::Refused);
+		page.ui.pump();
+		wait(&mut page, 1);
+		assert_eq!(page.state("Reject"), [ButtonState::Disabled]);
+		assert_eq!(page.shows(LOOK), 0, "{}", page.ui.tree());
+	}
+
+	#[test]
+	fn a_viewer_that_the_end_of_the_link_closes_did_not_fail() {
+		for (open, known) in PAGES {
+			for (early, unavailable) in [(0, 0), (200, 0), (60_000, 1)] {
+				let mut page = open_and_wait(open, 0);
+				close_before_the_end(Duration::from_millis(early));
+				press(&mut page, 0);
+				advance(
+					LINKS_WORK
+						.checked_sub(Duration::from_millis(early))
+						.unwrap(),
+				);
+				let first = known(&page.client).remove(0).inspection.get_untracked();
+				let after = if unavailable == 0 {
+					Inspection::default()
+				} else {
+					Inspection::GONE
+				};
+				assert_eq!(first, after, "{early} ms early");
+				assert_eq!(opened(), [url("first", 0)], "{early} ms early");
+				assert_eq!(READS.get(), 0, "{early} ms early");
+			}
+		}
+	}
+
+	#[test]
 	fn a_draw_once_the_links_ended_reads_it_again() {
 		for (open, _) in PAGES {
 			let mut page = open_and_wait(open, 60);
@@ -884,6 +988,16 @@ pub(crate) mod tests {
 					heard(inspection, event, 50);
 					assert_eq!(inspection.get_untracked(), after, "{player:?} {event}");
 				}
+			}
+			// The player's own timer ends it too, even if this clock runs behind it.
+			for (player, after) in [
+				(Player::Playing, Inspection::default()),
+				(Player::AwaitingPlay, Inspection::default()),
+				(Player::Loading, Inspection::GONE),
+			] {
+				let inspection = RwSignal::new(seen.with(player));
+				heard(inspection, "ended", 100);
+				assert_eq!(inspection.get_untracked(), after, "{player:?}");
 			}
 		});
 	}

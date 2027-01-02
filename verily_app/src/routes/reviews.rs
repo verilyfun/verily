@@ -49,6 +49,7 @@ use crate::ops::ReviewAttempt;
 use crate::proof_media::Inspection;
 use crate::proof_media::LINKS_FRESH;
 use crate::proof_media::Recording;
+use crate::proof_media::given;
 use crate::proof_media::kind_name;
 use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
@@ -187,7 +188,7 @@ pub fn Page() -> Element {
 							},
 						))
 						.child(Show(
-							move || queue.is_loading_error(),
+							move || queue.is_error() && given(queue).is_none(),
 							move || {
 								View().class("pb-3").child(chrome::Failed(
 									l10n.review_load_failed_title(),
@@ -197,7 +198,7 @@ pub fn Page() -> Element {
 							},
 						))
 						.child(Show(
-							move || queue.data().is_some_and(|queue| queue.rows.is_empty()),
+							move || given(queue).is_some_and(|queue| queue.rows.is_empty()),
 							move || {
 								chrome::Empty(
 									l10n.review_empty_title(),
@@ -208,7 +209,7 @@ pub fn Page() -> Element {
 						))
 						.child(
 							For(
-								move || queue.data().map(ReviewQueue::cards).unwrap_or_default(),
+								move || given(queue).map(ReviewQueue::cards).unwrap_or_default(),
 								|(_, state)| *state,
 								move |(row, state)| {
 									let decide = mutation_scope::<ReviewAttempt>();

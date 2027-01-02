@@ -507,9 +507,9 @@ also emails you about new ones, at most once a day, until you turn that off at
 the bottom of the page with the appeals. Open **Create**, then **Open appeals**:
 
 1. Read what they wrote, and what the proof had to show.
-2. Look at every rejected photo, video, or recording. **Accept** and **Reject**
-   stay off until you have. The links work for five minutes, and **Reload
-   proof** gets new ones.
+2. Select **Review proof** at every rejected photo, video, or recording.
+   **Accept** and **Reject** stay off until you've looked at all of them. A look
+   counts for up to five minutes. After that, select **Review proof** again.
 3. Write **Your answer**. You can't decide without one, and they'll read it.
 4. Select **Accept** to count the proof as verified, or **Reject** to keep the
    decision. If they earn a reward when you accept, the appeal says how much.

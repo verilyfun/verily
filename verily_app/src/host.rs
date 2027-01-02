@@ -343,19 +343,31 @@ pub(crate) async fn inspect_review_media(
 		let _ = (url, kind, deadline_ms);
 		#[cfg(test)]
 		if leptoskit::query::now_ms() < deadline_ms {
-			return Ok(viewer::show(url));
+			return viewer::show(url, deadline_ms).await;
 		}
 		Err(HostFault::PluginMissing)
 	}
 }
 
-/// The viewer in a test. They look at whatever it opens, and close it.
+/// The viewer in a test. They look at whatever it opens, and close it at once,
+/// unless the test says otherwise.
 #[cfg(test)]
 pub(crate) mod viewer {
+	use std::cell::Cell;
 	use std::cell::RefCell;
+	use std::time::Duration;
+
+	use super::HostFault;
 
 	thread_local! {
 		static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+		static STAYS_OPEN: Cell<Option<Duration>> = const { Cell::new(None) };
+	}
+
+	/// Leaves the next one open until its own timer closes it, which is this long
+	/// before the link ends.
+	pub(crate) fn close_before_the_end(early: Duration) {
+		STAYS_OPEN.set(Some(early));
 	}
 
 	/// The links that this thread opened since the last time it asked.
@@ -363,9 +375,14 @@ pub(crate) mod viewer {
 		OPENED.take()
 	}
 
-	pub(super) fn show(url: &str) -> bool {
+	pub(super) async fn show(url: &str, deadline_ms: u64) -> Result<bool, HostFault> {
 		OPENED.with_borrow_mut(|opened| opened.push(url.to_owned()));
-		true
+		let Some(early) = STAYS_OPEN.take() else {
+			return Ok(true);
+		};
+		let left = Duration::from_millis(deadline_ms - leptoskit::query::now_ms());
+		leptoskit::query::sleep(left.saturating_sub(early)).await;
+		Err(HostFault::Rejected)
 	}
 }
 

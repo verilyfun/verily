@@ -25,6 +25,7 @@ use crate::ops::GetAppealProof;
 use crate::proof_media::Inspection;
 use crate::proof_media::LINKS_FRESH;
 use crate::proof_media::Recording;
+use crate::proof_media::given;
 use crate::proof_media::kind_name;
 use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
@@ -135,11 +136,11 @@ impl Appealed {
 
 	/// Whether neither is possible before they look at a recording.
 	pub fn waits_for_a_look(&self) -> bool {
-		self.query.data().is_some() && !self.can_reject()
+		given(self.query).is_some() && !self.can_reject()
 	}
 
 	fn each_recording(&self, enough: impl Fn(&AppealProof, bool) -> bool) -> bool {
-		self.query.data().is_some_and(|answer| {
+		given(self.query).is_some_and(|answer| {
 			answer
 				.proofs
 				.iter()
@@ -177,7 +178,7 @@ impl Appealed {
 				move || chrome::Loading(l10n.review_media_loading()),
 			))
 			.child(Show(
-				move || query.is_loading_error(),
+				move || query.is_error() && given(query).is_none(),
 				move || {
 					chrome::Failed(
 						l10n.appeals_proof_failed_title(),
@@ -187,9 +188,9 @@ impl Appealed {
 				},
 			))
 			.child(Show(
-				move || query.data().is_some(),
+				move || given(query).is_some(),
 				move || {
-					let answer = query.data();
+					let answer = given(query);
 					View()
 						.class(theme::STACK)
 						.children(answer.iter().flat_map(|answer| {
