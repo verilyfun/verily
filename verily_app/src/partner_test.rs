@@ -264,7 +264,7 @@ impl Visit {
 	}
 
 	/// Presses the button at `spot` this often before the page redraws.
-	fn press_at(&mut self, (x, y): (f32, f32), times: usize) {
+	pub fn press_at(&mut self, (x, y): (f32, f32), times: usize) {
 		let surface = self.ui.surface();
 		let target = surface.hit_test(x, y).unwrap();
 		for _ in 0..times {
@@ -273,7 +273,7 @@ impl Visit {
 		self.ui.pump();
 	}
 
-	fn spot(&self, name: &str, row: usize) -> (f32, f32) {
+	pub fn spot(&self, name: &str, row: usize) -> (f32, f32) {
 		self.middle(&button(name), row)
 	}
 

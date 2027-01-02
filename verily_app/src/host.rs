@@ -341,7 +341,31 @@ pub(crate) async fn inspect_review_media(
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
 		let _ = (url, kind, deadline_ms);
+		#[cfg(test)]
+		if leptoskit::query::now_ms() < deadline_ms {
+			return Ok(viewer::show(url));
+		}
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// The viewer in a test. They look at whatever it opens, and close it.
+#[cfg(test)]
+pub(crate) mod viewer {
+	use std::cell::RefCell;
+
+	thread_local! {
+		static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+	}
+
+	/// The links that this thread opened since the last time it asked.
+	pub(crate) fn opened() -> Vec<String> {
+		OPENED.take()
+	}
+
+	pub(super) fn show(url: &str) -> bool {
+		OPENED.with_borrow_mut(|opened| opened.push(url.to_owned()));
+		true
 	}
 }
 

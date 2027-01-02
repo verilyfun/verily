@@ -47,10 +47,13 @@ use crate::ops::ListMyActions;
 use crate::ops::ListReviewQueue;
 use crate::ops::ReviewAttempt;
 use crate::proof_media::Inspection;
+use crate::proof_media::LINKS_FRESH;
+use crate::proof_media::Recording;
 use crate::proof_media::kind_name;
 use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
+use crate::proof_media::newest;
 use crate::state::Store;
 use crate::state::is_final;
 use crate::state::mutation;
@@ -86,12 +89,39 @@ impl ReviewQueue {
 			})
 			.collect()
 	}
+
+	fn recordings(self) -> Vec<Recording> {
+		self.cards()
+			.into_iter()
+			.filter_map(|(row, inspection)| {
+				let (url, until) = link(&row)?;
+				Some(Recording {
+					id: row.id.clone(),
+					url: url.to_owned(),
+					until,
+					inspection,
+				})
+			})
+			.collect()
+	}
+}
+
+fn link(row: &ReviewRow) -> Option<(&str, u64)> {
+	let until = row
+		.media_expires_at_ms
+		.and_then(|ms| u64::try_from(ms).ok());
+	row.media_review_url
+		.as_deref()
+		.filter(|url| !url.is_empty())
+		.zip(until)
 }
 
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
 fn private_queue() -> QueryScope<(), ReviewQueue, FnError> {
 	QueryScope::new(|()| async { call(ListReviewQueue {}).await.map(ReviewQueue::new) })
+		.with_name("review.queue")
 		.with_final_errors(is_final)
+		.with_stale_time(LINKS_FRESH)
 		.with_gc_time(std::time::Duration::ZERO)
 }
 
@@ -149,7 +179,7 @@ pub fn Page() -> Element {
 					View()
 						.child(DecidedNote(PROOF, l10n.review_decided_first()))
 						.child(Show(
-							move || queue.is_fetching(),
+							move || queue.is_loading(),
 							move || {
 								View()
 									.class("pb-3")
@@ -157,7 +187,7 @@ pub fn Page() -> Element {
 							},
 						))
 						.child(Show(
-							move || queue.is_error(),
+							move || queue.is_loading_error(),
 							move || {
 								View().class("pb-3").child(chrome::Failed(
 									l10n.review_load_failed_title(),
@@ -178,13 +208,7 @@ pub fn Page() -> Element {
 						))
 						.child(
 							For(
-								move || {
-									if queue.is_error() || queue.is_fetching() {
-										Vec::new()
-									} else {
-										queue.data().map(ReviewQueue::cards).unwrap_or_default()
-									}
-								},
+								move || queue.data().map(ReviewQueue::cards).unwrap_or_default(),
 								|(_, state)| *state,
 								move |(row, state)| {
 									let decide = mutation_scope::<ReviewAttempt>();
@@ -235,9 +259,6 @@ fn review_card(
 	let decided = Decided::of(PROOF);
 	let key = format!("review.{}", row.id);
 	let written = Written::note(&key, note, Follow::of(&key));
-	let expiry = row
-		.media_expires_at_ms
-		.and_then(|ms| u64::try_from(ms).ok());
 	let decide = mutation(
 		&format!("review.{}.decision", row.id),
 		decide
@@ -310,18 +331,16 @@ fn review_card(
 		.as_deref()
 		.and_then(|at| availability::words(at, availability::now(), &l10n));
 	let media = media_tag(row.kind);
-	let link = row
-		.media_review_url
-		.as_deref()
-		.filter(|url| !url.is_empty())
-		.zip(expiry);
-	let available = link.is_some();
+	let until = link(&row).map(|(_, until)| until);
 	let can_decide = move || {
 		media.is_none()
-			|| (available
-				&& inspection
-					.try_get()
-					.is_some_and(|state| state.permits(expiry, now_ms())))
+			|| inspection
+				.try_get()
+				.is_some_and(|state| state.permits(until, now_ms()))
+	};
+	let client = use_query_client();
+	let newest = async move |id: String| {
+		newest(&client, &private_queue(), &(), ReviewQueue::recordings, &id).await
 	};
 	let id = row.id.clone();
 	let button = move |accept: bool, label: &'static str, offset: i64| {
@@ -393,11 +412,17 @@ fn review_card(
 					.child(chrome::Label(l10n.review_measured_title()))
 					.children(measured.into_iter().map(chrome::Body))
 			}))
-			.with(
-				media.map(|_| {
-					media_view((&row.id, row.kind), link, kind, inspection, mounted, reload)
-				}),
-			)
+			.with(media.map(|_| {
+				media_view(
+					(&row.id, row.kind),
+					until,
+					kind,
+					inspection,
+					mounted,
+					newest,
+					reload,
+				)
+			}))
 			.with(Show(can_decide, move || {
 				View()
 					.class(theme::STACK)
@@ -425,7 +450,7 @@ fn review_card(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use std::cell::Cell;
 	use std::sync::{Arc, Mutex};
 
@@ -434,6 +459,7 @@ mod tests {
 	use crate::model::ProofMeasurement;
 	use crate::proof_media::Player;
 	use crate::proof_media::finish_inspection;
+	use crate::proof_media::tests::{Link, links, server};
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
@@ -503,8 +529,8 @@ mod tests {
 			(Ok(false), 99, Inspection::default()),
 			(Err(HostFault::Rejected), 99, Player::Failed.into()),
 			(Err(HostFault::PluginMissing), 99, Player::Failed.into()),
-			(Ok(true), 0, Player::Failed.into()),
-			(Ok(true), 100, Player::Failed.into()),
+			(Ok(true), 0, Inspection::default()),
+			(Ok(true), 100, Inspection::default()),
 			(Ok(true), 99, Inspection::seen(100)),
 		] {
 			inspection.set(Player::Loading.into());
@@ -742,6 +768,29 @@ mod tests {
 					.is_ok()
 			);
 		}
+	}
+
+	/// The page of a reviewer, with two recordings to decide.
+	pub(crate) fn open_with_two() -> Visit {
+		fn answer(links: Vec<Link>) -> ReviewQueue {
+			let rows = links.into_iter().map(|(id, url, until)| ReviewRow {
+				id: id.into(),
+				media_review_url: url,
+				media_expires_at_ms: until,
+				..proof(ProofKind::Video, true)
+			});
+			ReviewQueue::new(rows.collect())
+		}
+		Visit::open(Route::Reviews, |client| {
+			queues(client, &[], &[]);
+			client.remove_queries(QueryFilter::scope(&private_queue()));
+			client.set_query_data(&server(&private_queue(), answer), (), answer(links()));
+		})
+	}
+
+	pub(crate) fn known(client: &QueryClient) -> Vec<Recording> {
+		let queue = client.get_query_data(&private_queue(), &());
+		queue.map(ReviewQueue::recordings).unwrap_or_default()
 	}
 
 	fn queues(client: &QueryClient, proofs: &[&str], cases: &[&str]) {

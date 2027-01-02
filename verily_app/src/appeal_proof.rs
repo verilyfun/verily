@@ -23,10 +23,13 @@ use crate::measured;
 use crate::model::AppealProof;
 use crate::ops::GetAppealProof;
 use crate::proof_media::Inspection;
+use crate::proof_media::LINKS_FRESH;
+use crate::proof_media::Recording;
 use crate::proof_media::kind_name;
 use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
+use crate::proof_media::newest;
 use crate::state::Store;
 use crate::state::is_final;
 use crate::theme;
@@ -43,13 +46,20 @@ impl Answer {
 	fn inspection(&self, proof: &AppealProof) -> RwSignal<Inspection> {
 		self.inspections.signal(&proof.id, Inspection::default)
 	}
-}
 
-/// How long the links in an answer work. It stays fresh for that long, because
-/// another answer closes the recording and forgets that they looked at it. A
-/// browser draws the card, and so asks for its proof, again after every letter of
-/// what they write.
-const LINKS_WORK: Duration = Duration::from_mins(5);
+	fn recordings(self) -> Vec<Recording> {
+		let recording = |proof: &AppealProof| {
+			let (url, until) = link(proof)?;
+			Some(Recording {
+				id: proof.id.clone(),
+				url: url.to_owned(),
+				until,
+				inspection: self.inspection(proof),
+			})
+		};
+		self.proofs.iter().filter_map(recording).collect()
+	}
+}
 
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
 fn private_proof() -> QueryScope<String, Answer, FnError> {
@@ -61,8 +71,11 @@ fn private_proof() -> QueryScope<String, Answer, FnError> {
 				inspections: Store::default(),
 			})
 	})
+	.with_name("appeal.proof")
 	.with_final_errors(is_final)
-	.with_stale_time(LINKS_WORK)
+	// A browser draws the card, and so asks for this, again after every letter of
+	// what they write.
+	.with_stale_time(LINKS_FRESH)
 	.with_gc_time(Duration::ZERO)
 }
 
@@ -144,10 +157,18 @@ impl Appealed {
 		move || drop(client.reset_queries(QueryFilter::key(&private_proof(), &id)))
 	}
 
+	fn newest(&self) -> impl AsyncFn(String) -> Option<Recording> + Clone + Send + Sync + 'static {
+		let client = use_query_client();
+		let appeal = self.appeal_id.clone();
+		async move |id: String| {
+			newest(&client, &private_proof(), &appeal, Answer::recordings, &id).await
+		}
+	}
+
 	pub fn view(&self) -> Element {
 		let l10n = use_l10n();
 		let (query, mounted) = (self.query, self.mounted);
-		let (retry, again) = (self.reload(), self.reload());
+		let (retry, again, newest) = (self.reload(), self.reload(), self.newest());
 		View()
 			.test_id("appeal-proof")
 			.class(theme::STACK)
@@ -156,7 +177,7 @@ impl Appealed {
 				move || chrome::Loading(l10n.review_media_loading()),
 			))
 			.child(Show(
-				move || query.is_error(),
+				move || query.is_loading_error(),
 				move || {
 					chrome::Failed(
 						l10n.appeals_proof_failed_title(),
@@ -173,7 +194,13 @@ impl Appealed {
 						.class(theme::STACK)
 						.children(answer.iter().flat_map(|answer| {
 							answer.proofs.iter().map(|proof| {
-								one(proof, answer.inspection(proof), mounted, again.clone())
+								one(
+									proof,
+									answer.inspection(proof),
+									mounted,
+									newest.clone(),
+									again.clone(),
+								)
 							})
 						}))
 				},
@@ -185,6 +212,7 @@ fn one(
 	proof: &AppealProof,
 	inspection: RwSignal<Inspection>,
 	mounted: RwSignal<bool>,
+	newest: impl AsyncFn(String) -> Option<Recording> + Clone + Send + Sync + 'static,
 	reload: impl Fn() + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
@@ -210,20 +238,24 @@ fn one(
 		.children(media_tag(proof.kind).map(|_| {
 			media_view(
 				(&proof.id, proof.kind),
-				link(proof),
+				link(proof).map(|(_, until)| until),
 				kind,
 				inspection,
 				mounted,
+				newest,
 				reload,
 			)
 		}))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+	use std::time::Duration;
+
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::prelude::GetUntracked;
 	use leptoskit::prelude::Set;
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
 	use leptoskit_testing::Finder;
@@ -235,8 +267,14 @@ mod tests {
 	use crate::model::ProofKind;
 	use crate::ops::ListMyAppeals;
 	use crate::ops::ListReviewAppeals;
+	use crate::partner_test::Visit;
+	use crate::proof_media::LINKS_WORK;
 	use crate::proof_media::Player;
 	use crate::proof_media::heard;
+	use crate::proof_media::tests::Link;
+	use crate::proof_media::tests::links;
+	use crate::proof_media::tests::server;
+	use crate::routes::Route;
 	use crate::state::query_scope;
 
 	fn proof(kind: ProofKind, linked: bool) -> AppealProof {
@@ -251,6 +289,64 @@ mod tests {
 				.then(|| "https://example.invalid/?versionId=private-version".into()),
 			media_expires_at_ms: linked.then_some(i64::MAX),
 		}
+	}
+
+	/// The page of whoever decides about this one appeal.
+	fn one_waits(client: &QueryClient, id: &str, accept_blocked: bool) {
+		let waiting = AppealItem {
+			id: id.into(),
+			attempt_id: "attempt".into(),
+			action_title: "Say hello at the book market".into(),
+			reason: "The word is right at the end.".into(),
+			status: AppealStatus::Pending,
+			resolution_note: None,
+			accept_blocked,
+			reviewer_can_accept: false,
+			sent_at_unix: None,
+			proof_until_unix: None,
+			reward_label: None,
+			more_follow: false,
+		};
+		client.set_query_data(
+			&query_scope::<ListReviewAppeals>(),
+			ListReviewAppeals { after: None }.into(),
+			vec![waiting],
+		);
+		client.set_query_data(
+			&query_scope::<ListMyAppeals>(),
+			ListMyAppeals {}.into(),
+			Vec::new(),
+		);
+	}
+
+	/// That page, for an appeal about two recordings.
+	fn one_with_two_waits(client: &QueryClient, id: &str) {
+		fn answer(links: Vec<Link>) -> Answer {
+			let proofs = links.into_iter().map(|(id, url, until)| AppealProof {
+				id: id.into(),
+				media_review_url: url,
+				media_expires_at_ms: until,
+				..proof(ProofKind::Video, true)
+			});
+			Answer {
+				proofs: proofs.collect(),
+				inspections: Store::default(),
+			}
+		}
+		one_waits(client, id, true);
+		let server = server(&private_proof(), answer);
+		client.set_query_data(&server, id.to_owned(), answer(links()));
+	}
+
+	pub(crate) fn open_with_two() -> Visit {
+		Visit::open(Route::Appeals, |client| {
+			one_with_two_waits(client, "appeal")
+		})
+	}
+
+	pub(crate) fn known(client: &QueryClient) -> Vec<Recording> {
+		let answer = client.get_query_data(&private_proof(), &"appeal".to_owned());
+		answer.map(Answer::recordings).unwrap_or_default()
 	}
 
 	fn page(proof: AppealProof, seen: Inspection, note: &str) -> WidgetTester {
@@ -271,31 +367,8 @@ mod tests {
 		let inspections = owner.with(|| {
 			shared.provide();
 			let client = use_query_client();
-			let waiting = AppealItem {
-				id: "appeal".into(),
-				attempt_id: "attempt".into(),
-				action_title: "Say hello at the book market".into(),
-				reason: "The word is right at the end.".into(),
-				status: AppealStatus::Pending,
-				resolution_note: None,
-				// The server refuses to accept when two proofs were rejected.
-				accept_blocked: proofs.len() > 1,
-				reviewer_can_accept: false,
-				sent_at_unix: None,
-				proof_until_unix: None,
-				reward_label: None,
-				more_follow: false,
-			};
-			client.set_query_data(
-				&query_scope::<ListReviewAppeals>(),
-				ListReviewAppeals { after: None }.into(),
-				vec![waiting],
-			);
-			client.set_query_data(
-				&query_scope::<ListMyAppeals>(),
-				ListMyAppeals {}.into(),
-				Vec::new(),
-			);
+			// The server refuses to accept when two proofs were rejected.
+			one_waits(&client, "appeal", proofs.len() > 1);
 			let (proofs, seen): (Vec<_>, Vec<_>) = proofs.into_iter().unzip();
 			let answer = Answer {
 				proofs,
@@ -418,7 +491,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_proof_is_read_again_only_once_its_links_have_run_out() {
+	fn the_proof_is_read_again_only_ten_seconds_before_its_links_run_out() {
 		crate::test_runtime::set_clock(1_767_225_600_000);
 		let owner = Owner::new();
 		let shared = crate::Shared::new();
@@ -427,7 +500,7 @@ mod tests {
 			answer_without_recordings(&use_query_client(), "appeal");
 			use_appealed("appeal");
 		});
-		for (later, reads) in [(1, false), (298, false), (1, true)] {
+		for (later, reads) in [(1, false), (288, false), (1, true)] {
 			crate::test_runtime::advance(Duration::from_secs(later));
 			owner.cleanup();
 			owner.with(|| {
@@ -484,7 +557,32 @@ mod tests {
 		crate::test_runtime::advance(Duration::from_millis(1));
 		can_reject(false, "once the links ran out");
 		for inspection in seen {
-			assert_eq!(inspection.get_untracked(), Inspection::GONE);
+			assert_eq!(inspection.get_untracked(), Inspection::default());
 		}
+		ui.find(&Finder::text(LOOK_AND_SAY_WHY)).unwrap();
+	}
+
+	#[test]
+	fn an_appeal_that_is_gone_by_the_time_its_proof_was_read_opens_nothing() {
+		crate::test_runtime::set_clock(1_767_225_600_000);
+		let mut page = open_with_two();
+		crate::test_runtime::advance(Duration::from_secs(60));
+		page.press("Review proof", 0);
+		crate::test_runtime::settle();
+		// A browser drops the proof only after the press went on, a test before that.
+		let owner = Owner::new();
+		owner.with(|| {
+			page.client.clone().provide();
+			use_query(private_proof(), || "appeal".to_owned());
+		});
+		one_with_two_waits(&page.client, "another");
+		page.ui.pump();
+		crate::test_runtime::advance(Duration::from_secs(1));
+		assert_eq!(crate::host::viewer::opened(), [""; 0]);
+		let states = known(&page.client).into_iter().map(|recording| {
+			assert!(recording.url.ends_with("read=1"));
+			recording.inspection.get_untracked()
+		});
+		assert_eq!(Vec::from_iter(states), [Inspection::default(); 2]);
 	}
 }
