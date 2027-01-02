@@ -255,15 +255,33 @@ does its "Check the escrow again" button. None of these funds anything. They nee
 signature, and name no version of the draft, because by then the money may be in
 the escrow whatever happened to the draft since.
 
-Only the Android app can open a wallet that funds a reward. Every other build says
-so as soon as a reward has an amount, even a browser in which somebody can link a
-wallet to be paid. Once the draft is saved, a browser leads to it on that
-phone, with a QR code on a computer and a button on the phone itself.
+A reward is funded in the Android app, with a wallet app on the same phone, or in
+a browser that has a wallet. That wallet has to be able to sign and send a v0
+transaction on the server's cluster. To link a wallet that gets paid, it has to
+sign a text, and some wallets can do only one of the two. Every other build says
+where a reward is funded as soon as it has an amount. Once the draft is saved, a
+browser without such a wallet leads to it on an Android phone, with a QR code on a
+computer and a button on the phone itself.
 `verily://actions/<id>/edit` opens the draft in the app and does nothing else, and
 only its creator can read it. The page left behind reads the draft every 10
 seconds while it's in view, at most 90 times a visit, and again when somebody
 comes back to it. Once the phone has asked for the transaction, that page checks
 as described above.
+
+So far, only the Android app can end a reward or take back what is left, with the
+wallet that funded it. So somebody who funds in a browser needs the same wallet on
+an Android phone later.
+
+Right above the button that funds a reward is what the wallet will ask: the
+network, and the total that goes into escrow. Only a press on that button gives a
+wallet anything. Opening a page again, checking the escrow and a wallet that turns
+up late never do.
+
+A page can be closed after the wallet sent something and before Verily knows. A
+reload forgets what the page knew, so the next visit, on any device, goes by what
+the server says, and that takes no signature. A draft has been `awaitingFunding`
+since the server prepared its transaction, so it checks again. The server looks at
+the chain [without being asked](#looking-without-being-asked) too.
 
 | `confirm_reward_funding` says | What the chain showed                                    | Pool      |
 | ----------------------------- | -------------------------------------------------------- | --------- |
@@ -568,8 +586,22 @@ Two Verily keys sign, and they must be different keys:
 
 Creators sign their own `OpenEscrow`, `EndEarly` and `CloseEscrow`: the server
 builds an unsigned v0 transaction with the creator as fee payer and only signer,
-and the app signs and sends it through Mobile Wallet Adapter. Verily's keys
-never appear in a creator's transaction.
+and the creator's wallet signs and sends it. The Android app asks it through Mobile
+Wallet Adapter, and a browser through the Wallet Standard
+(`solana:signAndSendTransaction`), so far only for `OpenEscrow`. Neither ever sends
+it for the wallet. Verily's keys never appear in a creator's transaction.
+
+A browser hands over only a transaction that it can read and that the chosen account
+alone has to sign. What the wallet gives back has to be that account's signature
+over exactly those bytes. Some wallets add instructions of their own before they
+sign, so any other signature counts as no answer: the chain decides, and the
+server compares the escrow with the reward before it calls anything funded.
+
+A wallet that answers with an error may still have sent it. So may one in a browser
+that answers with something else, or not within two minutes. Nothing was sent only
+when the wallet never got the transaction or says that it, or its person, turned it
+down. In every other case the app reads the chain before it offers another
+signature.
 
 `CloseEscrow` pays into a token account of the creator's, and they may have
 closed the one they paid from. So its transaction is
@@ -805,10 +837,11 @@ Before devnet:
 - Provision devnet arbiter and fee-payer keys (KMS for any shared
   deployment), fund the fee payer with devnet SOL, and choose an RPC
   provider.
-- Wire the app's Mobile Wallet Adapter flow to sign and send the funding,
-  end-early and close transactions, then call `confirmRewardFunding` or
-  `confirmRewardClose` until the chain has settled it. The app does this;
-  nobody has yet watched a real wallet and cluster go through it.
+- Have a wallet sign and send the funding, end-early and close transactions,
+  through Mobile Wallet Adapter on Android and, for the funding one, the Wallet
+  Standard in a browser. Then call `confirmRewardFunding` or `confirmRewardClose`
+  until the chain has settled it. The app does this; nobody has yet watched a real
+  wallet and cluster go through it.
 
 Before mainnet:
 
@@ -826,9 +859,10 @@ Before mainnet:
 - Priority fees and compute-budget limits for congested slots, RPC redundancy,
   and fee-payer balance monitoring.
 - The app asks the wallet for the server's cluster. For now it always names
-  `solana:devnet` (`PAYOUT_CHAIN` in `verily_app/src/wallet.rs`): on Android also
-  when it funds or closes an escrow, and in a browser when it looks for the
-  wallets that can link.
+  `solana:devnet` (`PAYOUT_CHAIN` in `verily_app/src/wallet.rs`): when it links a
+  wallet, when it funds, ends or closes an escrow, and in a browser also when it
+  looks for the wallets that can link or fund. The sentence above the button that
+  funds (`fundingAsks` in `verily_app/l10n/en.arb`) names it too.
 - Setting `VERILY_REWARD_MAINNET_ENABLED=true` only after that review.
 
 ## Trust and limits

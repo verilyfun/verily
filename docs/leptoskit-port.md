@@ -74,6 +74,12 @@ The Pina escrow program stays in a separate workspace under `programs/`.
   and payout retries without double payment.
 - Link a real wallet in a computer's browser and in a wallet app's own browser on
   an iPhone. Check that the page finds it, and decline once.
+- Fund a reward on devnet with a real wallet in a computer's browser. Decline it
+  once, and check that nothing was sent. Leave the wallet's window open once, sign
+  out, approve it, and check that nobody else sees anything of it. Reload the page
+  once right after the wallet has sent something, and check that it finds out without
+  another signature. Then end that reward and take back what's left with the same
+  wallet on an Android phone.
 - On Android, leave Verily's request open in the wallet, sign out and sign in as
   somebody else. Approve it then, and check that they're still asked for a wallet.
 - Open partner `/link` and `/r/:request` links on cold and running phones.

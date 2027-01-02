@@ -42,14 +42,15 @@ fn total(atoms: i64, payouts: i64) -> Option<String> {
 	})
 }
 
+/// What a reward of this `amount` locks, once both are right.
+pub(super) fn locked(amount: &str, payouts: Option<i64>) -> Option<String> {
+	total(payout(amount).ok()?, payouts?)
+}
+
 /// What the creator is about to lock, or what's missing to work it out.
 pub(super) fn line(amount: &str, payouts: Option<i64>) -> Element {
 	let l10n = use_l10n();
-	match payout(amount)
-		.ok()
-		.zip(payouts)
-		.and_then(|(atoms, payouts)| total(atoms, payouts))
-	{
+	match locked(amount, payouts) {
 		Some(total) => chrome::Body(l10n.editor_reward_budget(&total)),
 		None => chrome::Muted(l10n.editor_reward_budget_incomplete()),
 	}

@@ -3241,7 +3241,7 @@ pub(super) mod tests {
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
 		fund(&mut screen)(Err(StepFault::Unsent(LinkFault::Unsupported)));
 		screen.ui.pump();
-		assert_eq!(screen.shows(l10n.funding_needs_android()), 1);
+		assert_eq!(screen.shows(l10n.funding_needs_wallet()), 1);
 		screen.ui.enter_text(&title, "Film the river").unwrap();
 		server_says(&mut screen, DraftFunding::Editable);
 		let typed = screen.ui.find(&title).unwrap().props.value.clone();

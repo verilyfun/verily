@@ -4367,7 +4367,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We can't see it on the network yet. You can try again.`
 	fn escrow_missed(&self) -> &'static str;
-	/// Creator's reward card in a browser or on an iPhone, where Verily can't open a wallet. The address is shortened.
+	/// Creator's reward card in a browser or on an iPhone, where Verily can't ask a wallet for this yet. The address is shortened.
 	///
 	/// `Only the wallet that funded this reward, {address}, can end it or take money back. To do that, open this action in Verily on an Android phone with that wallet.`
 	fn escrow_needs_wallet(&self, address: &str) -> String;
@@ -4431,11 +4431,15 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Approve in your wallet`
 	fn funding_approve(&self) -> &'static str;
+	/// Above the button hubFund. The total is the whole budget, such as '50 USDC'.
+	///
+	/// `Your wallet will ask you to lock {total} in escrow on Solana's test network.`
+	fn funding_asks(&self, total: &str) -> String;
 	/// Button that asks the server to look for an escrow the wallet already sent, without signing again.
 	///
 	/// `Check the escrow again`
 	fn funding_check_again(&self) -> &'static str;
-	/// Read out for the QR code under fundingNeedsAndroid.
+	/// Read out for the QR code under fundingNeedsWallet.
 	///
 	/// `Code that opens this draft on your phone`
 	fn funding_code(&self) -> &'static str;
@@ -4459,10 +4463,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again.`
 	fn funding_mismatch_gone(&self) -> &'static str;
-	/// Shown on platforms that cannot sign the funding transaction, as soon as a reward has an amount. A code or the button approveOpenApp can follow.
+	/// Shown where Verily finds no Solana wallet, as soon as a reward has an amount, and after an agent's request was confirmed. A code or the button approveOpenApp can follow.
 	///
-	/// `To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.`
-	fn funding_needs_android(&self) -> &'static str;
+	/// `To fund this reward, open the draft in a browser that has a Solana wallet, or in Verily on an Android phone that has a Solana wallet app.`
+	fn funding_needs_wallet(&self) -> &'static str;
 	/// Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one. What the check for the first one's escrow finds is shown below.
 	///
 	/// `You started funding this reward with another wallet, so nothing was sent from this one.`
@@ -5443,7 +5447,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't link your wallet. Try again.`
 	fn me_wallet_failure_failed(&self) -> &'static str;
-	/// Wallet linking failed in a browser: the chosen wallet is gone, or its account can't sign.
+	/// The chosen wallet in a browser couldn't be asked to link or to fund a reward: it's gone, or no account of it can do that.
 	///
 	/// `That wallet didn't work here. Try another wallet or account.`
 	fn me_wallet_failure_in_browser(&self) -> &'static str;
@@ -10838,6 +10842,9 @@ impl Messages for En {
 	fn funding_approve(&self) -> &'static str {
 		"Approve in your wallet"
 	}
+	fn funding_asks(&self, total: &str) -> String {
+		format!("Your wallet will ask you to lock {total} in escrow on Solana's test network.")
+	}
 	fn funding_check_again(&self) -> &'static str {
 		"Check the escrow again"
 	}
@@ -10859,8 +10866,8 @@ impl Messages for En {
 	fn funding_mismatch_gone(&self) -> &'static str {
 		"That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again."
 	}
-	fn funding_needs_android(&self) -> &'static str {
-		"To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app."
+	fn funding_needs_wallet(&self) -> &'static str {
+		"To fund this reward, open the draft in a browser that has a Solana wallet, or in Verily on an Android phone that has a Solana wallet app."
 	}
 	fn funding_other_wallet(&self) -> &'static str {
 		"You started funding this reward with another wallet, so nothing was sent from this one."

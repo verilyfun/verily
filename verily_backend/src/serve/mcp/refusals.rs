@@ -24,7 +24,8 @@ pub(super) const APP_UNAVAILABLE: &str = "Nobody can start that action now, beca
                                           confirm it. Call list_open_actions for others.";
 
 pub(super) const UNFUNDED: &str = "The reward isn't funded yet, so there is nothing to publish. The person funds it from their \
-	 own wallet, which for now needs Verily on an Android phone. Propose publishing after that.";
+	 own wallet, in a browser that has one or in Verily on an Android phone. Propose publishing \
+	 after that.";
 
 const COMPARE: &str = "Verily can't accept this. Compare it with the example in the guide, then \
                        check it again.";

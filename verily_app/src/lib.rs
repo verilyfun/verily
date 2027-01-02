@@ -50,6 +50,7 @@ mod street_map;
 mod test_runtime;
 mod wallet;
 mod wallet_card;
+mod wallet_choice;
 mod written;
 mod zone;
 
@@ -794,6 +795,118 @@ mod session_tests {
 					assert!(!ui.tree().contains("We couldn't link your wallet"));
 				}
 				crate::wallet::browser::test_page::leave("Phantom");
+			}
+		}
+	}
+
+	/// The same for a transaction, on the page that asks for one.
+	#[test]
+	fn a_payment_ends_with_the_session_it_was_asked_in() {
+		use std::time::Duration;
+
+		use leptoskit::remember::ScreenState;
+
+		use crate::model::DraftInput;
+		use crate::model::DraftSchedule;
+		use crate::model::ProofKind;
+		use crate::model::ProofRule;
+		use crate::ops::GetDraft;
+		use crate::partner_test::button;
+		use crate::state::query_scope;
+		use crate::test_runtime::advance;
+		use crate::wallet::browser::test_page::TestWallet;
+		use crate::wallet::browser::test_page::arrive;
+		use crate::wallet::browser::test_page::asked;
+		use crate::wallet::browser::test_page::leave;
+
+		let action_id = || "river".to_owned();
+		let pages: [(&str, &[&str]); 1] = [("/actions/river/edit", &["Fund reward"])];
+		// Her wallet takes 20 seconds for each answer, and the server takes one.
+		for (after, last) in [
+			(Duration::from_secs(10), "connect"),
+			(Duration::from_millis(20_500), "prepare"),
+			(Duration::from_secs(30), "send"),
+		] {
+			for (path, presses) in pages {
+				for bob in [false, true] {
+					crate::test_runtime::set_clock(1_800_000_000_000);
+					let _browser = handoff::on(handoff::Device::Browser);
+					let shared = Shared::new();
+					let sessions = shared.clone();
+					let now = move |person: Option<PublicSession>| {
+						let client = sessions.cache.lock().unwrap().query.clone();
+						client.set_query_data(&session(), (), person);
+					};
+					now(Some(signed_in("00000000-0000-4000-8000-00000000000a")));
+					let navigation = Navigation::new(initial_route(path));
+					let owner = Owner::new();
+					let app = shared.clone();
+					let visit = ScreenState::new();
+					let draw = move || {
+						owner.cleanup();
+						owner.with(|| {
+							visit.provide();
+							visit.build(|| screen(&app, &navigation))
+						})
+					};
+					let mut ui = WidgetTester::new(draw, 390.0, 6000.0).unwrap();
+					let client = shared.cache.lock().unwrap().query.clone();
+					client.set_query_data(
+						&query_scope::<GetDraft>(),
+						GetDraft {
+							action_id: action_id(),
+						}
+						.into(),
+						DraftInput {
+							id: Some(action_id()),
+							revision: Some(1),
+							title: "Photograph the river".into(),
+							summary: "Take one photo.".into(),
+							place_name: "Westminster Bridge".into(),
+							proofs: vec![ProofKind::Photo],
+							proof_rules: vec![ProofRule::new(
+								ProofKind::Photo,
+								"The river",
+								"Show it.",
+							)],
+							reward_amount: "1.25".into(),
+							schedule: Some(DraftSchedule {
+								expires_at: Some("2099-01-01T00:00:00+00:00".into()),
+								..DraftSchedule::default()
+							}),
+							..DraftInput::blank()
+						},
+					);
+					arrive(TestWallet {
+						takes: Duration::from_secs(20),
+						sends_in: Duration::from_secs(20),
+						..TestWallet::named("Phantom")
+					});
+					ui.pump();
+					for press in presses {
+						ui.tap(&button(press)).unwrap();
+						ui.pump();
+					}
+					advance(after);
+					ui.pump();
+					let waits = Finder::text("Waiting for your wallet…");
+					ui.find(&waits).unwrap();
+
+					now(None);
+					ui.pump();
+					ui.find(&Finder::aria_role(Role::TextBox, "Email")).unwrap();
+					if bob {
+						now(Some(signed_in("00000000-0000-4000-8000-00000000000b")));
+						ui.pump();
+					}
+					advance(Duration::from_mins(5));
+					ui.pump();
+					let asked = asked();
+					let question = asked.last().unwrap();
+					assert!(question.starts_with(last), "{path} {last}: {asked:?}");
+					assert!(ui.find(&waits).is_err());
+					leave("Phantom");
+				}
 			}
 		}
 	}

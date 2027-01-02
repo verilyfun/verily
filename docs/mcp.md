@@ -62,9 +62,10 @@ Tell the agent what you want done, for example:
    it also names the draft being replaced.
 5. Confirm with your fingerprint, face or passcode, or decline.
 6. For a rewarded action, fund the reward from your own wallet. An agent can't
-   do this step. For now it needs Verily on an Android phone, with a Solana
-   wallet app on the same phone. Verily then reads the escrow on chain. See
-   [Reward escrow](reward-escrow.md).
+   do this step. Open the draft in a browser that has a Solana wallet, or in
+   Verily on an Android phone that has a Solana wallet app. Verily then reads the
+   escrow on chain. Ending the reward early and taking back what is left work only
+   on Android for now, with the same wallet. See [Reward escrow](reward-escrow.md).
 7. Publish the funded action in Verily, or ask the agent to. It calls
    `propose_publish`, and you confirm that on your phone too. Funding alone
    doesn't put it live.
@@ -88,8 +89,8 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 | Publish a draft whose reward has ended         | Only you, in Verily, without the reward, unless it has closed |
 | Pause or resume an action                      | The agent prepares it, your phone confirms                    |
 | Read, check, list, or withdraw its own request | The agent alone                                               |
-| Fund a reward                                  | Only you, in Verily on Android for now                        |
-| End a reward early, take back what is left     | Only you, in Verily on Android for now                        |
+| Fund a reward                                  | Only you, in Verily on Android or a browser with a wallet     |
+| End a reward early, take back what is left     | Only you, in Verily on Android for now, with the same wallet  |
 | Link a wallet to be paid                       | Only you, in Verily on Android or a browser with a wallet     |
 | Make venue codes, decide appeals               | Only you, in Verily                                           |
 | Decide proof that needs a second look          | Verily's reviewers                                            |

@@ -25,10 +25,13 @@ in the phone app or in a browser.
 
 To pay a reward you also need:
 
-- Verily on an Android phone. Funding a reward, ending it early, and taking
-  money back don't work in a browser or on an iPhone yet.
-- A Solana wallet app on that phone. Use a wallet you'll keep, because only the
-  wallet that funds a reward can take back what's left.
+- A Solana wallet, in one of two places: in your browser, or as an app on an
+  Android phone that has Verily too. On an iPhone, use the browser inside a wallet
+  app, because Verily's own app can't open a wallet there yet.
+- The same wallet on an Android phone that has Verily, later on. Only the wallet
+  that funds a reward can end it early or take back what's left, and neither works
+  in a browser yet. So if you fund in a browser, use a wallet that you can also open
+  in a wallet app on such a phone.
 - The whole reward in USDC in that wallet, plus a little SOL for network fees
   and a small deposit. You get the deposit back when you close the reward.
 
@@ -298,9 +301,13 @@ In the example:
 
 The amounts only show the arithmetic. They aren't a suggestion of what to pay.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/editor-when-and-reward.png" alt="The When and Reward sections: Once and Straight away are selected, it closes on Sunday 31 January at 23:59, in 30 days, or after 25 completions, 2 USDC for each of 25 payouts gives the line You lock 50 USDC in escrow, and the payouts end when it closes. Below are the notes that rewards use Solana's test network, so this USDC has no value, and that funding needs Verily on an Android phone with a Solana wallet app." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-02/editor-when-and-reward.png" alt="The When and Reward sections: Once and Straight away are selected, it closes on Sunday 31 January at 23:59, in 29 days, or after 25 completions, 2 USDC for each of 25 payouts gives the line You lock 50 USDC in escrow, and the payouts end when it closes. Below are the notes that rewards use Solana's test network, so this USDC has no value, and that changes have to be saved before the reward is funded." width="390">
 
 ## 7. Save, fund, and publish
+
+**If you fund in a browser, use a wallet that you can also use on an Android
+phone.** You need the same wallet there to end the reward early or to take back
+what's left, because neither works in a browser yet.
 
 Do these in order. Each step needs the one before it.
 
@@ -318,11 +325,16 @@ Do these in order. Each step needs the one before it.
 
    <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/action-page-preview.png" alt="The preview of Climb Arthur's Seat: This is your action says that this is what people will see once it's live and that only you can see it for now, next to the button Edit. Below are the description, closes 31 January, be within 150 m of the pin, the two proofs, and 2 USDC with 25 rewards left and the note that the reward needs funding before the action can go live. Start is off, because you have to publish it first." width="390">
 
-3. **Select Fund reward** in the Android app and approve the transaction in
-   your wallet. If you wrote the draft on a computer, scan the code under
-   **Reward** with that phone. If its browser opens, select **Open the Verily
-   app** there. Verily then reads the escrow on Solana itself, which can take a
-   minute or two. When you see **Your reward is in escrow**, it's funded. The page
+3. **Select Fund reward** and approve the transaction in your wallet. If your
+   browser has several wallets, choose one. Verily then reads the escrow on Solana
+   itself, which can take a minute or two. When you see **Your reward is in
+   escrow**, it's funded.
+
+   <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-02/fund-reward.png" alt="The end of the Reward section in a browser that has a wallet, once the draft is saved: below the days until you can take back unused funds and the two notes, it says Your wallet will ask you to lock 50 USDC in escrow on Solana's test network, right above the button Fund reward." width="390">
+
+   If your browser has no wallet, the **Reward** section shows a code instead.
+   Scan it with an Android phone that has Verily and a wallet app. If the phone's
+   browser opens, select **Open the Verily app** there. Once it's funded, the page
    on your computer says so too.
 4. **Select Publish.** Funding doesn't do this for you. If you changed anything,
    this saves it first. Then Verily asks, because everyone will be able to see
@@ -568,9 +580,9 @@ reads the escrow on Solana and shows:
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2027-01-01/reward-card.png" alt="The Your reward card in a browser: the reward is still running, 50 USDC in escrow, 6 USDC owed to people who earned it, 44 USDC left, the date from which it can be taken back, and a note that only the wallet that funded it can do that, on an Android phone." width="390">
 
-The picture shows the card in a browser, which can't open your wallet. In the
-Android app, the button **End this reward early** takes the place of the last
-note.
+The picture shows the card in a browser, where you can't end a reward or take money
+back yet. In the Android app, the button **End this reward early** takes the place
+of the last note.
 
 The reward ends by itself on the date you set. Proof that reached Verily by then
 is still checked and paid until the refund date, which is the end date plus the
@@ -845,8 +857,9 @@ kinds of action, so pick the one that fits:
 
 Some steps always need a person:
 
-- Funding a reward, ending it early, and taking back what's left need your
-  wallet, on your Android phone.
+- Funding a reward needs your wallet, in your browser or on your Android phone.
+  Ending it early and taking back what's left need the same wallet, on your Android
+  phone.
 - Publishing a draft whose reward has ended is done in Verily, because it goes
   live without the reward. If it has closed too, post a new action instead.
 - Registering an App and adding its return address are done in Verily.
@@ -871,7 +884,8 @@ the Verily app, on an iPhone or an Android phone.
    dates, and the total you would lock in escrow. Then select **Confirm** or
    **Decline**.
 5. **You fund it.** An action with a reward is always saved as a draft first.
-   Select **Fund the reward** on your Android phone, then follow
+   Select **Fund the reward** on your Android phone, or open the draft from
+   **Create** in a browser that has a wallet. Then follow
    [step 7](#7-save-fund-and-publish) from **Fund reward**.
 6. **Publish it.** Funding doesn't put it live. Select **Publish** in Verily, or
    ask the agent to call `propose_publish` and confirm that on your phone too.

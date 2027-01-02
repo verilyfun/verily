@@ -65,6 +65,8 @@ use self::replace::{Beside, By, Replacing, Written};
 #[cfg(test)]
 use self::status::tests::mutation_scope as action_scope;
 use crate::chrome;
+use crate::handoff;
+use crate::handoff::Device;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::live::motion_target;
@@ -1473,7 +1475,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 											)
 											.with(funding.show(
 												saved_id.get().zip(revision.get()),
-												!reward.get().trim().is_empty(),
+												&reward.get(),
 												move || {
 													!save.is_pending()
 														&& !pin.locating()
@@ -1487,6 +1489,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 														show_closed();
 													} else if ended_unfunded() {
 														show_ended();
+													} else {
+														return;
+													}
+													// The pressed button is disabled from now on.
+													if handoff::device() == Device::Browser {
+														problems.focus();
 													}
 												},
 											)),
