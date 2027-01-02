@@ -6,7 +6,9 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -23,10 +25,17 @@ use sha2::Sha256;
 
 use crate::ProviderFuture;
 use crate::asn1::hex_lower;
+use crate::config::Secret;
 use crate::key_attestation::VERILY_ANDROID_PACKAGE_NAME;
 
 const PLAY_INTEGRITY_SCOPE: &str = "https://www.googleapis.com/auth/playintegrity";
 const GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+const PLAY_INTEGRITY_API_ROOT: &str = "https://playintegrity.googleapis.com/v1/";
+/// A kept access token is left alone this long before it ends, so that Google
+/// never reads one that ran out on the way.
+const ACCESS_TOKEN_MARGIN: Duration = Duration::from_secs(5 * 60);
+/// The assertion asks for an hour, so a longer life is not believed.
+const MAX_ACCESS_TOKEN_LIFE: Duration = Duration::from_secs(60 * 60);
 const MAX_VERDICT_AGE_SECONDS: i64 = 120;
 
 pub const DEVICE_CAPTURE_RISK_REVIEW_CODE: &str = "device_capture_risk";
@@ -271,11 +280,41 @@ pub trait IntegrityDecoder: Send + Sync {
 /// Live Google Play Integrity client calling `decodeIntegrityToken`.
 pub struct HttpIntegrityDecoder {
 	service_account_json: Option<String>,
+	api_root: String,
 	client: reqwest::Client,
+	/// Locked only to read or replace the token, never while Google is asked: a
+	/// proof waits here with a database transaction open.
+	access_token: Mutex<Option<AccessToken>>,
+}
+
+/// Google's leave to call Play Integrity, good for any number of proofs until
+/// it ends.
+#[derive(Debug, Clone)]
+struct AccessToken {
+	value: Secret,
+	/// On the monotonic clock, which nobody can set.
+	use_until: Instant,
+}
+
+/// How long a token that Google says lasts `expires_in` seconds may be used, or
+/// `None` when it is not worth keeping.
+fn usable_life(expires_in: Option<&Value>) -> Option<Duration> {
+	let life = Duration::from_secs(expires_in?.as_u64()?);
+	if life > MAX_ACCESS_TOKEN_LIFE {
+		return None;
+	}
+	life.checked_sub(ACCESS_TOKEN_MARGIN)
+		.filter(|usable| !usable.is_zero())
 }
 
 impl HttpIntegrityDecoder {
 	pub fn new(service_account_json: Option<String>) -> Self {
+		Self::with_api_root(service_account_json, PLAY_INTEGRITY_API_ROOT)
+	}
+
+	/// Tests answer for Google here. The service account names the address that
+	/// grants its access tokens.
+	fn with_api_root(service_account_json: Option<String>, api_root: &str) -> Self {
 		let client = reqwest::Client::builder()
 			.timeout(Duration::from_secs(10))
 			.redirect(reqwest::redirect::Policy::none())
@@ -283,11 +322,25 @@ impl HttpIntegrityDecoder {
 			.expect("reqwest client builds");
 		Self {
 			service_account_json,
+			api_root: api_root.to_owned(),
 			client,
+			access_token: Mutex::new(None),
 		}
 	}
 
-	async fn access_token(&self, now: DateTime<Utc>) -> Option<String> {
+	/// The kept token while it lasts, or else a new one. Proofs that miss it at
+	/// the same moment each fetch their own.
+	async fn access_token(&self, now: DateTime<Utc>) -> Option<Secret> {
+		let kept = self.access_token.lock().unwrap().clone();
+		if let Some(kept) = kept
+			&& Instant::now() < kept.use_until
+		{
+			return Some(kept.value);
+		}
+		self.fetch_access_token(now).await
+	}
+
+	async fn fetch_access_token(&self, now: DateTime<Utc>) -> Option<Secret> {
 		let raw = self
 			.service_account_json
 			.as_deref()
@@ -300,6 +353,7 @@ impl HttpIntegrityDecoder {
 			.as_deref()
 			.filter(|s| !s.trim().is_empty())
 			.unwrap_or(GOOGLE_TOKEN_URI);
+		let asked_at = Instant::now();
 		let response = self
 			.client
 			.post(token_uri)
@@ -312,9 +366,26 @@ impl HttpIntegrityDecoder {
 			.ok()
 			.filter(|response| response.status().is_success())?;
 		let body = response.json::<Value>().await.ok()?;
-		body.get("access_token")
+		let value = body
+			.get("access_token")
 			.and_then(Value::as_str)
-			.map(str::to_owned)
+			.map(|token| Secret::new(token.to_owned()))?;
+		if let Some(life) = usable_life(body.get("expires_in")) {
+			*self.access_token.lock().unwrap() = Some(AccessToken {
+				value: value.clone(),
+				use_until: asked_at + life,
+			});
+		}
+		Some(value)
+	}
+
+	/// Drops the kept token if it is the one Google `refused`, and not a newer
+	/// one that another proof fetched since.
+	fn forget_access_token(&self, refused: &Secret) {
+		self.access_token
+			.lock()
+			.unwrap()
+			.take_if(|kept| kept.value == *refused);
 	}
 }
 
@@ -325,30 +396,42 @@ impl IntegrityDecoder for HttpIntegrityDecoder {
 		now: DateTime<Utc>,
 	) -> ProviderFuture<'a, Result<Value, IntegrityDecodeError>> {
 		Box::pin(async move {
-			let access_token = self
-				.access_token(now)
-				.await
-				.ok_or(IntegrityDecodeError::Unavailable)?;
 			let url = format!(
-				"https://playintegrity.googleapis.com/v1/{VERILY_ANDROID_PACKAGE_NAME}:decodeIntegrityToken"
+				"{}{VERILY_ANDROID_PACKAGE_NAME}:decodeIntegrityToken",
+				self.api_root
 			);
-			let response = self
-				.client
-				.post(url)
-				.bearer_auth(access_token)
-				.json(&serde_json::json!({ "integrity_token": token }))
-				.send()
-				.await
-				.ok()
-				.filter(|response| response.status().is_success())
-				.ok_or(IntegrityDecodeError::Unavailable)?;
-			let mut body = response
-				.json::<Value>()
-				.await
-				.map_err(|_| IntegrityDecodeError::Invalid)?;
-			body.get_mut("tokenPayloadExternal")
-				.map(Value::take)
-				.ok_or(IntegrityDecodeError::Invalid)
+			// Google may end an access token early, and says so with a 401. That
+			// alone is worth one more try with a new one.
+			for _ in 0..2 {
+				let access_token = self
+					.access_token(now)
+					.await
+					.ok_or(IntegrityDecodeError::Unavailable)?;
+				let response = self
+					.client
+					.post(&url)
+					.bearer_auth(access_token.expose())
+					.json(&serde_json::json!({ "integrity_token": token }))
+					.send()
+					.await
+					.map_err(|_| IntegrityDecodeError::Unavailable)?;
+				if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+					self.forget_access_token(&access_token);
+					continue;
+				}
+				if !response.status().is_success() {
+					return Err(IntegrityDecodeError::Unavailable);
+				}
+				let mut body = response
+					.json::<Value>()
+					.await
+					.map_err(|_| IntegrityDecodeError::Invalid)?;
+				return body
+					.get_mut("tokenPayloadExternal")
+					.map(Value::take)
+					.ok_or(IntegrityDecodeError::Invalid);
+			}
+			Err(IntegrityDecodeError::Unavailable)
 		})
 	}
 }
@@ -404,6 +487,13 @@ impl GooglePlayIntegrityVerifier {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::LazyLock;
+
+	use rsa::pkcs8::EncodePrivateKey as _;
+	use rsa::pkcs8::LineEnding;
+	use tokio::io::AsyncReadExt as _;
+	use tokio::io::AsyncWriteExt as _;
+
 	use super::*;
 
 	#[test]
@@ -514,5 +604,247 @@ mod tests {
 			assert_eq!(verdict.reason_code, reason);
 			assert!(verdict.refuses_device() && !verdict.is_undecided());
 		}
+	}
+
+	#[derive(Default)]
+	struct GoogleCalls {
+		/// How many access tokens were granted.
+		tokens: usize,
+		/// The access token that each decode came with.
+		decodes: Vec<String>,
+	}
+
+	/// Stands in for Google's two addresses on this machine and counts what is
+	/// asked of each. It grants `access-token-1`, then `access-token-2`, and
+	/// so on.
+	struct LocalGoogle {
+		address: String,
+		calls: Arc<Mutex<GoogleCalls>>,
+	}
+
+	impl LocalGoogle {
+		/// Adds `expires_in` to every token it grants, and answers decodes with
+		/// `statuses` in turn, then with 200. It hangs up on a 0.
+		async fn start(expires_in: Option<Value>, statuses: &'static [u16]) -> Self {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = format!("http://{}", listener.local_addr().unwrap());
+			let calls = Arc::new(Mutex::new(GoogleCalls::default()));
+			let seen = calls.clone();
+			tokio::spawn(async move {
+				loop {
+					let (mut socket, _) = listener.accept().await.unwrap();
+					let request = read_request(&mut socket).await;
+					let (status, body) = {
+						let mut calls = seen.lock().unwrap();
+						if request.starts_with("POST /token ") {
+							calls.tokens += 1;
+							let mut grant = serde_json::json!({
+								"access_token": format!("access-token-{}", calls.tokens),
+								"token_type": "Bearer",
+							});
+							if let Some(expires_in) = &expires_in {
+								grant["expires_in"] = expires_in.clone();
+							}
+							(200, grant)
+						} else {
+							assert!(
+								request
+									.starts_with("POST /v1/fun.verily.app:decodeIntegrityToken "),
+								"{request}"
+							);
+							let bearer = request
+								.lines()
+								.find_map(|line| line.strip_prefix("authorization: Bearer "))
+								.unwrap();
+							calls.decodes.push(bearer.to_owned());
+							let status = statuses.get(calls.decodes.len() - 1).unwrap_or(&200);
+							(
+								*status,
+								serde_json::json!({ "tokenPayloadExternal": { "ok": true } }),
+							)
+						}
+					};
+					if status == 0 {
+						continue;
+					}
+					let body = body.to_string();
+					let answer = format!(
+						"HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\n\
+						 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+						body.len()
+					);
+					let _ = socket.write_all(answer.as_bytes()).await;
+				}
+			});
+			Self { address, calls }
+		}
+
+		fn decoder(&self) -> HttpIntegrityDecoder {
+			let account = serde_json::json!({
+				"client_email": "play@verily.test",
+				"private_key": &*SERVICE_ACCOUNT_KEY,
+				"token_uri": format!("{}/token", self.address),
+			});
+			HttpIntegrityDecoder::with_api_root(
+				Some(account.to_string()),
+				&format!("{}/v1/", self.address),
+			)
+		}
+
+		/// How many access tokens it granted, and which one each decode used.
+		fn calls(&self) -> (usize, Vec<String>) {
+			let calls = self.calls.lock().unwrap();
+			(calls.tokens, calls.decodes.clone())
+		}
+	}
+
+	/// Small, and made for this run only, because nothing checks what it signs.
+	static SERVICE_ACCOUNT_KEY: LazyLock<String> = LazyLock::new(|| {
+		RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)
+			.unwrap()
+			.to_pkcs8_pem(LineEnding::LF)
+			.unwrap()
+			.to_string()
+	});
+
+	async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+		let mut request = Vec::new();
+		loop {
+			let mut chunk = [0; 4096];
+			let read = socket.read(&mut chunk).await.unwrap();
+			request.extend_from_slice(&chunk[..read]);
+			let text = String::from_utf8_lossy(&request);
+			if let Some((head, body)) = text.split_once("\r\n\r\n") {
+				let length = head
+					.lines()
+					.find_map(|line| line.strip_prefix("content-length: "))
+					.map_or(0, |length| length.parse::<usize>().unwrap());
+				if body.len() >= length {
+					return text.into_owned();
+				}
+			}
+			assert!(read > 0, "the request was cut short");
+		}
+	}
+
+	async fn decode(decoder: &HttpIntegrityDecoder) -> Result<Value, IntegrityDecodeError> {
+		decoder.decode("integrity-token", Utc::now()).await
+	}
+
+	fn decoded() -> Result<Value, IntegrityDecodeError> {
+		Ok(serde_json::json!({ "ok": true }))
+	}
+
+	#[tokio::test]
+	async fn proofs_share_one_access_token() {
+		let google = LocalGoogle::start(Some(3600.into()), &[]).await;
+		let decoder = google.decoder();
+		for _ in 0..5 {
+			assert_eq!(decode(&decoder).await, decoded());
+		}
+		assert_eq!(google.calls(), (1, vec!["access-token-1".to_owned(); 5]));
+
+		let kept = format!("{:?}", decoder.access_token);
+		assert!(kept.contains("redacted"), "{kept}");
+		assert!(!kept.contains("access-token"), "{kept}");
+	}
+
+	#[tokio::test]
+	async fn an_access_token_is_replaced_five_minutes_before_it_ends() {
+		// One second of use, then five minutes that are never touched.
+		let google = LocalGoogle::start(Some(301.into()), &[]).await;
+		let decoder = google.decoder();
+		assert_eq!(decode(&decoder).await, decoded());
+		tokio::time::sleep(Duration::from_millis(1100)).await;
+		assert_eq!(decode(&decoder).await, decoded());
+		assert_eq!(
+			google.calls(),
+			(
+				2,
+				["access-token-1", "access-token-2"]
+					.map(String::from)
+					.to_vec()
+			)
+		);
+	}
+
+	#[tokio::test]
+	async fn an_access_token_with_no_believable_life_is_used_once() {
+		for expires_in in [
+			None,
+			Some(Value::Null),
+			Some(0.into()),
+			Some(300.into()),
+			Some((-3600).into()),
+			Some("3600".into()),
+			Some(3601.into()),
+			Some(u64::MAX.into()),
+		] {
+			let google = LocalGoogle::start(expires_in.clone(), &[]).await;
+			let decoder = google.decoder();
+			for _ in 0..2 {
+				assert_eq!(decode(&decoder).await, decoded());
+			}
+			assert_eq!(google.calls().0, 2, "{expires_in:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_access_token_is_replaced_once() {
+		let google = LocalGoogle::start(Some(3600.into()), &[200, 401]).await;
+		let decoder = google.decoder();
+		for _ in 0..3 {
+			assert_eq!(decode(&decoder).await, decoded());
+		}
+		let used = [1, 1, 2, 2].map(|number| format!("access-token-{number}"));
+		assert_eq!(google.calls(), (2, used.to_vec()));
+
+		// Refused twice, the proof waits, and the next one starts afresh.
+		let google = LocalGoogle::start(Some(3600.into()), &[200, 401, 401]).await;
+		let decoder = google.decoder();
+		assert_eq!(decode(&decoder).await, decoded());
+		assert_eq!(
+			decode(&decoder).await,
+			Err(IntegrityDecodeError::Unavailable)
+		);
+		let used = [1, 1, 2].map(|number| format!("access-token-{number}"));
+		assert_eq!(google.calls(), (2, used.to_vec()));
+		assert_eq!(decode(&decoder).await, decoded());
+		assert_eq!(google.calls().0, 3);
+	}
+
+	#[tokio::test]
+	async fn no_other_failure_is_tried_again() {
+		for statuses in [
+			&[200, 403][..],
+			&[200, 429],
+			&[200, 500],
+			&[200, 503],
+			&[200, 0],
+		] {
+			let google = LocalGoogle::start(Some(3600.into()), statuses).await;
+			let decoder = google.decoder();
+			assert_eq!(decode(&decoder).await, decoded());
+			assert_eq!(
+				decode(&decoder).await,
+				Err(IntegrityDecodeError::Unavailable),
+				"{statuses:?}"
+			);
+			assert_eq!(
+				google.calls(),
+				(1, vec!["access-token-1".to_owned(); 2]),
+				"{statuses:?}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_refusal_never_drops_a_newer_access_token() {
+		let google = LocalGoogle::start(Some(3600.into()), &[]).await;
+		let decoder = google.decoder();
+		assert_eq!(decode(&decoder).await, decoded());
+		decoder.forget_access_token(&Secret::new("access-token-0".to_owned()));
+		assert_eq!(decode(&decoder).await, decoded());
+		assert_eq!(google.calls().0, 1);
 	}
 }
