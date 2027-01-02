@@ -295,10 +295,11 @@ codes:
   action closed after `occurredAt` and before the event arrived) or
   `no_open_pull_check`.
 - 422 `occurred_at_out_of_range` (more than 24 hours ago or 5 minutes ahead),
-  `occurred_outside_period` (for a daily action, its day ended more than two hours
-  ago in the action's time zone), `occurred_outside_window` (before the
-  participant linked the App or started, before the action opened or after it
-  closed, or the action is paused or full now), or `pull_requires_attempt`.
+  `occurred_outside_period` (for a daily action, its day in the action's time
+  zone ended more than two hours ago or hasn't begun), `occurred_outside_window`
+  (before the participant linked the App or started, before the action opened or
+  after it closed, or the action is paused or full now), or
+  `pull_requires_attempt`.
 
 An event with `attempt` answers a pull check. It can come later than that, as
 described below.

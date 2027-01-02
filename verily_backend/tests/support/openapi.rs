@@ -7,6 +7,7 @@
 
 #![allow(dead_code, reason = "each test binary checks a part of the document")]
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,8 +43,11 @@ pub type Problem = String;
 /// a refusal, or nothing.
 pub type Answer = (String, String, String);
 
-/// Every answer that a route gave in this test binary.
-static GIVEN: Mutex<BTreeSet<Answer>> = Mutex::new(BTreeSet::new());
+thread_local! {
+	/// Every answer that a route gave to this test. Another one runs on a thread
+	/// of its own.
+	static GIVEN: RefCell<BTreeSet<Answer>> = const { RefCell::new(BTreeSet::new()) };
+}
 
 /// The paths of the router that aren't an App's to call, so the document leaves
 /// them out: the ones that catch a mistyped path, the one that serves the
@@ -722,7 +726,7 @@ pub fn every_answer_is_given_by(tests: &[fn()]) {
 	let mut listed = DOCUMENT.answers();
 	listed.retain(|(operation, _, code)| tested_in(operation, code) == env!("CARGO_CRATE_NAME"));
 	assert!(!listed.is_empty());
-	let given = GIVEN.lock().unwrap();
+	let given = GIVEN.take();
 	let invented: Vec<_> = listed.difference(&given).collect();
 	assert!(invented.is_empty(), "no test gets these: {invented:#?}");
 }
@@ -776,6 +780,6 @@ async fn pass(request: Request, next: Next) -> Response {
 			String::from_utf8_lossy(&asked.body),
 		)
 	});
-	GIVEN.lock().unwrap().extend(answer);
+	GIVEN.with_borrow_mut(|given| given.extend(answer));
 	Response::from_parts(head, Body::from(body))
 }

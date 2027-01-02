@@ -121,7 +121,7 @@
           "413": { "$ref": "#/components/responses/PayloadTooLarge" },
           "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
           "422": {
-            "description": "A decision: `occurred_at_out_of_range` (more than 5 minutes ahead, or without `attempt`, more than 24 hours ago), `occurred_outside_period` (for a daily action, its day ended more than two hours ago in the action's time zone), `occurred_outside_window` (before the person linked the App or started, before the action opened or after it closed, or the action is paused or full now), or `pull_requires_attempt`. Or the request itself is wrong: `invalid_json` or `invalid_field`, which store nothing.",
+            "description": "A decision: `occurred_at_out_of_range` (more than 24 hours ago or 5 minutes ahead), `occurred_outside_period` (for a daily action, its day in the action's time zone ended more than two hours ago or hasn't begun), `occurred_outside_window` (before the person linked the App or started, before the action opened or after it closed, or the action is paused or full now), or `pull_requires_attempt`. An event with `attempt` may be older than 24 hours, and the action may be paused or full by then. But it has to be on the attempt's own day, or it's `occurred_outside_period`. Or the request itself is wrong: `invalid_json` or `invalid_field`, which store nothing.",
             "content": {
               "application/json": {
                 "schema": {
@@ -695,7 +695,7 @@
           "name": "requestId",
           "in": "path",
           "required": true,
-          "description": "The `requestId` that you kept for this person, and not the one in the address that they came back with. Any other value answers 404 `not_found`.",
+          "description": "The `requestId` that you kept for this person, and not the one in the address that they came back with. With `{}`, another one of this App's requests gives that one's receipt. An id that isn't one of this App's requests answers 404 `not_found`.",
           "schema": { "type": "string", "format": "uuid" }
         }
       ],
@@ -1144,7 +1144,11 @@
             }
           }
         },
-        "responses": { "2XX": { "$ref": "#/components/responses/Delivered" } }
+        "responses": {
+          "2XX": {
+            "description": "Any 2xx within 10 seconds, and its body is ignored. Whatever you answer, a test isn't sent again."
+          }
+        }
       }
     }
   },
@@ -1523,14 +1527,14 @@
             "minLength": 1,
             "maxLength": 120,
             "pattern": "\\S",
-            "description": "1 to 120 characters. Spaces at both ends are removed first."
+            "description": "1 to 120 characters, including spaces at both ends, which are then removed."
           },
           "description": {
             "type": "string",
             "minLength": 1,
             "maxLength": 1000,
             "pattern": "\\S",
-            "description": "1 to 1,000 characters. Spaces at both ends are removed first."
+            "description": "1 to 1,000 characters, including spaces at both ends, which are then removed."
           },
           "recurrence": {
             "enum": ["once", "daily"],
@@ -1570,14 +1574,14 @@
                   "minLength": 1,
                   "maxLength": 120,
                   "pattern": "\\S",
-                  "description": "1 to 120 characters. Spaces at both ends are removed first."
+                  "description": "1 to 120 characters, including spaces at both ends, which are then removed."
                 },
                 "instructions": {
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 1000,
                   "pattern": "\\S",
-                  "description": "What to do, in 1 to 1,000 characters. Spaces at both ends are removed first."
+                  "description": "What to do, in 1 to 1,000 characters, including spaces at both ends, which are then removed."
                 },
                 "isRequired": {
                   "enum": [true, null],
@@ -1692,7 +1696,7 @@
             "minLength": 1,
             "maxLength": 128,
             "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
-            "description": "Your own id for the person, if you want Verily to keep it with the link: 1 to 128 characters without control characters. Spaces at both ends are removed first. If the link already has another one, the answer is `invalid_grant`. Leave it out otherwise, and don't send null."
+            "description": "Your own id for the person, if you want Verily to keep it with the link: 1 to 128 characters without control characters, including spaces at both ends, which are then removed. If the link already has another one, the answer is `invalid_grant`. Leave it out otherwise, and don't send null."
           }
         }
       },
@@ -1747,7 +1751,7 @@
             "minLength": 1,
             "maxLength": 280,
             "pattern": "\\S",
-            "description": "What to show, in at most 280 characters. The person reads it. Spaces at both ends are removed first."
+            "description": "What to show, in at most 280 characters, including spaces at both ends, which are then removed. The person reads it."
           },
           "place": {
             "type": "object",
