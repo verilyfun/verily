@@ -345,6 +345,9 @@ Content-Type: application/json
   missing fields, a timeout, a blocked host) counts as a failed call, never as
   acceptance. Decisions are recorded as `verily-app-pull`. The App's reason is
   checked, and then dropped.
+- A result that comes 10 minutes or more after the participant asked is emailed
+  to them, unless they turned that off. So is a question that ends without an
+  answer.
 - A participant can ask at most 20 times per hour per App.
 - The App's page lists each question under **Webhook calls** with what the
   server answered, and why an answer didn't count.

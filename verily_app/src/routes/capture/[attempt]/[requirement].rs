@@ -43,6 +43,7 @@ use crate::attempt;
 use crate::chrome;
 #[cfg(test)]
 use crate::editor::mutation_scope;
+use crate::emails;
 use crate::handoff;
 use crate::host;
 use crate::host::Access;
@@ -1599,6 +1600,10 @@ fn ResultCard(route: Capture, outcome: AttemptOutcome) -> Element {
 	let l10n = use_l10n();
 	let status = outcome.status;
 	let why = attempt::why(status, outcome.reason, outcome.no_reward, &l10n);
+	let emailed = emails::later_result(matches!(
+		status,
+		AttemptStatus::Verifying | AttemptStatus::PendingReview
+	));
 	let (title, body) = match status {
 		AttemptStatus::Verified => (l10n.action_verified_title(), l10n.action_verified_body()),
 		AttemptStatus::PendingReview => {
@@ -1609,7 +1614,8 @@ fn ResultCard(route: Capture, outcome: AttemptOutcome) -> Element {
 					.with(chrome::Title(l10n.attempt_status_pending_review()))
 					.with(chrome::Body(
 						why.unwrap_or(l10n.action_proof_with_reviewer()),
-					)),
+					))
+					.with(emailed.map(chrome::Body)),
 			);
 		}
 		AttemptStatus::CollectingEvidence => (
@@ -1645,6 +1651,7 @@ fn ResultCard(route: Capture, outcome: AttemptOutcome) -> Element {
 			}))
 			.with(chrome::Title(title))
 			.with(chrome::Body(body))
+			.with(emailed.map(chrome::Body))
 			.with(payout),
 	)
 }
@@ -1764,6 +1771,7 @@ mod tests {
 	use std::sync::{Arc, Mutex};
 
 	use crate::editor::server_answers;
+	use crate::emails::tests::assert_tells_who_waits;
 	use crate::handoff::Device;
 	use crate::handoff::Phone;
 	use crate::model::NoReward;
@@ -3789,6 +3797,33 @@ mod tests {
 			ui.pump();
 			assert!(ui.tree().contains(words), "{words}: {}", ui.tree());
 			assert!(!ui.tree().contains(never), "{never}");
+		}
+	}
+
+	#[test]
+	fn a_result_that_waits_says_that_an_email_comes() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		for (status, wait) in [
+			(AttemptStatus::Verifying, Some(l10n.action_checking_body())),
+			(
+				AttemptStatus::PendingReview,
+				Some(l10n.action_proof_with_reviewer()),
+			),
+			(AttemptStatus::CollectingEvidence, None),
+			(AttemptStatus::Verified, None),
+			(AttemptStatus::Rejected, None),
+			(AttemptStatus::CapacityReached, None),
+		] {
+			assert_tells_who_waits(wait, |client| {
+				let phase = Phase::Finished(AttemptOutcome {
+					status,
+					next_requirement_id: None,
+					reason: None,
+					no_reward: None,
+				});
+				let store = crate::state::Store::default();
+				render_capture(&store, client, phase, "photo", None, None).0
+			});
 		}
 	}
 

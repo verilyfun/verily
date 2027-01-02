@@ -4082,11 +4082,15 @@ async fn a_later_result_is_emailed_once_and_says_nothing_about_it() {
 				panic!("one email: {mails:?}")
 			};
 			assert_eq!(mail.to, "ada@example.com");
-			assert_eq!(mail.subject, "There's a result for proof you sent");
+			assert_eq!(
+				mail.subject,
+				"There's news about something you did with Verily"
+			);
 			assert_eq!(
 				mail.text,
-				"Verily or the action's creator has decided about proof you sent.\n\n\
-				 See what it says: https://verily.test/me\n\n\
+				"There's a result for something you did with Verily, or an App that you asked \
+				 didn't answer.\n\n\
+				 See how it stands: https://verily.test/me\n\n\
 				 If it wasn't accepted, you may be able to appeal, for 7 days after the \
 				 decision. If you earned a reward and haven't linked a wallet yet, link one to \
 				 get it. You need Verily on an Android phone for that.\n\n\

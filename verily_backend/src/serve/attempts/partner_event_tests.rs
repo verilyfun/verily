@@ -12,6 +12,7 @@ use super::settlement_tests::fixture;
 use super::*;
 use crate::events;
 use crate::partner_http::WebhookEvent;
+use crate::schema::Account;
 use crate::schema::NewAccountClosureRow;
 use crate::schema::NewModerationCaseRow;
 use crate::schema::NewVerificationRequestRow;
@@ -279,6 +280,74 @@ async fn an_app_that_says_no_rejects_the_attempt_and_the_person_hears_why() {
 		.await
 		.unwrap();
 	assert_eq!(action.verified_completions, 0);
+}
+
+/// An App is the only proof of an action today. This one also asks for a photo.
+#[tokio::test]
+async fn a_result_counts_from_the_later_of_a_photo_and_what_an_app_was_asked() {
+	use crate::schema::NewVerilyAppPullCheckRow;
+	use crate::schema::VerilyAppPullCheckRow;
+	use crate::serve::external::AppDecision;
+
+	let sooner = STILL_LOOKING - chrono::Duration::minutes(3);
+	let hour = chrono::Duration::hours(1);
+	for (asked, photo, emailed) in [
+		(hour, STILL_LOOKING, true),
+		(hour, sooner, false),
+		(STILL_LOOKING, hour, true),
+		(sooner, hour, false),
+	] {
+		let mut partner = Partner::new().await;
+		partner.action = ActionRow::query()
+			.filter(|row| row.action_key.eq("seed-barbican-code"))
+			.one(&partner.db)
+			.await
+			.unwrap();
+		let rules = requirements(&partner.action).unwrap();
+		let [app, shot] = [0, 1].map(|rule| rules[rule].id.to_string());
+		let mut attempt = partner.attempt("walker@example.com").await;
+		let now = Utc::now();
+		Evidence::update()
+			.filter(|row| row.attempt_id.eq(attempt.id))
+			.set(|row| row.requirement_key, shot)
+			.set(|row| row.kind, "photo")
+			.set(|row| row.submitted_at, now - photo)
+			.run(&partner.db)
+			.await
+			.unwrap();
+		NewVerilyAppPullCheckRow {
+			app_id: partner.app.id,
+			attempt_id: attempt.id,
+			requirement_id: app.clone(),
+			status: "pending".into(),
+			attempts: 1,
+			calls: 1,
+			last_status_code: None,
+			failure: None,
+			answer: None,
+		}
+		.insert(&partner.db)
+		.await
+		.unwrap();
+		VerilyAppPullCheckRow::update()
+			.filter(|row| row.attempt_id.eq(attempt.id))
+			.set(|row| row.created_at, now - asked)
+			.run(&partner.db)
+			.await
+			.unwrap();
+		let (backend, no) = (&partner.backend.0, AppDecision::Rejected);
+		let tx = partner.db.begin().await.unwrap();
+		crate::serve::external::decide(&tx, backend, &mut attempt, &app, no, None)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(attempt.status, "rejected");
+		let account = Account::get(&partner.db, attempt.participant_id)
+			.await
+			.unwrap();
+		let due = account.results_email_at.is_some();
+		assert_eq!(due, emailed, "asked {asked} ago, photo {photo} ago");
+	}
 }
 
 #[tokio::test]

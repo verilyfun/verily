@@ -19,6 +19,7 @@ use verily_ink::sketches;
 
 use crate::availability;
 use crate::chrome;
+use crate::emails;
 use crate::follow::At;
 use crate::follow::Follow;
 use crate::l10n::L10n;
@@ -229,6 +230,7 @@ pub(crate) fn Finished(row: AttemptRow, navigation: Navigation) -> Element {
 		AttemptStatus::PendingReview => Some(l10n.action_review_body()),
 		_ => None,
 	};
+	let emailed = emails::later_result(next.is_some());
 	let payout = (row.status == AttemptStatus::Verified)
 		.then(|| won(&row.id))
 		.flatten();
@@ -248,6 +250,7 @@ pub(crate) fn Finished(row: AttemptRow, navigation: Navigation) -> Element {
 			.with(chrome::Title(l10n.action_your_proof()))
 			.with(standing(&row, seed))
 			.with(next.map(chrome::Muted))
+			.with(emailed.map(chrome::Muted))
 			.with(payout.map(|payout| self::payout(&payout, seed)))
 			.with(wallet),
 	)
@@ -402,6 +405,7 @@ fn appeal_form(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::emails::tests::assert_tells_who_waits;
 	use crate::follow::tests::{Led, announced, assert_only_leads_who_waits};
 	use crate::partner_test::{ButtonState, button, tester};
 	use crate::state::use_visit_query;
@@ -919,6 +923,32 @@ mod tests {
 			};
 			let shown = tester(move || View().children(standing(&row, 3)));
 			assert!(shown.find(&Finder::text(words)).is_ok(), "{words}");
+		}
+	}
+
+	#[test]
+	fn a_finished_attempt_that_waits_says_that_an_email_comes() {
+		let l10n = L10n::new(&[]);
+		for (status, wait) in [
+			(AttemptStatus::Verifying, Some(l10n.action_checking_body())),
+			(
+				AttemptStatus::PendingReview,
+				Some(l10n.action_review_body()),
+			),
+			(AttemptStatus::CollectingEvidence, None),
+			(AttemptStatus::Verified, None),
+			(AttemptStatus::Rejected, None),
+			(AttemptStatus::CapacityReached, None),
+		] {
+			assert_tells_who_waits(wait, |client| {
+				let client = client.clone();
+				let row = AttemptRow { status, ..row() };
+				let navigation = Navigation::new(Route::Do);
+				tester(move || {
+					client.provide();
+					Finished(row.clone(), navigation.clone())
+				})
+			});
 		}
 	}
 
